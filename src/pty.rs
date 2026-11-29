@@ -1753,7 +1753,18 @@ fn dispatch_pending_capture(
     focused: bool,
     pending: &mut Option<crate::clipboard::ClipboardBuffer>,
 ) -> Result<(), String> {
-    dispatch_pending_capture_with(focused, pending, crate::clipboard::process)
+    if let Err(error) =
+        dispatch_pending_capture_with(focused, pending, crate::clipboard::process)
+    {
+        // A transient clipboard failure must not terminate the terminal proxy.
+        // Keep the pending capture for the next focus-in event or cvb repaste.
+        debug_log(
+            "clipboard_dispatch_failed",
+            &format!("pending capture retained for retry: {error}"),
+        );
+    }
+
+    Ok(())
 }
 
 fn retain_or_dispatch_capture(
