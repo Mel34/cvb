@@ -2232,10 +2232,10 @@ fn proxy(
                             crate::clipboard::process(&buffer)?;
                             debug_log(
                                 "clipboard_dispatch_ok",
-                            &format!(
-                                "capturing_before={capturing_before} capturing_after={} captured_bytes={captured_bytes}",
-                                capture.capturing
-                            ),
+                                &format!(
+                                    "capturing_before={capturing_before} capturing_after={} captured_bytes={captured_bytes}",
+                                    capture.capturing
+                                ),
                             );
                         } else {
                             debug_log("clipboard_dispatch_skipped", "reason=terminal_unfocused");
