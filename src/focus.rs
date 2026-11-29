@@ -42,6 +42,7 @@ pub enum FocusEvent {
 /// terminal input. A possible report prefix at the end of a read is held until
 /// the next read, so terminal read boundaries cannot turn a focus event into
 /// ordinary keyboard input.
+///
 /// Match the paste recognizer's short partial-marker wait so a standalone
 /// Escape key is not held indefinitely while we distinguish it from a report.
 const PARTIAL_REPORT_WAIT: Duration = Duration::from_millis(30);
@@ -364,23 +365,23 @@ mod tests {
     fn strips_focus_reports_and_keeps_everything_else() {
         let mut parser = ReportParser::default();
         let now = Instant::now();
-        let (kept, events) = parser.feed(b"ab\\x1b[Ocd\\x1b[Ief", now);
+        let (kept, events) = parser.feed(b"ab\x1b[Ocd\x1b[Ief", now);
         assert_eq!(kept, b"abcdef");
         assert_eq!(events, vec![FocusEvent::Out, FocusEvent::In]);
 
         // Other escape sequences and a lone Escape pass through unchanged.
-        let (kept, events) = parser.feed(b"\\x1b[A\\x1b\\x1b[1;5C", now);
-        assert_eq!(kept, b"\\x1b[A\\x1b\\x1b[1;5C");
+        let (kept, events) = parser.feed(b"\x1b[A\x1b\x1b[1;5C", now);
+        assert_eq!(kept, b"\x1b[A\x1b\x1b[1;5C");
         assert!(events.is_empty());
 
-        let (kept, events) = parser.feed(b"\\x1b[I", now);
+        let (kept, events) = parser.feed(b"\x1b[I", now);
         assert!(kept.is_empty());
         assert_eq!(events, vec![FocusEvent::In]);
     }
 
     #[test]
     fn recognizes_focus_reports_split_at_every_byte_boundary() {
-        for report in [b"\\x1b[I".as_slice(), b"\\x1b[O".as_slice()] {
+        for report in [b"\x1b[I".as_slice(), b"\x1b[O".as_slice()] {
             for split in 1..report.len() {
                 let mut parser = ReportParser::default();
                 let now = Instant::now();
@@ -402,12 +403,12 @@ mod tests {
     fn preserves_non_focus_escape_sequences_split_across_reads() {
         let mut parser = ReportParser::default();
         let now = Instant::now();
-        let (first, first_events) = parser.feed(b"before\\x1b[", now);
+        let (first, first_events) = parser.feed(b"before\x1b[", now);
         assert_eq!(first, b"before");
         assert!(first_events.is_empty());
 
         let (second, second_events) = parser.feed(b"Aafter", now);
-        assert_eq!(second, b"\\x1b[Aafter");
+        assert_eq!(second, b"\x1b[Aafter");
         assert!(second_events.is_empty());
     }
 
@@ -415,7 +416,7 @@ mod tests {
     fn handles_multiple_split_reports_and_surrounding_input() {
         let mut parser = ReportParser::default();
         let now = Instant::now();
-        let (first, first_events) = parser.feed(b"x\\x1b[O\\x1b", now);
+        let (first, first_events) = parser.feed(b"x\x1b[O\x1b", now);
         assert_eq!(first, b"x");
         assert_eq!(first_events, vec![FocusEvent::Out]);
 
@@ -428,13 +429,13 @@ mod tests {
     fn releases_a_standalone_escape_prefix_after_short_wait() {
         let mut parser = ReportParser::default();
         let now = Instant::now();
-        let (bytes, events) = parser.feed(b"\\x1b", now);
+        let (bytes, events) = parser.feed(b"\x1b", now);
         assert!(bytes.is_empty());
         assert!(events.is_empty());
         assert_eq!(parser.poll_timeout_ms(now), Some(30));
 
         assert!(parser.flush_if_due(now + Duration::from_millis(29)).is_empty());
-        assert_eq!(parser.flush_if_due(now + Duration::from_millis(30)), b"\\x1b");
+        assert_eq!(parser.flush_if_due(now + Duration::from_millis(30)), b"\x1b");
         assert_eq!(parser.poll_timeout_ms(now + Duration::from_millis(30)), None);
     }
 
