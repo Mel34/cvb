@@ -1924,7 +1924,7 @@ mod pending_capture_tests {
         let mut pending = Some(ClipboardBuffer::new(b"long-running command output".to_vec()));
         let mut delivered = Vec::new();
 
-        let (first_bytes, first_events) = parser.feed(b"\\x1b[");
+        let (first_bytes, first_events) = parser.feed(b"\\x1b[", Instant::now());
         assert!(first_bytes.is_empty());
         assert!(first_events.is_empty());
         dispatch_pending_capture_with(false, &mut pending, |buffer| {
@@ -1934,7 +1934,7 @@ mod pending_capture_tests {
         .unwrap();
         assert!(delivered.is_empty());
 
-        let (second_bytes, second_events) = parser.feed(b"I");
+        let (second_bytes, second_events) = parser.feed(b"I", Instant::now());
         assert!(second_bytes.is_empty());
         assert_eq!(second_events, vec![FocusEvent::In]);
         for event in second_events {
@@ -2065,11 +2065,15 @@ fn proxy(
                 .picker
                 .as_ref()
                 .and_then(|picker| picker.poll_timeout_ms(now));
-            let poll_timeout = match (patch_input.poll_timeout_ms(now), picker_timeout) {
-                (Some(left), Some(right)) => Some(left.min(right)),
-                (Some(timeout), None) | (None, Some(timeout)) => Some(timeout),
-                (None, None) => None,
-            };
+            let focus_timeout = focus_reports.poll_timeout_ms(now);
+            let poll_timeout = [
+                patch_input.poll_timeout_ms(now),
+                picker_timeout,
+                focus_timeout,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
 
             match nix::poll::poll(&mut poll_fds, poll_timeout) {
                 Ok(_) => {}
@@ -2077,9 +2081,25 @@ fn proxy(
                 Err(error) => return Err(format!("CVB: PTY poll failed: {error}")),
             }
 
+            // An incomplete focus-report prefix may actually be an Escape key or
+            // another terminal sequence. Release it after the short ambiguity window.
+            let now = Instant::now();
+            let focus_prefix = focus_reports.flush_if_due(now);
+            if !focus_prefix.is_empty() {
+                let events = patch_input.feed(&focus_prefix, !capture.capturing, now);
+                dispatch_paste_events(
+                    events,
+                    master,
+                    child,
+                    &stdout,
+                    &mut screen_terminal,
+                    &mut patch_state,
+                    &mut command_block,
+                )?;
+            }
+
             // A held partial marker (an Escape key) or a stalled patch paste goes to
             // the shell once its deadline has passed.
-            let now = Instant::now();
             let due = patch_input.flush_if_due(now);
             if !due.is_empty() {
                 dispatch_paste_events(
@@ -2241,7 +2261,7 @@ fn proxy(
                 // Focus reports are for CVB, not for the shell or the picker.
                 let typed = match focus.as_mut() {
                     Some(focus) => {
-                        let (typed, reports) = focus_reports.feed(&buffer[..count]);
+                        let (typed, reports) = focus_reports.feed(&buffer[..count], Instant::now());
                         for report in reports {
                             debug_log("focus_report", &format!("{report:?}"));
                             focus.handle(report);
