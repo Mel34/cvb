@@ -232,16 +232,20 @@ mod cwd_sync_tests {
     fn exit_trap_records_final_directory_and_preserves_user_exit_trap() {
         let root = test_directory("exit");
         let first = root.join("first");
-        let final_dir = root.join("final with 'quotes'\nand newline");
+        let final_dir = root.join("final directory");
+        let trap_dir = root.join("exit trap with 'quotes'\nand newline");
         let cwd_file = root.join("cwd state");
         let exit_marker = root.join("user exit trap ran");
         fs::create_dir_all(&first).unwrap();
         fs::create_dir_all(&final_dir).unwrap();
+        fs::create_dir_all(&trap_dir).unwrap();
 
         let script = format!(
-            "trap 'printf called > \"$CVB_TEST_EXIT_MARKER\"' EXIT\n\
+            "trap 'printf called > \"$CVB_TEST_EXIT_MARKER\"; cd -- \"$CVB_TEST_TRAP_DIR\"' EXIT\n\
              source {} >/dev/null\n\
+             set -o history\n\
              cd -- \"$CVB_TEST_FIRST\"\n\
+             cvb_control_prompt >/dev/null\n\
              cd -- \"$CVB_TEST_FINAL\"\n\
              exit 0",
             bash_quote(&control_script())
@@ -252,6 +256,7 @@ mod cwd_sync_tests {
                 ("CVB_CWD_FILE", &cwd_file),
                 ("CVB_TEST_FIRST", &first),
                 ("CVB_TEST_FINAL", &final_dir),
+                ("CVB_TEST_TRAP_DIR", &trap_dir),
                 ("CVB_TEST_EXIT_MARKER", &exit_marker),
             ],
         );
@@ -271,7 +276,7 @@ mod cwd_sync_tests {
             .output()
             .unwrap();
         assert!(output.status.success());
-        assert_eq!(output.stdout.as_slice(), final_dir.as_os_str().as_encoded_bytes());
+        assert_eq!(output.stdout.as_slice(), trap_dir.as_os_str().as_encoded_bytes());
 
         fs::remove_dir_all(root).unwrap();
     }
