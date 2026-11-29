@@ -1892,6 +1892,7 @@ fn retain_or_dispatch_capture(
 mod pending_capture_tests {
     use super::dispatch_pending_capture_with;
     use crate::clipboard::ClipboardBuffer;
+    use crate::focus::{FocusEvent, ReportParser};
 
     #[test]
     fn unfocused_capture_is_retained_until_focus_returns() {
@@ -1914,6 +1915,39 @@ mod pending_capture_tests {
         .unwrap();
 
         assert_eq!(delivered, vec![b"TESTINGGggggg".to_vec()]);
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn split_focus_in_report_dispatches_deferred_capture() {
+        let mut parser = ReportParser::default();
+        let mut pending = Some(ClipboardBuffer::new(b"long-running command output".to_vec()));
+        let mut delivered = Vec::new();
+
+        let (first_bytes, first_events) = parser.feed(b"\\x1b[");
+        assert!(first_bytes.is_empty());
+        assert!(first_events.is_empty());
+        dispatch_pending_capture_with(false, &mut pending, |buffer| {
+            delivered.push(buffer.as_bytes().to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert!(delivered.is_empty());
+
+        let (second_bytes, second_events) = parser.feed(b"I");
+        assert!(second_bytes.is_empty());
+        assert_eq!(second_events, vec![FocusEvent::In]);
+        for event in second_events {
+            if event == FocusEvent::In {
+                dispatch_pending_capture_with(true, &mut pending, |buffer| {
+                    delivered.push(buffer.as_bytes().to_vec());
+                    Ok(())
+                })
+                .unwrap();
+            }
+        }
+
+        assert_eq!(delivered, vec![b"long-running command output".to_vec()]);
         assert!(pending.is_none());
     }
 
@@ -1995,6 +2029,7 @@ fn proxy(
     let mut patch_state = PatchState::new();
     // Which session answers the screen-capture hotkey (see src/focus.rs).
     let mut focus = crate::focus::FocusRegistry::new();
+    let mut focus_reports = crate::focus::ReportParser::default();
     let mut focus_mode = crate::focus::ModeWatcher::default();
     if focus.is_some() {
         let mut out = stdout.lock();
@@ -2206,7 +2241,7 @@ fn proxy(
                 // Focus reports are for CVB, not for the shell or the picker.
                 let typed = match focus.as_mut() {
                     Some(focus) => {
-                        let (typed, reports) = crate::focus::strip_focus_reports(&buffer[..count]);
+                        let (typed, reports) = focus_reports.feed(&buffer[..count]);
                         for report in reports {
                             debug_log("focus_report", &format!("{report:?}"));
                             focus.handle(report);
