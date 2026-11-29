@@ -73,7 +73,7 @@ pub(crate) enum Pending {
     PartialMarker,
     /// A paste that may still be a patch. Flush after the patch wait.
     Paste,
-    /// An ordinary command paste waiting for its closing bracketed-paste marker.
+    /// An unclassified or ordinary command paste waiting for its closing marker.
     CommandPaste,
 }
 
@@ -259,8 +259,8 @@ impl PasteRecognizer {
     /// Reports what is held back.
     pub(crate) fn pending(&self) -> Pending {
         match self.state {
-            State::Sniff | State::Buffer => Pending::Paste,
-            State::CommandBuffer => Pending::CommandPaste,
+            State::Sniff | State::CommandBuffer => Pending::CommandPaste,
+            State::Buffer => Pending::Paste,
             State::Normal | State::Foreign if !self.buf.is_empty() => Pending::PartialMarker,
             _ => Pending::Nothing,
         }
