@@ -874,7 +874,7 @@ mod tests {
     fn an_ordinary_paste_is_not_forwarded_until_its_end_marker() {
         let mut r = PasteRecognizer::new();
         assert!(r.feed(b"\x1b[200~echo one\n", true).is_empty());
-        assert_eq!(r.pending(), Pending::Paste);
+        assert_eq!(r.pending(), Pending::CommandPaste);
         assert_eq!(
             r.feed(b"echo two\n\x1b[201~", true),
             vec![PasteEvent::CommandBlock {
@@ -1057,7 +1057,7 @@ mod tests {
     fn a_stalled_sniff_is_flushed_unchanged() {
         let mut r = PasteRecognizer::new();
         assert!(r.feed(b"\x1b[200~*** Beg", true).is_empty());
-        assert_eq!(r.pending(), Pending::Paste);
+        assert_eq!(r.pending(), Pending::CommandPaste);
         assert_eq!(
             r.on_timeout(),
             vec![PasteEvent::Forward(b"\x1b[200~*** Beg".to_vec())]
