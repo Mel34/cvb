@@ -393,7 +393,11 @@ mod tests {
                 assert!(second_bytes.is_empty());
                 assert_eq!(
                     second_events,
-                    vec![if report[2] == b'I' { FocusEvent::In } else { FocusEvent::Out }]
+                    vec![if report[2] == b'I' {
+                        FocusEvent::In
+                    } else {
+                        FocusEvent::Out
+                    }]
                 );
             }
         }
