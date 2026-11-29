@@ -263,7 +263,7 @@ mod cwd_sync_tests {
         assert!(exit_marker.exists(), "the user's EXIT trap must still run");
 
         let readback = format!(
-            "source {}\\nprintf '%s' \"$CVB_FINAL_PWD\"",
+            "source {}; printf '%s' \"$CVB_FINAL_PWD\"",
             bash_quote(&cwd_file)
         );
         let output = Command::new("bash")
@@ -285,9 +285,7 @@ mod cwd_sync_tests {
         fs::create_dir_all(&parent).unwrap();
         fs::create_dir_all(&final_dir).unwrap();
 
-        let write_state = format!(
-            "printf 'CVB_FINAL_PWD=%q\\\\n' \"$CVB_TEST_FINAL\" > \"$CVB_CWD_FILE\""
-        );
+        let write_state = "printf 'CVB_FINAL_PWD=%q' \"$CVB_TEST_FINAL\" > \"$CVB_CWD_FILE\"";
         let output = run_bash(
             &write_state,
             &[("CVB_TEST_FINAL", &final_dir), ("CVB_CWD_FILE", &cwd_file)],
@@ -295,10 +293,7 @@ mod cwd_sync_tests {
         assert!(output.status.success());
 
         let restore = format!(
-            "source {}\\n\
-             cd -- \"$CVB_TEST_PARENT\"\\n\
-             _cvb_restore_parent_directory \"$CVB_CWD_FILE\" \"$CVB_TEST_PARENT\" \"$CVB_TEST_PARENT\"\\n\
-             printf 'BEGIN%sEND' \"$PWD\"",
+            "source {}; cd -- \"$CVB_TEST_PARENT\"; _cvb_restore_parent_directory \"$CVB_CWD_FILE\" \"$CVB_TEST_PARENT\" \"$CVB_TEST_PARENT\"; printf 'BEGIN%sEND' \"$PWD\"",
             bash_quote(&wrapper_script())
         );
         let output = run_bash(
@@ -342,11 +337,7 @@ mod cwd_sync_tests {
         fs::write(&cwd_file, "").unwrap();
 
         let script = format!(
-            "source {}\\n\
-             cd -- \"$CVB_TEST_PARENT\"\\n\
-             rm -rf -- \"$CVB_TEST_PARENT\"\\n\
-             _cvb_restore_parent_directory \"$CVB_CWD_FILE\" \"$CVB_TEST_PARENT\" \"$CVB_TEST_PARENT\"\\n\
-             printf 'BEGIN%sEND' \"$PWD\"",
+            "source {}; cd -- \"$CVB_TEST_PARENT\"; rm -rf -- \"$CVB_TEST_PARENT\"; _cvb_restore_parent_directory \"$CVB_CWD_FILE\" \"$CVB_TEST_PARENT\" \"$CVB_TEST_PARENT\"; printf 'BEGIN%sEND' \"$PWD\"",
             bash_quote(&wrapper_script())
         );
         let output = run_bash(
