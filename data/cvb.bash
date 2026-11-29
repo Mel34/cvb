@@ -112,7 +112,7 @@ cvb() {
 
         : >"$history_file" || {
             printf 'CVB: unable to create history file: %s\n' "$history_file" >&2
-            rm -f "$init_file" "$parent_history_file" "$cwd_file"
+            rm -f "$init_file" "$history_file" "$parent_history_file" "$cwd_file"
             umask "$previous_umask"
             return 1
         }
