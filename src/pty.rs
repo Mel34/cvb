@@ -2087,9 +2087,13 @@ fn proxy(
                             );
                             if block.finished() {
                                 // The paste ended inside a compound command.
-                                let rendered = render_command_block_report(block);
-                                let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
-                                crate::clipboard::process(&buffer)?;
+                                if focus.as_ref().is_none_or(|focus| focus.is_focused()) {
+                                    let rendered = render_command_block_report(block);
+                                    let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
+                                    crate::clipboard::process(&buffer)?;
+                                } else {
+                                    debug_log("clipboard_dispatch_skipped", "reason=terminal_unfocused command_block=incomplete");
+                                }
                                 command_block = None;
                             }
                         }
@@ -2135,9 +2139,13 @@ fn proxy(
                             if let Some(block) = command_block.as_mut() {
                                 block.line_completes(None, status);
                                 if block.finished() {
-                                    let rendered = render_command_block_report(block);
-                                    let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
-                                    crate::clipboard::process(&buffer)?;
+                                    if focus.as_ref().is_none_or(|focus| focus.is_focused()) {
+                                        let rendered = render_command_block_report(block);
+                                        let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
+                                        crate::clipboard::process(&buffer)?;
+                                    } else {
+                                        debug_log("clipboard_dispatch_skipped", "reason=terminal_unfocused command_block=syntax_or_empty");
+                                    }
                                     command_block = None;
                                 }
                             }
@@ -2184,7 +2192,11 @@ fn proxy(
                                         block.results.len()
                                     ),
                                 );
-                                crate::clipboard::process(&buffer)?;
+                                if focus.as_ref().is_none_or(|focus| focus.is_focused()) {
+                                    crate::clipboard::process(&buffer)?;
+                                } else {
+                                    debug_log("clipboard_dispatch_skipped", "reason=terminal_unfocused command_block=completed");
+                                }
                                 command_block = None;
                             }
 
@@ -2216,15 +2228,18 @@ fn proxy(
                             ),
                         );
 
-                        crate::clipboard::process(&buffer)?;
-
-                        debug_log(
-                            "clipboard_dispatch_ok",
+                        if focus.as_ref().is_none_or(|focus| focus.is_focused()) {
+                            crate::clipboard::process(&buffer)?;
+                            debug_log(
+                                "clipboard_dispatch_ok",
                             &format!(
                                 "capturing_before={capturing_before} capturing_after={} captured_bytes={captured_bytes}",
                                 capture.capturing
                             ),
-                        );
+                            );
+                        } else {
+                            debug_log("clipboard_dispatch_skipped", "reason=terminal_unfocused");
+                        }
 
                         transcript = Transcript::default();
                         commands.clear();
@@ -2267,18 +2282,23 @@ fn proxy(
     }
 
     let finalization_result = if let Some(block) = command_block.as_ref() {
-        let rendered = render_command_block_report(block);
-        let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
-        debug_log(
-            "command_block_incomplete_dispatch",
-            &format!(
-                "lines={} consumed={} completed={}",
-                block.lines.len(),
-                block.consumed,
-                block.results.len()
-            ),
-        );
-        crate::clipboard::process(&buffer)
+        if focus.as_ref().is_none_or(|focus| focus.is_focused()) {
+            let rendered = render_command_block_report(block);
+            let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
+            debug_log(
+                "command_block_incomplete_dispatch",
+                &format!(
+                    "lines={} consumed={} completed={}",
+                    block.lines.len(),
+                    block.consumed,
+                    block.results.len()
+                ),
+            );
+            crate::clipboard::process(&buffer)
+        } else {
+            debug_log("clipboard_dispatch_skipped", "reason=terminal_unfocused command_block=exit");
+            Ok(())
+        }
     } else {
         Ok(())
     };
