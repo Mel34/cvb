@@ -271,7 +271,7 @@ mod cwd_sync_tests {
             .output()
             .unwrap();
         assert!(output.status.success());
-        assert_eq!(output.stdout, final_dir.as_os_str().as_encoded_bytes());
+        assert_eq!(output.stdout.as_slice(), final_dir.as_os_str().as_encoded_bytes());
 
         fs::remove_dir_all(root).unwrap();
     }
@@ -321,6 +321,46 @@ mod cwd_sync_tests {
         assert_eq!(
             output.stdout,
             format!("BEGIN{}END", parent.display()).as_bytes()
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn valid_child_directory_wins_when_original_parent_was_deleted() {
+        let root = test_directory("child-wins");
+        let parent = root.join("parent to delete");
+        let final_dir = root.join("child final directory");
+        let home = root.join("home fallback");
+        let cwd_file = root.join("cwd state");
+        fs::create_dir_all(&parent).unwrap();
+        fs::create_dir_all(&final_dir).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        let write_state =
+            "printf 'CVB_FINAL_PWD=%q' \"$CVB_TEST_FINAL\" > \"$CVB_CWD_FILE\"";
+        let output = run_bash(
+            write_state,
+            &[("CVB_TEST_FINAL", &final_dir), ("CVB_CWD_FILE", &cwd_file)],
+        );
+        assert!(output.status.success());
+
+        let script = format!(
+            "source {}; cd -- \"$CVB_TEST_PARENT\"; rm -rf -- \"$CVB_TEST_PARENT\"; _cvb_restore_parent_directory \"$CVB_CWD_FILE\" \"$CVB_TEST_PARENT\" \"$CVB_TEST_PARENT\"; printf 'BEGIN%sEND' \"$PWD\"",
+            bash_quote(&wrapper_script())
+        );
+        let output = run_bash(
+            &script,
+            &[
+                ("CVB_CWD_FILE", &cwd_file),
+                ("CVB_TEST_PARENT", &parent),
+                ("HOME", &home),
+            ],
+        );
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout,
+            format!("BEGIN{}END", final_dir.display()).as_bytes()
         );
 
         fs::remove_dir_all(root).unwrap();
