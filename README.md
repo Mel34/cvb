@@ -65,7 +65,7 @@ Automatic command-output capture only writes to the clipboard when the terminal 
 
 To end the session, type `exit` at its prompt.
 
-The parent shell is left running normally after the CVB child session exits. Commands entered during the session are added to the parent shell's history.
+The parent shell is left running normally after the CVB child session exits. Before returning, CVB moves the parent shell to the last valid working directory used inside the session. This also works when the session ends with an explicit `exit`. Paths containing spaces, quotes, or newlines are preserved. If the final directory is no longer accessible, CVB falls back to the original parent directory, then `HOME`, then `/`. Commands entered during the session are added to the parent shell's history.
 
 ### Shell state
 
