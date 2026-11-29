@@ -30,7 +30,7 @@ cvb_control_save_directory() {
         directory=${directory%$'\n'}
     fi
 
-    if printf '%s' "$directory" | base64 -w 0 >"$CVB_CWD_FILE" 2>/dev/null; then
+    if printf '%s' "$directory" | command base64 -w 0 >"$CVB_CWD_FILE" 2>/dev/null; then
         printf '\n' >>"$CVB_CWD_FILE" 2>/dev/null || :
     fi
     return 0
