@@ -14,7 +14,7 @@ _cvb_restore_parent_directory() {
     local CVB_FINAL_PWD=
 
     if [[ -s $cwd_file ]] && IFS= read -r encoded < "$cwd_file" && [[ -n $encoded ]]; then
-        IFS= read -r -d '' CVB_FINAL_PWD < <(printf '%s' "$encoded" | base64 -d 2>/dev/null; printf '\\0')
+        IFS= read -r -d '' CVB_FINAL_PWD < <(printf '%s' "$encoded" | base64 -d 2>/dev/null; printf '\0')
     fi
 
     if [[ -n $CVB_FINAL_PWD ]] && builtin cd -- "$CVB_FINAL_PWD" >/dev/null 2>&1; then
