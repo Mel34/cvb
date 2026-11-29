@@ -4,6 +4,39 @@ CVB_BASH_SHA256=$(sha256sum -- "$CVB_BASH_SOURCE")
 CVB_BASH_SHA256=${CVB_BASH_SHA256%% *}
 export CVB_BASH_SOURCE CVB_BASH_SHA256
 
+# Restore the parent Bash shell to the directory reported by the CVB child.
+# The handoff file contains a Bash-quoted assignment written by CVB itself.
+_cvb_restore_parent_directory() {
+    local cwd_file=$1
+    local parent_pwd=$2
+    local parent_physical_pwd=$3
+    local CVB_FINAL_PWD=
+
+    if [[ -s $cwd_file ]]; then
+        # shellcheck disable=SC1090
+        source "$cwd_file" || CVB_FINAL_PWD=
+    fi
+
+    if [[ -n $CVB_FINAL_PWD ]] && builtin cd -- "$CVB_FINAL_PWD" >/dev/null 2>&1; then
+        return 0
+    fi
+
+    # The original directory may have been removed while CVB was running.
+    if [[ -n $parent_pwd ]] && builtin cd -- "$parent_pwd" >/dev/null 2>&1; then
+        return 0
+    fi
+
+    if [[ -n $parent_physical_pwd ]] && builtin cd -- "$parent_physical_pwd" >/dev/null 2>&1; then
+        return 0
+    fi
+
+    if [[ -n ${HOME-} ]] && builtin cd -- "$HOME" >/dev/null 2>&1; then
+        return 0
+    fi
+
+    builtin cd -- / >/dev/null 2>&1
+}
+
 cvb() {
     if [[ -z "$1" ]]; then
         if [[ -n ${CVB_ACTIVE:-} ]]; then
@@ -15,24 +48,40 @@ cvb() {
         local init_file
         local history_file
         local parent_history_file
+        local cwd_file
+        local parent_pwd=${PWD-}
+        local parent_physical_pwd
         local previous_cvb_active=${CVB_ACTIVE+x}
         local previous_cvb_active_value=${CVB_ACTIVE-}
         local previous_cvb_history_file=${CVB_HISTORY_FILE-}
+        local previous_cvb_cwd_file=${CVB_CWD_FILE-}
+        local previous_cvb_cwd_file_set=${CVB_CWD_FILE+x}
+
+        parent_physical_pwd=$(pwd -P 2>/dev/null) || parent_physical_pwd=
 
         mkdir -p "$runtime_dir" || return 1
 
-        init_file="$runtime_dir/init-$$-$RANDOM"
-        history_file="$runtime_dir/history-$$-$RANDOM"
-        parent_history_file="$runtime_dir/parent-history-$$-$RANDOM"
+        init_file="$runtime_dir/init-$-$RANDOM"
+        history_file="$runtime_dir/history-$-$RANDOM"
+        parent_history_file="$runtime_dir/parent-history-$-$RANDOM"
+        cwd_file="$runtime_dir/cwd-$-$RANDOM"
 
         local previous_umask
         previous_umask=$(umask)
 
         umask 077
 
+        # Refuse to follow a pre-existing path or symlink in the runtime dir.
+        (set -o noclobber; : >"$cwd_file") || {
+            printf 'CVB: unable to create working-directory handoff file\\n' >&2
+            rm -f "$init_file" "$history_file" "$parent_history_file"
+            umask "$previous_umask"
+            return 1
+        }
+
         history -w "$parent_history_file" || {
             printf 'CVB: unable to create history snapshot: %s\n' "$parent_history_file" >&2
-            rm -f "$init_file" "$parent_history_file"
+            rm -f "$init_file" "$parent_history_file" "$cwd_file"
             umask "$previous_umask"
             return 1
         }
@@ -63,7 +112,7 @@ cvb() {
 
         : >"$history_file" || {
             printf 'CVB: unable to create history file: %s\n' "$history_file" >&2
-            rm -f "$init_file" "$parent_history_file"
+            rm -f "$init_file" "$parent_history_file" "$cwd_file"
             umask "$previous_umask"
             return 1
         }
@@ -73,9 +122,12 @@ cvb() {
         export CVB_ACTIVE=1
         export CVB_HISTORY_FILE="$history_file"
         export CVB_PARENT_HISTORY_FILE="$parent_history_file"
+        export CVB_CWD_FILE="$cwd_file"
 
         CVB_INIT_FILE="$init_file" command cvb "$@"
         local status=$?
+
+        _cvb_restore_parent_directory "$cwd_file" "$parent_pwd" "$parent_physical_pwd"
 
         if [[ -s $history_file ]]; then
             # Flush the parent's pending history first. Entries loaded with
@@ -93,7 +145,7 @@ cvb() {
 
         rm -f "$parent_history_file"
 
-        rm -f "$init_file"
+        rm -f "$init_file" "$cwd_file"
 
         if [[ -n $previous_cvb_active ]]; then
             export CVB_ACTIVE="$previous_cvb_active_value"
@@ -105,6 +157,12 @@ cvb() {
             export CVB_HISTORY_FILE="$previous_cvb_history_file"
         else
             unset CVB_HISTORY_FILE
+        fi
+
+        if [[ -n $previous_cvb_cwd_file_set ]]; then
+            export CVB_CWD_FILE="$previous_cvb_cwd_file"
+        else
+            unset CVB_CWD_FILE
         fi
 
         return "$status"
