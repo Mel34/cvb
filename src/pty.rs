@@ -1942,8 +1942,7 @@ mod pending_capture_tests {
 
         // Simulate poll() returning after the deadline with the final report
         // byte already readable on stdin.
-        let (second_bytes, second_events, expired) =
-            parser.feed_before_timeout(b"I", deadline);
+        let (second_bytes, second_events, expired) = parser.feed_before_timeout(b"I", deadline);
 
         assert!(second_bytes.is_empty());
         assert!(expired.is_empty());
@@ -1963,9 +1962,11 @@ mod pending_capture_tests {
         assert!(pending.is_none());
 
         // The consumed focus prefix must never emerge as shell input later.
-        assert!(parser
-            .flush_if_due(deadline + std::time::Duration::from_millis(30))
-            .is_empty());
+        assert!(
+            parser
+                .flush_if_due(deadline + std::time::Duration::from_millis(30))
+                .is_empty()
+        );
         assert_eq!(delivered.len(), 1);
     }
 
