@@ -1893,6 +1893,7 @@ mod pending_capture_tests {
     use super::dispatch_pending_capture_with;
     use crate::clipboard::ClipboardBuffer;
     use crate::focus::{FocusEvent, ReportParser};
+    use std::time::Instant;
 
     #[test]
     fn unfocused_capture_is_retained_until_focus_returns() {
