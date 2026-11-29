@@ -299,7 +299,7 @@ mod cwd_sync_tests {
         .unwrap();
         fs::set_permissions(&fake_cvb, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let mut path = OsString::from(&fake_bin);
+        let mut path = fake_bin.as_os_str().to_os_string();
         path.push(":");
         path.push(std::env::var_os("PATH").unwrap_or_default());
 
@@ -369,7 +369,7 @@ mod cwd_sync_tests {
         );
         assert!(output.status.success());
         assert_eq!(
-            output.stdout,
+            output.stdout.as_slice(),
             format!("BEGIN{}END", final_dir.display()).as_bytes()
         );
 
@@ -383,7 +383,7 @@ mod cwd_sync_tests {
         );
         assert!(output.status.success());
         assert_eq!(
-            output.stdout,
+            output.stdout.as_slice(),
             format!("BEGIN{}END", parent.display()).as_bytes()
         );
 
@@ -458,7 +458,7 @@ mod cwd_sync_tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(
-            output.stdout,
+            output.stdout.as_slice(),
             format!("BEGIN{}END", home.display()).as_bytes()
         );
 
