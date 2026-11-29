@@ -1892,6 +1892,8 @@ fn retain_or_dispatch_capture(
 mod pending_capture_tests {
     use super::dispatch_pending_capture_with;
     use crate::clipboard::ClipboardBuffer;
+    use crate::focus::{FocusEvent, ReportParser};
+    use std::time::Instant;
 
     #[test]
     fn unfocused_capture_is_retained_until_focus_returns() {
@@ -1915,6 +1917,57 @@ mod pending_capture_tests {
 
         assert_eq!(delivered, vec![b"TESTINGGggggg".to_vec()]);
         assert!(pending.is_none());
+    }
+
+    #[test]
+    fn readable_focus_completion_wins_over_expired_timeout_and_dispatches_capture() {
+        let mut parser = ReportParser::default();
+        let start = Instant::now();
+        let deadline = start + std::time::Duration::from_millis(30);
+        let mut pending = Some(ClipboardBuffer::new(
+            b"long-running command output".to_vec(),
+        ));
+        let mut delivered = Vec::new();
+
+        let (first_bytes, first_events) = parser.feed(b"\x1b[", start);
+        assert!(first_bytes.is_empty());
+        assert!(first_events.is_empty());
+
+        dispatch_pending_capture_with(false, &mut pending, |buffer| {
+            delivered.push(buffer.as_bytes().to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert!(delivered.is_empty());
+
+        // Simulate poll() returning after the deadline with the final report
+        // byte already readable on stdin.
+        let (second_bytes, second_events, expired) = parser.feed_before_timeout(b"I", deadline);
+
+        assert!(second_bytes.is_empty());
+        assert!(expired.is_empty());
+        assert_eq!(second_events, vec![FocusEvent::In]);
+
+        for event in second_events {
+            if event == FocusEvent::In {
+                dispatch_pending_capture_with(true, &mut pending, |buffer| {
+                    delivered.push(buffer.as_bytes().to_vec());
+                    Ok(())
+                })
+                .unwrap();
+            }
+        }
+
+        assert_eq!(delivered, vec![b"long-running command output".to_vec()]);
+        assert!(pending.is_none());
+
+        // The consumed focus prefix must never emerge as shell input later.
+        assert!(
+            parser
+                .flush_if_due(deadline + std::time::Duration::from_millis(30))
+                .is_empty()
+        );
+        assert_eq!(delivered.len(), 1);
     }
 
     #[test]
@@ -1995,6 +2048,7 @@ fn proxy(
     let mut patch_state = PatchState::new();
     // Which session answers the screen-capture hotkey (see src/focus.rs).
     let mut focus = crate::focus::FocusRegistry::new();
+    let mut focus_reports = crate::focus::ReportParser::default();
     let mut focus_mode = crate::focus::ModeWatcher::default();
     if focus.is_some() {
         let mut out = stdout.lock();
@@ -2030,11 +2084,15 @@ fn proxy(
                 .picker
                 .as_ref()
                 .and_then(|picker| picker.poll_timeout_ms(now));
-            let poll_timeout = match (patch_input.poll_timeout_ms(now), picker_timeout) {
-                (Some(left), Some(right)) => Some(left.min(right)),
-                (Some(timeout), None) | (None, Some(timeout)) => Some(timeout),
-                (None, None) => None,
-            };
+            let focus_timeout = focus_reports.poll_timeout_ms(now);
+            let poll_timeout = [
+                patch_input.poll_timeout_ms(now),
+                picker_timeout,
+                focus_timeout,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
 
             match nix::poll::poll(&mut poll_fds, poll_timeout) {
                 Ok(_) => {}
@@ -2185,6 +2243,7 @@ fn proxy(
                 ));
             }
 
+            let mut expired_focus_prefix = None;
             if stdin_events.contains(nix::poll::PollFlags::POLLIN) {
                 let count = loop {
                     match read(stdin.as_fd(), &mut buffer) {
@@ -2206,7 +2265,9 @@ fn proxy(
                 // Focus reports are for CVB, not for the shell or the picker.
                 let typed = match focus.as_mut() {
                     Some(focus) => {
-                        let (typed, reports) = crate::focus::strip_focus_reports(&buffer[..count]);
+                        let (typed, reports, expired) =
+                            focus_reports.feed_before_timeout(&buffer[..count], Instant::now());
+                        expired_focus_prefix = Some(expired);
                         for report in reports {
                             debug_log("focus_report", &format!("{report:?}"));
                             focus.handle(report);
@@ -2248,6 +2309,25 @@ fn proxy(
                 .intersects(nix::poll::PollFlags::POLLHUP | nix::poll::PollFlags::POLLERR)
             {
                 break;
+            }
+
+            // Process readable stdin before expiring an ambiguous focus-report
+            // prefix. The final report byte may already be waiting even when
+            // poll() returns after the prefix deadline.
+            let now = Instant::now();
+            let focus_prefix =
+                expired_focus_prefix.unwrap_or_else(|| focus_reports.flush_if_due(now));
+            if !focus_prefix.is_empty() {
+                let events = patch_input.feed(&focus_prefix, !capture.capturing, now);
+                dispatch_paste_events(
+                    events,
+                    master,
+                    child,
+                    &stdout,
+                    &mut screen_terminal,
+                    &mut patch_state,
+                    &mut command_block,
+                )?;
             }
 
             if master_events.intersects(

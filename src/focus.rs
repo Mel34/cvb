@@ -25,6 +25,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Asks the terminal to report focus changes.
 pub const ENABLE: &[u8] = b"\x1b[?1004h";
@@ -37,34 +38,110 @@ pub enum FocusEvent {
     Out,
 }
 
-/// Removes complete focus reports (`ESC [ I`, `ESC [ O`) from terminal input.
-/// Returns the remaining bytes and the reports in order.
-pub fn strip_focus_reports(input: &[u8]) -> (Vec<u8>, Vec<FocusEvent>) {
-    let mut kept = Vec::with_capacity(input.len());
-    let mut events = Vec::new();
-    let mut index = 0;
+/// Incrementally removes focus reports (`ESC [ I`, `ESC [ O`) from
+/// terminal input. A possible report prefix at the end of a read is held until
+/// the next read, so terminal read boundaries cannot turn a focus event into
+/// ordinary keyboard input.
+///
+/// Match the paste recognizer's short partial-marker wait so a standalone
+/// Escape key is not held indefinitely while we distinguish it from a report.
+const PARTIAL_REPORT_WAIT: Duration = Duration::from_millis(30);
 
-    while index < input.len() {
-        if input[index] == 0x1b && index + 2 < input.len() && input[index + 1] == b'[' {
-            match input[index + 2] {
+#[derive(Default)]
+pub struct ReportParser {
+    pending: Vec<u8>,
+    deadline: Option<Instant>,
+}
+
+impl ReportParser {
+    pub fn feed(&mut self, input: &[u8], now: Instant) -> (Vec<u8>, Vec<FocusEvent>) {
+        let mut bytes = std::mem::take(&mut self.pending);
+        bytes.extend_from_slice(input);
+
+        let mut kept = Vec::with_capacity(bytes.len());
+        let mut events = Vec::new();
+        let mut index = 0;
+
+        while index < bytes.len() {
+            if bytes[index] != 0x1b {
+                kept.push(bytes[index]);
+                index += 1;
+                continue;
+            }
+
+            let remaining = bytes.len() - index;
+            if remaining == 1 {
+                self.pending.extend_from_slice(&bytes[index..]);
+                break;
+            }
+
+            if bytes[index + 1] != b'[' {
+                kept.push(bytes[index]);
+                index += 1;
+                continue;
+            }
+
+            if remaining == 2 {
+                self.pending.extend_from_slice(&bytes[index..]);
+                break;
+            }
+
+            match bytes[index + 2] {
                 b'I' => {
                     events.push(FocusEvent::In);
                     index += 3;
-                    continue;
                 }
                 b'O' => {
                     events.push(FocusEvent::Out);
                     index += 3;
-                    continue;
                 }
-                _ => {}
+                _ => {
+                    // It is another escape sequence; preserve it byte-for-byte.
+                    kept.push(bytes[index]);
+                    index += 1;
+                }
             }
         }
-        kept.push(input[index]);
-        index += 1;
+
+        self.deadline = if self.pending.is_empty() {
+            None
+        } else {
+            Some(now + PARTIAL_REPORT_WAIT)
+        };
+
+        (kept, events)
     }
 
-    (kept, events)
+    /// Process bytes already reported readable before checking an expired timeout.
+    /// A completed focus report must win over timeout expiration.
+    pub fn feed_before_timeout(
+        &mut self,
+        input: &[u8],
+        now: Instant,
+    ) -> (Vec<u8>, Vec<FocusEvent>, Vec<u8>) {
+        let (bytes, events) = self.feed(input, now);
+        let expired = self.flush_if_due(now);
+        (bytes, events, expired)
+    }
+
+    /// Milliseconds until an incomplete prefix must be passed through as input.
+    pub fn poll_timeout_ms(&self, now: Instant) -> Option<u16> {
+        let deadline = self.deadline?;
+        let left = deadline.saturating_duration_since(now);
+        let millis = left.as_millis() + u128::from(left.subsec_nanos() % 1_000_000 != 0);
+        Some(millis.min(u128::from(u16::MAX)) as u16)
+    }
+
+    /// Releases an incomplete prefix after the short ambiguity window.
+    pub fn flush_if_due(&mut self, now: Instant) -> Vec<u8> {
+        match self.deadline {
+            Some(deadline) if now >= deadline => {
+                self.deadline = None;
+                std::mem::take(&mut self.pending)
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// Notices when output from the shell or a program changes the focus-report
@@ -298,23 +375,114 @@ mod tests {
 
     #[test]
     fn strips_focus_reports_and_keeps_everything_else() {
-        let (kept, events) = strip_focus_reports(b"ab\x1b[Ocd\x1b[Ief");
+        let mut parser = ReportParser::default();
+        let now = Instant::now();
+        let (kept, events) = parser.feed(b"ab\x1b[Ocd\x1b[Ief", now);
         assert_eq!(kept, b"abcdef");
         assert_eq!(events, vec![FocusEvent::Out, FocusEvent::In]);
 
-        // Other escape sequences and a lone Escape pass through.
-        let (kept, events) = strip_focus_reports(b"\x1b[A\x1b\x1b[1;5C\x1b");
-        assert_eq!(kept, b"\x1b[A\x1b\x1b[1;5C\x1b");
+        // Other escape sequences and a lone Escape pass through unchanged.
+        let (kept, events) = parser.feed(b"\x1b[A\x1b\x1b[1;5C", now);
+        assert_eq!(kept, b"\x1b[A\x1b\x1b[1;5C");
         assert!(events.is_empty());
 
-        let (kept, events) = strip_focus_reports(b"\x1b[I");
+        let (kept, events) = parser.feed(b"\x1b[I", now);
         assert!(kept.is_empty());
         assert_eq!(events, vec![FocusEvent::In]);
+    }
 
-        // A report cut in two reads is not recognized and passes through.
-        let (kept, events) = strip_focus_reports(b"\x1b[");
-        assert_eq!(kept, b"\x1b[");
+    #[test]
+    fn recognizes_focus_reports_split_at_every_byte_boundary() {
+        for report in [b"\x1b[I".as_slice(), b"\x1b[O".as_slice()] {
+            for split in 1..report.len() {
+                let mut parser = ReportParser::default();
+                let now = Instant::now();
+                let (first_bytes, first_events) = parser.feed(&report[..split], now);
+                assert!(first_bytes.is_empty());
+                assert!(first_events.is_empty());
+
+                let (second_bytes, second_events) = parser.feed(&report[split..], now);
+                assert!(second_bytes.is_empty());
+                assert_eq!(
+                    second_events,
+                    vec![if report[2] == b'I' {
+                        FocusEvent::In
+                    } else {
+                        FocusEvent::Out
+                    }]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn preserves_non_focus_escape_sequences_split_across_reads() {
+        let mut parser = ReportParser::default();
+        let now = Instant::now();
+        let (first, first_events) = parser.feed(b"before\x1b[", now);
+        assert_eq!(first, b"before");
+        assert!(first_events.is_empty());
+
+        let (second, second_events) = parser.feed(b"Aafter", now);
+        assert_eq!(second, b"\x1b[Aafter");
+        assert!(second_events.is_empty());
+    }
+
+    #[test]
+    fn handles_multiple_split_reports_and_surrounding_input() {
+        let mut parser = ReportParser::default();
+        let now = Instant::now();
+        let (first, first_events) = parser.feed(b"x\x1b[O\x1b", now);
+        assert_eq!(first, b"x");
+        assert_eq!(first_events, vec![FocusEvent::Out]);
+
+        let (second, second_events) = parser.feed(b"[Iy", now);
+        assert_eq!(second, b"y");
+        assert_eq!(second_events, vec![FocusEvent::In]);
+    }
+
+    #[test]
+    fn releases_a_standalone_escape_prefix_after_short_wait() {
+        let mut parser = ReportParser::default();
+        let now = Instant::now();
+        let (bytes, events) = parser.feed(b"\x1b", now);
+        assert!(bytes.is_empty());
         assert!(events.is_empty());
+        assert_eq!(parser.poll_timeout_ms(now), Some(30));
+
+        assert!(
+            parser
+                .flush_if_due(now + Duration::from_millis(29))
+                .is_empty()
+        );
+        assert_eq!(
+            parser.flush_if_due(now + Duration::from_millis(30)),
+            b"\x1b"
+        );
+        assert_eq!(
+            parser.poll_timeout_ms(now + Duration::from_millis(30)),
+            None
+        );
+    }
+
+    #[test]
+    fn completing_report_wins_over_expired_timeout() {
+        let mut parser = ReportParser::default();
+        let start = Instant::now();
+
+        let (bytes, events) = parser.feed(b"\x1b[", start);
+        assert!(bytes.is_empty());
+        assert!(events.is_empty());
+
+        // Simulate stdin becoming readable just as the deadline expires.
+        let deadline = start + PARTIAL_REPORT_WAIT;
+        let (bytes, events) = parser.feed(b"I", deadline);
+
+        assert!(bytes.is_empty());
+        assert_eq!(events, vec![FocusEvent::In]);
+
+        // The consumed prefix must not subsequently be released as input.
+        assert!(parser.flush_if_due(deadline).is_empty());
     }
 
     #[test]
