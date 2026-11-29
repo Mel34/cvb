@@ -1724,6 +1724,146 @@ fn present_patch_report(
     write_to_master(master, crate::patch::deliver::REDRAW_SEQUENCE)
 }
 
+fn dispatch_pending_capture_with<F>(
+    focused: bool,
+    pending: &mut Option<crate::clipboard::ClipboardBuffer>,
+    mut dispatch: F,
+) -> Result<(), String>
+where
+    F: FnMut(&crate::clipboard::ClipboardBuffer) -> Result<(), String>,
+{
+    if !focused {
+        return Ok(());
+    }
+
+    if let Some(buffer) = pending.as_ref() {
+        debug_log(
+            "clipboard_dispatch_resumed",
+            &format!("bytes={}", buffer.len()),
+        );
+        // Retain the buffer if delivery fails so a later focus event can retry.
+        dispatch(buffer)?;
+        *pending = None;
+    }
+
+    Ok(())
+}
+
+fn dispatch_pending_capture(
+    focused: bool,
+    pending: &mut Option<crate::clipboard::ClipboardBuffer>,
+) -> Result<(), String> {
+    if let Err(error) =
+        dispatch_pending_capture_with(focused, pending, crate::clipboard::process)
+    {
+        // A transient clipboard failure must not terminate the terminal proxy.
+        // Keep the pending capture for the next focus-in event or cvb repaste.
+        debug_log(
+            "clipboard_dispatch_failed",
+            &format!("pending capture retained for retry: {error}"),
+        );
+    }
+
+    Ok(())
+}
+
+fn retain_or_dispatch_capture(
+    buffer: crate::clipboard::ClipboardBuffer,
+    focused: bool,
+    pending: &mut Option<crate::clipboard::ClipboardBuffer>,
+) -> Result<(), String> {
+    // Remember the complete capture independently of clipboard delivery.
+    crate::clipboard::remember(&buffer);
+    let replaced = pending.replace(buffer).is_some();
+
+    if replaced {
+        debug_log("clipboard_dispatch_replaced", "newer capture retained");
+    }
+
+    if focused {
+        dispatch_pending_capture(true, pending)?;
+    } else {
+        debug_log(
+            "clipboard_dispatch_deferred",
+            &format!(
+                "bytes={}",
+                pending.as_ref().map_or(0, |buffer| buffer.len())
+            ),
+        );
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod pending_capture_tests {
+    use super::dispatch_pending_capture_with;
+    use crate::clipboard::ClipboardBuffer;
+
+    #[test]
+    fn unfocused_capture_is_retained_until_focus_returns() {
+        let mut pending = Some(ClipboardBuffer::new(b"TESTINGGggggg".to_vec()));
+        let mut delivered = Vec::new();
+
+        dispatch_pending_capture_with(false, &mut pending, |buffer| {
+            delivered.push(buffer.as_bytes().to_vec());
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(delivered.is_empty());
+        assert_eq!(pending.as_ref().unwrap().as_bytes(), b"TESTINGGggggg");
+
+        dispatch_pending_capture_with(true, &mut pending, |buffer| {
+            delivered.push(buffer.as_bytes().to_vec());
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(delivered, vec![b"TESTINGGggggg".to_vec()]);
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn newer_capture_replaces_older_pending_capture() {
+        let mut pending = Some(ClipboardBuffer::new(b"old".to_vec()));
+        pending.replace(ClipboardBuffer::new(b"new".to_vec()));
+        let mut delivered = Vec::new();
+
+        dispatch_pending_capture_with(true, &mut pending, |buffer| {
+            delivered.push(buffer.as_bytes().to_vec());
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(delivered, vec![b"new".to_vec()]);
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn failed_delivery_keeps_pending_capture_for_retry() {
+        let mut pending = Some(ClipboardBuffer::new(b"retry me".to_vec()));
+
+        let error = dispatch_pending_capture_with(true, &mut pending, |_| {
+            Err("simulated clipboard failure".to_string())
+        })
+        .unwrap_err();
+
+        assert_eq!(error, "simulated clipboard failure");
+        assert_eq!(pending.as_ref().unwrap().as_bytes(), b"retry me");
+
+        let mut delivered = Vec::new();
+        dispatch_pending_capture_with(true, &mut pending, |buffer| {
+            delivered.push(buffer.as_bytes().to_vec());
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(delivered, vec![b"retry me".to_vec()]);
+        assert!(pending.is_none());
+    }
+}
+
 fn proxy(
     master: &OwnedFd,
     child: Pid,
@@ -1747,6 +1887,7 @@ fn proxy(
     let mut marker_scanner = MarkerScanner::new();
     let mut transcript = Transcript::default();
     let mut capture = CaptureState::default();
+    let mut pending_capture: Option<crate::clipboard::ClipboardBuffer> = None;
     let mut commands = Vec::new();
     // Set by the SKIP marker: the finished command line consisted only of
     // commands from the skip list. Consumed by the next END marker.
@@ -1979,6 +2120,13 @@ fn proxy(
                     for report in reports {
                         debug_log("focus_report", &format!("{report:?}"));
                         focus.handle(report);
+
+                        if report == crate::focus::FocusEvent::In {
+                            dispatch_pending_capture(
+                                focus.is_focused(),
+                                &mut pending_capture,
+                            )?;
+                        }
                     }
                     typed
                 }
@@ -2087,13 +2235,13 @@ fn proxy(
                             );
                             if block.finished() {
                                 // The paste ended inside a compound command.
-                                if focus.as_ref().is_some_and(|focus| focus.is_focused()) {
-                                    let rendered = render_command_block_report(block);
-                                    let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
-                                    crate::clipboard::process(&buffer)?;
-                                } else {
-                                    debug_log("clipboard_dispatch_skipped", "reason=terminal_unfocused command_block=incomplete");
-                                }
+                                let rendered = render_command_block_report(block);
+                                let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
+                                retain_or_dispatch_capture(
+                                    buffer,
+                                    focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                    &mut pending_capture,
+                                )?;
                                 command_block = None;
                             }
                         }
@@ -2139,13 +2287,13 @@ fn proxy(
                             if let Some(block) = command_block.as_mut() {
                                 block.line_completes(None, status);
                                 if block.finished() {
-                                    if focus.as_ref().is_some_and(|focus| focus.is_focused()) {
-                                        let rendered = render_command_block_report(block);
-                                        let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
-                                        crate::clipboard::process(&buffer)?;
-                                    } else {
-                                        debug_log("clipboard_dispatch_skipped", "reason=terminal_unfocused command_block=syntax_or_empty");
-                                    }
+                                    let rendered = render_command_block_report(block);
+                                    let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
+                                    retain_or_dispatch_capture(
+                                        buffer,
+                                        focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                        &mut pending_capture,
+                                    )?;
                                     command_block = None;
                                 }
                             }
@@ -2159,7 +2307,11 @@ fn proxy(
                         if repaste && command_block.is_none() {
                             if let Some(last) = crate::clipboard::last_copy() {
                                 debug_log("repaste", &format!("bytes={}", last.len()));
-                                crate::clipboard::process(&last)?;
+                                retain_or_dispatch_capture(
+                                    last,
+                                    focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                    &mut pending_capture,
+                                )?;
                             }
                             transcript = Transcript::default();
                             commands.clear();
@@ -2192,11 +2344,11 @@ fn proxy(
                                         block.results.len()
                                     ),
                                 );
-                                if focus.as_ref().is_some_and(|focus| focus.is_focused()) {
-                                    crate::clipboard::process(&buffer)?;
-                                } else {
-                                    debug_log("clipboard_dispatch_skipped", "reason=terminal_unfocused command_block=completed");
-                                }
+                                retain_or_dispatch_capture(
+                                    buffer,
+                                    focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                    &mut pending_capture,
+                                )?;
                                 command_block = None;
                             }
 
@@ -2228,18 +2380,18 @@ fn proxy(
                             ),
                         );
 
-                        if focus.as_ref().is_some_and(|focus| focus.is_focused()) {
-                            crate::clipboard::process(&buffer)?;
-                            debug_log(
-                                "clipboard_dispatch_ok",
-                                &format!(
-                                    "capturing_before={capturing_before} capturing_after={} captured_bytes={captured_bytes}",
-                                    capture.capturing
-                                ),
-                            );
-                        } else {
-                            debug_log("clipboard_dispatch_skipped", "reason=terminal_unfocused");
-                        }
+                        retain_or_dispatch_capture(
+                            buffer,
+                            focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                            &mut pending_capture,
+                        )?;
+                        debug_log(
+                            "clipboard_capture_retained",
+                            &format!(
+                                "capturing_before={capturing_before} capturing_after={} captured_bytes={captured_bytes}",
+                                capture.capturing
+                            ),
+                        );
 
                         transcript = Transcript::default();
                         commands.clear();
@@ -2282,23 +2434,22 @@ fn proxy(
     }
 
     let finalization_result = if let Some(block) = command_block.as_ref() {
-        if focus.as_ref().is_some_and(|focus| focus.is_focused()) {
-            let rendered = render_command_block_report(block);
-            let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
-            debug_log(
-                "command_block_incomplete_dispatch",
-                &format!(
-                    "lines={} consumed={} completed={}",
-                    block.lines.len(),
-                    block.consumed,
-                    block.results.len()
-                ),
-            );
-            crate::clipboard::process(&buffer)
-        } else {
-            debug_log("clipboard_dispatch_skipped", "reason=terminal_unfocused command_block=exit");
-            Ok(())
-        }
+        let rendered = render_command_block_report(block);
+        let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
+        debug_log(
+            "command_block_incomplete_dispatch",
+            &format!(
+                "lines={} consumed={} completed={}",
+                block.lines.len(),
+                block.consumed,
+                block.results.len()
+            ),
+        );
+        retain_or_dispatch_capture(
+            buffer,
+            focus.as_ref().is_none_or(|focus| focus.is_focused()),
+            &mut pending_capture,
+        )
     } else {
         Ok(())
     };
