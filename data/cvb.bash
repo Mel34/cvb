@@ -17,7 +17,7 @@ _cvb_restore_parent_directory() {
         IFS= read -r -d '' CVB_FINAL_PWD < <(printf '%s' "$encoded" | command base64 -d 2>/dev/null; printf '\0')
     fi
 
-    if [[ -n $CVB_FINAL_PWD ]] && builtin cd -- "$CVB_FINAL_PWD" >/dev/null 2>&1; then
+    if [[ $CVB_FINAL_PWD == /* ]] && builtin cd -- "$CVB_FINAL_PWD" >/dev/null 2>&1; then
         return 0
     fi
 
