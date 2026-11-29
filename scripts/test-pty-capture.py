@@ -906,7 +906,7 @@ fi""",
                 "delayed bracketed paste produces one complete command-block report",
                 len(clipboard_files(clipboard_dir)) == delayed_before + 1
                 and all(item in delayed_payload for item in (
-                    b"Command 1/1:\n    printf 'PTY_DELAYED_BRACKETED_PASTE\\n'",
+                    b"Command 1/1: printf 'PTY_DELAYED_BRACKETED_PASTE\\n'",
                     b"PTY_DELAYED_BRACKETED_PASTE",
                     b"Command block: 1 passed, 0 failed, 0 incomplete.",
                 )),
