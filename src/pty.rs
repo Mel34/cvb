@@ -2087,7 +2087,7 @@ fn proxy(
                             );
                             if block.finished() {
                                 // The paste ended inside a compound command.
-                                if focus.as_ref().is_none_or(|focus| focus.is_focused()) {
+                                if focus.as_ref().is_some_and(|focus| focus.is_focused()) {
                                     let rendered = render_command_block_report(block);
                                     let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
                                     crate::clipboard::process(&buffer)?;
@@ -2139,7 +2139,7 @@ fn proxy(
                             if let Some(block) = command_block.as_mut() {
                                 block.line_completes(None, status);
                                 if block.finished() {
-                                    if focus.as_ref().is_none_or(|focus| focus.is_focused()) {
+                                    if focus.as_ref().is_some_and(|focus| focus.is_focused()) {
                                         let rendered = render_command_block_report(block);
                                         let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
                                         crate::clipboard::process(&buffer)?;
@@ -2192,7 +2192,7 @@ fn proxy(
                                         block.results.len()
                                     ),
                                 );
-                                if focus.as_ref().is_none_or(|focus| focus.is_focused()) {
+                                if focus.as_ref().is_some_and(|focus| focus.is_focused()) {
                                     crate::clipboard::process(&buffer)?;
                                 } else {
                                     debug_log("clipboard_dispatch_skipped", "reason=terminal_unfocused command_block=completed");
@@ -2228,7 +2228,7 @@ fn proxy(
                             ),
                         );
 
-                        if focus.as_ref().is_none_or(|focus| focus.is_focused()) {
+                        if focus.as_ref().is_some_and(|focus| focus.is_focused()) {
                             crate::clipboard::process(&buffer)?;
                             debug_log(
                                 "clipboard_dispatch_ok",
@@ -2282,7 +2282,7 @@ fn proxy(
     }
 
     let finalization_result = if let Some(block) = command_block.as_ref() {
-        if focus.as_ref().is_none_or(|focus| focus.is_focused()) {
+        if focus.as_ref().is_some_and(|focus| focus.is_focused()) {
             let rendered = render_command_block_report(block);
             let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
             debug_log(
