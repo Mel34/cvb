@@ -888,7 +888,7 @@ fi""",
             delayed_body = b"printf 'PTY_DELAYED_BRACKETED_PASTE\n'\n"
             os.write(master, b"\x1b[200~" + delayed_body)
             time.sleep(2.1)
-            os.write(master, b"\\x1b[201~")
+            os.write(master, b"\x1b[201~")
             delayed_payloads = wait_for_payload(
                 clipboard_dir, delayed_before + 1
             )
