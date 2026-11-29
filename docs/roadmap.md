@@ -1,0 +1,23 @@
+# CVB Roadmap
+
+## 0.8.2
+
+### Shell lifecycle and working-directory synchronization
+- When a CVB session exits, return the invoking parent Bash shell to the last working directory used inside CVB.
+- Report directory changes from the CVB shell to the parent wrapper, including the final directory immediately before an explicit `exit`.
+- Handle deleted or otherwise inaccessible starting directories without leaving the parent shell stranded.
+- Preserve paths containing spaces and unusual characters; clean up the temporary handoff state on every exit path.
+- Add regression coverage for multiple directory changes, explicit exit after `cd`, and deletion of the original working directory while CVB is running.
+
+### Long-running command completion notifications
+- Detect command blocks that run long enough to warrant a completion notification.
+- Play a configurable or appropriately integrated completion sound when such a command block finishes.
+- Investigate updating the terminal title to indicate that a job has completed, without permanently overwriting the user's existing title or interfering with applications that manage it.
+- Define sensible behavior for foreground commands, compound command blocks, failures, and commands that finish while the terminal is not focused.
+
+### Intermittent pasted-code-block capture failure
+- Investigate intermittent cases where CVB does not reliably accept a pasted code block or subsequently capture its command output into the clipboard.
+- Trace the complete path from bracketed paste/input handling through shell prompt and continuation markers, command-block accounting, transcript capture, and clipboard dispatch.
+- Reproduce the failure reliably and add regression tests before changing behavior.
+- Verify multiline commands, compound commands, heredocs, rapid pastes, and output arriving across multiple PTY reads.
+
