@@ -2262,7 +2262,8 @@ fn proxy(
                 // Focus reports are for CVB, not for the shell or the picker.
                 let typed = match focus.as_mut() {
                     Some(focus) => {
-                        let (typed, reports) = focus_reports.feed(&buffer[..count], Instant::now());
+                        let (typed, reports) =
+                            focus_reports.feed(&buffer[..count], Instant::now());
                         for report in reports {
                             debug_log("focus_report", &format!("{report:?}"));
                             focus.handle(report);
