@@ -360,7 +360,8 @@ mod cwd_sync_tests {
         fs::create_dir_all(&parent).unwrap();
         fs::create_dir_all(&final_dir).unwrap();
 
-        let write_state = "printf '%s' \"$CVB_TEST_FINAL\" | base64 -w 0 > \"$CVB_CWD_FILE\"; printf '\\n' >> \"$CVB_CWD_FILE\"";
+        let write_state =
+            "printf '%s' \"$CVB_TEST_FINAL\" | base64 -w 0 > \"$CVB_CWD_FILE\"; printf '\\n' >> \"$CVB_CWD_FILE\"";
         let output = run_bash(
             &write_state,
             &[("CVB_TEST_FINAL", &final_dir), ("CVB_CWD_FILE", &cwd_file)],
@@ -446,7 +447,8 @@ mod cwd_sync_tests {
         fs::create_dir_all(&final_dir).unwrap();
         fs::create_dir_all(&home).unwrap();
 
-        let write_state = "printf '%s' \"$CVB_TEST_FINAL\" | base64 -w 0 > \"$CVB_CWD_FILE\"; printf '\\n' >> \"$CVB_CWD_FILE\"";
+        let write_state =
+            "printf '%s' \"$CVB_TEST_FINAL\" | base64 -w 0 > \"$CVB_CWD_FILE\"; printf '\\n' >> \"$CVB_CWD_FILE\"";
         let output = run_bash(
             write_state,
             &[("CVB_TEST_FINAL", &final_dir), ("CVB_CWD_FILE", &cwd_file)],
