@@ -885,8 +885,8 @@ fi""",
             # command buffer must not inherit the shorter patch-recognition
             # timeout while waiting for its closing bracketed-paste marker.
             delayed_before = len(clipboard_files(clipboard_dir))
-            delayed_body = b"printf 'PTY_DELAYED_BRACKETED_PASTE\\n'\\n"
-            os.write(master, b"\\x1b[200~" + delayed_body)
+            delayed_body = b"printf 'PTY_DELAYED_BRACKETED_PASTE\n'\n"
+            os.write(master, b"\x1b[200~" + delayed_body)
             time.sleep(2.1)
             os.write(master, b"\\x1b[201~")
             delayed_payloads = wait_for_payload(
