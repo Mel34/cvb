@@ -14,6 +14,8 @@ pub fn create_rcfile() -> Result<PathBuf, String> {
     env::var_os("CVB_HISTORY_FILE")
         .ok_or_else(|| "CVB: CVB_HISTORY_FILE is not set".to_string())?;
 
+    env::var_os("CVB_CWD_FILE").ok_or_else(|| "CVB: CVB_CWD_FILE is not set".to_string())?;
+
     let runtime_dir = env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .ok_or_else(|| "CVB: XDG_RUNTIME_DIR is not set".to_string())?;
@@ -184,4 +186,315 @@ fn timestamp_suffix() -> u32 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.subsec_nanos())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod cwd_sync_tests {
+    use super::bash_quote;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::{Command, Output};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_directory(label: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("cvb-cwd-{label}-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn run_bash(script: &str, env: &[(&str, &std::path::Path)]) -> Output {
+        let mut command = Command::new("bash");
+        command.args(["--noprofile", "--norc", "-c", script]);
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        command.output().expect("bash must be available")
+    }
+
+    fn control_script() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/cvb-control.bash")
+    }
+
+    fn wrapper_script() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/cvb.bash")
+    }
+
+    #[test]
+    fn exit_trap_records_final_directory_and_preserves_user_exit_trap() {
+        let root = test_directory("exit");
+        let first = root.join("first");
+        let final_dir = root.join("final directory");
+        let trap_dir = root.join("exit trap with 'quotes'\nand newline");
+        let cwd_file = root.join("cwd state");
+        let history_file = root.join("history");
+        let exit_marker = root.join("user exit trap ran");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&final_dir).unwrap();
+        fs::create_dir_all(&trap_dir).unwrap();
+
+        let script = format!(
+            "trap 'printf called > \"$CVB_TEST_EXIT_MARKER\"; cd -- \"$CVB_TEST_TRAP_DIR\"' EXIT\n\
+             source {} >/dev/null\n\
+             set -o history\n\
+             cd -- \"$CVB_TEST_FIRST\"\n\
+             cvb_control_prompt >/dev/null\n\
+             cd -- \"$CVB_TEST_FINAL\"\n\
+             exit 23",
+            bash_quote(&control_script())
+        );
+        let output = run_bash(
+            &script,
+            &[
+                ("CVB_CWD_FILE", &cwd_file),
+                ("CVB_TEST_FIRST", &first),
+                ("CVB_TEST_FINAL", &final_dir),
+                ("CVB_TEST_TRAP_DIR", &trap_dir),
+                ("CVB_TEST_EXIT_MARKER", &exit_marker),
+                ("HISTFILE", &history_file),
+            ],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(23),
+            "the user's EXIT trap must not replace the original exit status: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(exit_marker.exists(), "the user's EXIT trap must still run");
+
+        let readback = format!("base64 -d < {}", bash_quote(&cwd_file));
+        let output = Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", &readback])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout.as_slice(),
+            trap_dir.as_os_str().as_encoded_bytes()
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cvb_wrapper_returns_parent_shell_to_child_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = test_directory("wrapper");
+        let parent = root.join("parent");
+        let final_dir = root.join("child final with 'quotes'\nand newline");
+        let runtime = root.join("runtime");
+        let fake_bin = root.join("bin");
+        fs::create_dir_all(&parent).unwrap();
+        fs::create_dir_all(&final_dir).unwrap();
+        fs::create_dir_all(&runtime).unwrap();
+        fs::create_dir_all(&fake_bin).unwrap();
+
+        let fake_cvb = fake_bin.join("cvb");
+        let parent_exit_state = root.join("parent exit state");
+        fs::write(
+            &fake_cvb,
+            "#!/usr/bin/env bash\nprintf '%s' \"$CVB_TEST_FINAL\" | base64 -w 0 > \"$CVB_CWD_FILE\"\nprintf '\\n' >> \"$CVB_CWD_FILE\"\nexit 7\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_cvb, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut path = fake_bin.as_os_str().to_os_string();
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+
+        let script = format!(
+            "set -e\ntrap 'printf \"BEGIN%sEND:%s:%s:%s\" \"$PWD\" \"${{CVB_CWD_FILE-unset}}\" \"${{CVB_ACTIVE-unset}}\" \"${{CVB_PARENT_HISTORY_FILE-unset}}\" > \"$CVB_TEST_PARENT_EXIT_STATE\"' EXIT\nset -o history\nsource {}\ncd -- \"$CVB_TEST_PARENT\"\ncvb\nprintf UNREACHABLE",
+            bash_quote(&wrapper_script())
+        );
+        let output = Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", &script])
+            .env("PATH", path)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("CVB_TEST_PARENT", &parent)
+            .env("CVB_TEST_FINAL", &final_dir)
+            .env("CVB_TEST_PARENT_EXIT_STATE", &parent_exit_state)
+            .env("CVB_PARENT_HISTORY_FILE", "previous-parent-history")
+            .env("CVB_CWD_FILE", "previous-cwd-file")
+            .env_remove("CVB_ACTIVE")
+            .env_remove("CVB_HISTORY_FILE")
+            .env_remove("CVB_INIT_FILE")
+            .env_remove("HISTFILE")
+            .output()
+            .unwrap();
+
+        assert_eq!(
+            output.status.code(),
+            Some(7),
+            "bash status was unexpected: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read(&parent_exit_state).unwrap(),
+            format!(
+                "BEGIN{}END:previous-cwd-file:unset:previous-parent-history",
+                final_dir.display()
+            )
+            .as_bytes()
+        );
+        assert_eq!(
+            fs::read_dir(runtime.join("cvb")).unwrap().count(),
+            0,
+            "the wrapper must clean up all handoff and shell-state files"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parent_restore_uses_reported_path_and_falls_back_when_it_disappears() {
+        let root = test_directory("restore");
+        let parent = root.join("parent");
+        let final_dir = root.join("final path with spaces");
+        let cwd_file = root.join("cwd state");
+        fs::create_dir_all(&parent).unwrap();
+        fs::create_dir_all(&final_dir).unwrap();
+
+        let write_state = "printf '%s' \"$CVB_TEST_FINAL\" | base64 -w 0 > \"$CVB_CWD_FILE\"; printf '\\n' >> \"$CVB_CWD_FILE\"";
+        let output = run_bash(
+            &write_state,
+            &[("CVB_TEST_FINAL", &final_dir), ("CVB_CWD_FILE", &cwd_file)],
+        );
+        assert!(output.status.success());
+
+        let restore = format!(
+            "source {}; cd -- \"$CVB_TEST_PARENT\"; _cvb_restore_parent_directory \"$CVB_CWD_FILE\" \"$CVB_TEST_PARENT\" \"$CVB_TEST_PARENT\"; printf 'BEGIN%sEND' \"$PWD\"",
+            bash_quote(&wrapper_script())
+        );
+        let output = run_bash(
+            &restore,
+            &[("CVB_CWD_FILE", &cwd_file), ("CVB_TEST_PARENT", &parent)],
+        );
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout.as_slice(),
+            format!("BEGIN{}END", final_dir.display()).as_bytes()
+        );
+
+        fs::remove_dir_all(&final_dir).unwrap();
+        let output = run_bash(
+            &restore,
+            &[("CVB_CWD_FILE", &cwd_file), ("CVB_TEST_PARENT", &parent)],
+        );
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout.as_slice(),
+            format!("BEGIN{}END", parent.display()).as_bytes()
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cwd_handoff_is_data_and_never_executes_shell_content() {
+        let root = test_directory("data-only");
+        let parent = root.join("parent");
+        let cwd_file = root.join("malicious cwd state");
+        let marker = root.join("must not be created");
+        fs::create_dir_all(&parent).unwrap();
+        fs::write(&cwd_file, format!("$(touch '{}')", marker.display())).unwrap();
+
+        let script = format!(
+            "source {}; cd -- \"$CVB_TEST_PARENT\"; _cvb_restore_parent_directory \"$CVB_CWD_FILE\" \"$CVB_TEST_PARENT\" \"$CVB_TEST_PARENT\"; printf 'BEGIN%sEND' \"$PWD\"",
+            bash_quote(&wrapper_script())
+        );
+        let output = run_bash(
+            &script,
+            &[("CVB_CWD_FILE", &cwd_file), ("CVB_TEST_PARENT", &parent)],
+        );
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout.as_slice(),
+            format!("BEGIN{}END", parent.display()).as_bytes()
+        );
+        assert!(
+            !marker.exists(),
+            "cwd handoff contents must never be evaluated"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn valid_child_directory_wins_when_original_parent_was_deleted() {
+        let root = test_directory("child-wins");
+        let parent = root.join("parent to delete");
+        let final_dir = root.join("child final directory");
+        let home = root.join("home fallback");
+        let cwd_file = root.join("cwd state");
+        fs::create_dir_all(&parent).unwrap();
+        fs::create_dir_all(&final_dir).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        let write_state = "printf '%s' \"$CVB_TEST_FINAL\" | base64 -w 0 > \"$CVB_CWD_FILE\"; printf '\\n' >> \"$CVB_CWD_FILE\"";
+        let output = run_bash(
+            write_state,
+            &[("CVB_TEST_FINAL", &final_dir), ("CVB_CWD_FILE", &cwd_file)],
+        );
+        assert!(output.status.success());
+
+        let script = format!(
+            "source {}; cd -- \"$CVB_TEST_PARENT\"; rm -rf -- \"$CVB_TEST_PARENT\"; _cvb_restore_parent_directory \"$CVB_CWD_FILE\" \"$CVB_TEST_PARENT\" \"$CVB_TEST_PARENT\"; printf 'BEGIN%sEND' \"$PWD\"",
+            bash_quote(&wrapper_script())
+        );
+        let output = run_bash(
+            &script,
+            &[
+                ("CVB_CWD_FILE", &cwd_file),
+                ("CVB_TEST_PARENT", &parent),
+                ("HOME", &home),
+            ],
+        );
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout.as_slice(),
+            format!("BEGIN{}END", final_dir.display()).as_bytes()
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deleted_parent_directory_falls_back_to_home() {
+        let root = test_directory("deleted-parent");
+        let parent = root.join("parent to delete");
+        let home = root.join("home fallback");
+        let cwd_file = root.join("empty cwd state");
+        fs::create_dir_all(&parent).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(&cwd_file, "").unwrap();
+
+        let script = format!(
+            "source {}; cd -- \"$CVB_TEST_PARENT\"; rm -rf -- \"$CVB_TEST_PARENT\"; _cvb_restore_parent_directory \"$CVB_CWD_FILE\" \"$CVB_TEST_PARENT\" \"$CVB_TEST_PARENT\"; printf 'BEGIN%sEND' \"$PWD\"",
+            bash_quote(&wrapper_script())
+        );
+        let output = run_bash(
+            &script,
+            &[
+                ("CVB_CWD_FILE", &cwd_file),
+                ("CVB_TEST_PARENT", &parent),
+                ("HOME", &home),
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "bash failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            output.stdout.as_slice(),
+            format!("BEGIN{}END", home.display()).as_bytes()
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
 }

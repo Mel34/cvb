@@ -419,8 +419,10 @@ mod tests {
         );
 
         for line in wrapper.lines().filter(|line| line.contains("command cvb")) {
+            let command = line.trim().strip_prefix("if ").unwrap_or(line.trim());
+            let command = command.strip_suffix("; then").unwrap_or(command);
             assert!(
-                line.trim_end().ends_with("command cvb \"$@\""),
+                command.ends_with("command cvb \"$@\""),
                 "wrapper must only forward the user's own arguments: {line}"
             );
         }

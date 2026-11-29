@@ -11,6 +11,55 @@ CVB_TRACED_COMMANDS=()
 CVB_SAVED_PROMPT_COMMAND=()
 CVB_SAVED_PROMPT_IS_ARRAY=0
 
+# Track the child shell's current directory without creating executable state.
+# Base64 preserves all legal path bytes; the parent decodes it as data.
+cvb_control_save_directory() {
+    local directory=${PWD-}
+
+    [[ -n ${CVB_CWD_FILE-} ]] || return 0
+
+    if [[ -z $directory || $directory != /* || ! $directory -ef . ]]; then
+        # NUL-delimited reading preserves trailing newlines in physical paths.
+        IFS= read -r -d '' directory < <(pwd -P 2>/dev/null; printf '\0') || return 0
+        [[ -n $directory ]] || return 0
+        directory=${directory%$'\n'}
+    fi
+
+    if printf '%s' "$directory" | command base64 -w 0 >"$CVB_CWD_FILE" 2>/dev/null; then
+        printf '\n' >>"$CVB_CWD_FILE" 2>/dev/null || :
+    fi
+    return 0
+}
+
+# Preserve an EXIT trap installed by the user's .bashrc.
+CVB_SAVED_EXIT_COMMAND=
+CVB_SAVED_EXIT_SPEC=$(trap -p EXIT)
+if [[ -n $CVB_SAVED_EXIT_SPEC ]]; then
+    CVB_SAVED_EXIT_SPEC=${CVB_SAVED_EXIT_SPEC#trap -- }
+    CVB_SAVED_EXIT_SPEC=${CVB_SAVED_EXIT_SPEC% EXIT}
+    eval "CVB_SAVED_EXIT_COMMAND=$CVB_SAVED_EXIT_SPEC"
+fi
+
+cvb_control_exit() {
+    local status=$?
+
+    trap - EXIT
+    cvb_control_save_directory
+
+    if [[ -n $CVB_SAVED_EXIT_COMMAND ]]; then
+        if (exit "$status"); then
+            eval "$CVB_SAVED_EXIT_COMMAND" || :
+        else
+            eval "$CVB_SAVED_EXIT_COMMAND" || :
+        fi
+        cvb_control_save_directory
+    fi
+
+    return "$status"
+}
+
+trap cvb_control_exit EXIT
+
 # History
 #
 # Keep the user's normal Bash history settings. The CVB session temporarily
@@ -23,9 +72,12 @@ CVB_SAVED_PROMPT_IS_ARRAY=0
 cvb_control_debug() {
     local command=$BASH_COMMAND
 
-    if [[ $command == exit || $command == exit[[:space:]]* ]]; then
+    if [[ $command == exit || $command == exit[[:space:]]* || $command == logout || $command == logout[[:space:]]* ]]; then
+        cvb_control_save_directory
         history -d "$HISTCMD"
         set +o history
+    elif [[ $command == exec || $command == exec[[:space:]]* ]]; then
+        cvb_control_save_directory
     fi
 
     # Record only top-level commands. FUNCNAME holds just this trap function
@@ -119,6 +171,9 @@ cvb_control_prompt() {
         cvb_control_restore_status "$status"
         eval "${CVB_SAVED_PROMPT_COMMAND[0]}"
     fi
+
+    cvb_control_save_directory
+    cvb_control_restore_status "$status"
 }
 
 if declare -p PROMPT_COMMAND &>/dev/null; then
@@ -155,6 +210,9 @@ declare -F _cvb_complete >/dev/null 2>&1 && complete -F _cvb_complete cvb
 bind -m emacs '"\e[9999~": redraw-current-line' 2>/dev/null
 bind -m vi-insert '"\e[9999~": redraw-current-line' 2>/dev/null
 bind -m vi-command '"\e[9999~": redraw-current-line' 2>/dev/null
+
+# Save the startup directory before the first prompt or command.
+cvb_control_save_directory
 
 cvb() {
     if [[ -z "$1" ]]; then
