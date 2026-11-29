@@ -320,7 +320,6 @@ mod cwd_sync_tests {
             .env_remove("CVB_ACTIVE")
             .env_remove("CVB_CWD_FILE")
             .env_remove("CVB_HISTORY_FILE")
-            .env_remove("CVB_PARENT_HISTORY_FILE")
             .env_remove("CVB_INIT_FILE")
             .env_remove("HISTFILE")
             .output()
