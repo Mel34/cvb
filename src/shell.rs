@@ -398,6 +398,40 @@ mod cwd_sync_tests {
     }
 
     #[test]
+    fn cwd_handoff_is_data_and_never_executes_shell_content() {
+        let root = test_directory("data-only");
+        let parent = root.join("parent");
+        let cwd_file = root.join("malicious cwd state");
+        let marker = root.join("must not be created");
+        fs::create_dir_all(&parent).unwrap();
+        fs::write(
+            &cwd_file,
+            format!("$(touch '{}')", marker.display()),
+        )
+        .unwrap();
+
+        let script = format!(
+            "source {}; cd -- \"$CVB_TEST_PARENT\"; _cvb_restore_parent_directory \"$CVB_CWD_FILE\" \"$CVB_TEST_PARENT\" \"$CVB_TEST_PARENT\"; printf 'BEGIN%sEND' \"$PWD\"",
+            bash_quote(&wrapper_script())
+        );
+        let output = run_bash(
+            &script,
+            &[
+                ("CVB_CWD_FILE", &cwd_file),
+                ("CVB_TEST_PARENT", &parent),
+            ],
+        );
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout.as_slice(),
+            format!("BEGIN{}END", parent.display()).as_bytes()
+        );
+        assert!(!marker.exists(), "cwd handoff contents must never be evaluated");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn valid_child_directory_wins_when_original_parent_was_deleted() {
         let root = test_directory("child-wins");
         let parent = root.join("parent to delete");
