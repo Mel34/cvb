@@ -863,10 +863,7 @@ mod tests {
 
         let (events, recognizer) = run(&input, &[usize::MAX], true);
 
-        assert_eq!(
-            events,
-            vec![PasteEvent::CommandBlock { body }],
-        );
+        assert_eq!(events, vec![PasteEvent::CommandBlock { body }],);
         assert_eq!(recognizer.pending(), Pending::Nothing);
     }
 
