@@ -2,6 +2,8 @@
 
 ## 0.8.2
 
+**Next up:** Shell lifecycle and working-directory synchronization — return the invoking parent Bash shell to CVB's last working directory when CVB exits.
+
 ### Shell lifecycle and working-directory synchronization
 - When a CVB session exits, return the invoking parent Bash shell to the last working directory used inside CVB.
 - Report directory changes from the CVB shell to the parent wrapper, including the final directory immediately before an explicit `exit`.
