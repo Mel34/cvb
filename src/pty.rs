@@ -177,8 +177,8 @@ impl CommandBlockCapture {
             Some((status, rendered)) => {
                 self.executed_any = true;
                 self.results.push(BlockResult {
-                source,
-                status,
+                    source,
+                    status,
                     rendered,
                 });
             }
@@ -242,7 +242,10 @@ fn notify_command_block_completion(
 
 #[cfg(test)]
 mod command_block_notification_tests {
-    use super::{COMMAND_BLOCK_NOTIFICATION_THRESHOLD, should_notify_command_block_completion};
+    use super::{
+        COMMAND_BLOCK_NOTIFICATION_THRESHOLD, CommandBlockCapture,
+        should_notify_command_block_completion,
+    };
     use std::time::Duration;
 
     #[test]
@@ -258,6 +261,15 @@ mod command_block_notification_tests {
         let elapsed = COMMAND_BLOCK_NOTIFICATION_THRESHOLD + Duration::from_millis(1);
         assert!(should_notify_command_block_completion(elapsed, true));
         assert!(!should_notify_command_block_completion(elapsed, false));
+    }
+
+    #[test]
+    fn only_blocks_that_executed_a_command_are_notification_candidates() {
+        let mut block = CommandBlockCapture::new(b"true\n");
+        assert!(!block.executed_any);
+
+        block.line_completes(Some((0, Vec::new())), 0);
+        assert!(block.executed_any);
     }
 
     #[test]
