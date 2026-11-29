@@ -60,8 +60,8 @@ impl FocusTracker {
     }
 
     fn process_input(&mut self, input: &[u8]) -> Vec<u8> {
-        const FOCUS_IN: &[u8] = b"\\x1b[I";
-        const FOCUS_OUT: &[u8] = b"\\x1b[O";
+        const FOCUS_IN: &[u8] = b"\x1b[I";
+        const FOCUS_OUT: &[u8] = b"\x1b[O";
 
         let mut output = Vec::with_capacity(input.len());
 
@@ -685,10 +685,10 @@ mod tests {
     fn focus_tracker_detects_focus_out_and_focus_in() {
         let mut tracker = FocusTracker::new();
 
-        assert!(tracker.process_input(b"\\x1b[O").is_empty());
+        assert!(tracker.process_input(b"\x1b[O").is_empty());
         assert!(!tracker.is_focused());
 
-        assert!(tracker.process_input(b"\\x1b[I").is_empty());
+        assert!(tracker.process_input(b"\x1b[I").is_empty());
         assert!(tracker.is_focused());
     }
 
@@ -696,7 +696,7 @@ mod tests {
     fn focus_tracker_handles_split_focus_sequences() {
         let mut tracker = FocusTracker::new();
 
-        assert!(tracker.process_input(b"\\x1b").is_empty());
+        assert!(tracker.process_input(b"\x1b").is_empty());
         assert!(tracker.is_focused());
         assert!(tracker.process_input(b"[O").is_empty());
         assert!(!tracker.is_focused());
