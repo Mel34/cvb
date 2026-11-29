@@ -11,6 +11,53 @@ CVB_TRACED_COMMANDS=()
 CVB_SAVED_PROMPT_COMMAND=()
 CVB_SAVED_PROMPT_IS_ARRAY=0
 
+# Keep the parent Bash shell's directory synchronized with this child session.
+# Bash %q produces a reusable assignment that preserves spaces, quotes,
+# newlines and other shell-special characters in the path.
+cvb_control_save_directory() {
+    local directory=${PWD-}
+
+    [[ -n ${CVB_CWD_FILE-} ]] || return 0
+
+    # PWD is logical (and may be stale). Keep it when it still names this
+    # directory; otherwise ask the kernel for the physical path. If getcwd
+    # fails, the current directory was likely removed and the parent will
+    # choose a safe fallback.
+    if [[ -z $directory || ! $directory -ef . ]]; then
+        directory=$(pwd -P 2>/dev/null) || return 0
+    fi
+
+    printf 'CVB_FINAL_PWD=%q\\n' "$directory" >"$CVB_CWD_FILE" 2>/dev/null || :
+    return 0
+}
+
+# Preserve an EXIT trap installed by the user's .bashrc. Bash quotes the
+# saved command in a form that can be evaluated as a shell assignment.
+CVB_SAVED_EXIT_COMMAND=
+CVB_SAVED_EXIT_SPEC=$(trap -p EXIT)
+if [[ -n $CVB_SAVED_EXIT_SPEC ]]; then
+    CVB_SAVED_EXIT_SPEC=${CVB_SAVED_EXIT_SPEC#trap -- }
+    CVB_SAVED_EXIT_SPEC=${CVB_SAVED_EXIT_SPEC% EXIT}
+    eval "CVB_SAVED_EXIT_COMMAND=$CVB_SAVED_EXIT_SPEC"
+fi
+
+cvb_control_exit() {
+    local status=$?
+
+    trap - EXIT
+    cvb_control_save_directory
+
+    if [[ -n $CVB_SAVED_EXIT_COMMAND ]]; then
+        cvb_control_restore_status "$status"
+        eval "$CVB_SAVED_EXIT_COMMAND"
+        cvb_control_save_directory
+    fi
+
+    return "$status"
+}
+
+trap cvb_control_exit EXIT
+
 # History
 #
 # Keep the user's normal Bash history settings. The CVB session temporarily
@@ -23,7 +70,11 @@ CVB_SAVED_PROMPT_IS_ARRAY=0
 cvb_control_debug() {
     local command=$BASH_COMMAND
 
-    if [[ $command == exit || $command == exit[[:space:]]* ]]; then
+    # Save before commands such as exit or exec, which may not reach the
+    # next prompt (and therefore cannot rely on PROMPT_COMMAND).
+    cvb_control_save_directory
+
+    if [[ $command == exit || $command == exit[[:space:]]* || $command == logout || $command == logout[[:space:]]* ]]; then
         history -d "$HISTCMD"
         set +o history
     fi
@@ -119,6 +170,8 @@ cvb_control_prompt() {
         cvb_control_restore_status "$status"
         eval "${CVB_SAVED_PROMPT_COMMAND[0]}"
     fi
+
+    cvb_control_save_directory
 }
 
 if declare -p PROMPT_COMMAND &>/dev/null; then
@@ -155,6 +208,9 @@ declare -F _cvb_complete >/dev/null 2>&1 && complete -F _cvb_complete cvb
 bind -m emacs '"\e[9999~": redraw-current-line' 2>/dev/null
 bind -m vi-insert '"\e[9999~": redraw-current-line' 2>/dev/null
 bind -m vi-command '"\e[9999~": redraw-current-line' 2>/dev/null
+
+# Record the initial directory before the first command runs.
+cvb_control_save_directory
 
 cvb() {
     if [[ -z "$1" ]]; then
