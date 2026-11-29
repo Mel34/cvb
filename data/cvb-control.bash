@@ -48,8 +48,11 @@ cvb_control_exit() {
     cvb_control_save_directory
 
     if [[ -n $CVB_SAVED_EXIT_COMMAND ]]; then
-        cvb_control_restore_status "$status"
-        eval "$CVB_SAVED_EXIT_COMMAND"
+        if cvb_control_restore_status "$status"; then
+            eval "$CVB_SAVED_EXIT_COMMAND" || :
+        else
+            eval "$CVB_SAVED_EXIT_COMMAND" || :
+        fi
         cvb_control_save_directory
     fi
 
@@ -68,7 +71,6 @@ trap cvb_control_exit EXIT
 # History stays disabled during all initialization because Bash records later
 # lines of a sourced rcfile once `set -o history` is enabled.
 cvb_control_debug() {
-    local status=$?
     local command=$BASH_COMMAND
 
     # Save before commands such as exit or exec, which may not reach the
@@ -88,8 +90,6 @@ cvb_control_debug() {
         CVB_TRACED_COMMANDS+=("$command")
         cvb_control_emit_command "$command"
     fi
-
-    return "$status"
 }
 
 cvb_control_history_start() {
