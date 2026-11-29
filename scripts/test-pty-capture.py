@@ -144,14 +144,18 @@ def wait_for_payload(directory, count, timeout=10):
     raise TimeoutError(f"timed out waiting for clipboard payload {count}")
 
 
-def run_command(name, command, clipboard_dir, expected, forbidden=()):
+def run_command(
+    name, command, clipboard_dir, expected, forbidden=(), focus_after=False
+):
     before = len(clipboard_files(clipboard_dir))
     os.write(master, command.encode("utf-8") + b"\n")
+    # Wait for the shell command to finish before waiting for clipboard
+    # publication. Capture may be deferred while the terminal is unfocused.
+    read_until_end_marker()
+    if focus_after:
+        os.write(master, b"\x1b[I")
     payloads = wait_for_payload(clipboard_dir, before + 1)
     payload = payloads[before]
-    # Clipboard publication can precede the shell's END marker. Wait until
-    # the command has fully completed before sending the next test input.
-    read_until_end_marker()
 
     check(
         name,
@@ -347,8 +351,8 @@ number = len(files) + 1
                 "printf 'PTY_FOCUS_%s\\n' \x1b[Oab\x1b[Ic\x1b[O",
                 clipboard_dir,
                 (b"PTY_FOCUS_abc",),
+                focus_after=True,
             )
-            os.write(master, b"\x1b[I")
 
             del buffer[:]
             run_command(
