@@ -17,7 +17,81 @@ use crate::control::{ControlChannel, ControlMessage};
 ioctl_read_bad!(tiocgwinsz, libc::TIOCGWINSZ, Winsize);
 ioctl_write_ptr_bad!(tiocswinsz, libc::TIOCSWINSZ, Winsize);
 
+
 const CONTROL_FD: i32 = 3;
+
+struct FocusReporting;
+
+impl FocusReporting {
+    fn enable() -> Result<Self, String> {
+        let mut stdout = io::stdout().lock();
+        stdout
+            .write_all(b"\x1b[?1004h")
+            .and_then(|()| stdout.flush())
+            .map_err(|error| format!("CVB: unable to enable terminal focus reporting: {error}"))?;
+        Ok(Self)
+    }
+}
+
+impl Drop for FocusReporting {
+    fn drop(&mut self) {
+        let mut stdout = io::stdout().lock();
+        let _ = stdout.write_all(b"\x1b[?1004l");
+        let _ = stdout.flush();
+    }
+}
+
+#[derive(Debug)]
+struct FocusTracker {
+    pending: Vec<u8>,
+    focused: bool,
+}
+
+impl FocusTracker {
+    fn new() -> Self {
+        Self {
+            pending: Vec::with_capacity(3),
+            focused: true,
+        }
+    }
+
+    fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    fn process_input(&mut self, input: &[u8]) -> Vec<u8> {
+        const FOCUS_IN: &[u8] = b"\\x1b[I";
+        const FOCUS_OUT: &[u8] = b"\\x1b[O";
+
+        let mut output = Vec::with_capacity(input.len());
+
+        for byte in input {
+            self.pending.push(*byte);
+
+            loop {
+                if self.pending == FOCUS_IN {
+                    self.focused = true;
+                    self.pending.clear();
+                    break;
+                }
+
+                if self.pending == FOCUS_OUT {
+                    self.focused = false;
+                    self.pending.clear();
+                    break;
+                }
+
+                if FOCUS_IN.starts_with(&self.pending) || FOCUS_OUT.starts_with(&self.pending) {
+                    break;
+                }
+
+                output.push(self.pending.remove(0));
+            }
+        }
+
+        output
+    }
+}
 
 static mut SIGWINCH_PIPE: Option<i32> = None;
 
@@ -261,6 +335,8 @@ fn proxy(
     let mut capturing_output = false;
     let mut copy_output = false;
     let mut waiting_for_clipboard = false;
+    let _focus_reporting = FocusReporting::enable()?;
+    let mut focus_tracker = FocusTracker::new();
 
     loop {
         clipboard.dispatch_pending()?;
@@ -375,6 +451,7 @@ fn proxy(
                     &mut command_output,
                     &mut capturing_output,
                     &mut copy_output,
+                    focus_tracker.is_focused(),
                 )?;
             }
         }
@@ -395,8 +472,12 @@ fn proxy(
                 break;
             }
 
-            write(master.as_fd(), &buffer[..count])
-                .map_err(|error| format!("CVB: PTY write failed: {error}"))?;
+            let forwarded = focus_tracker.process_input(&buffer[..count]);
+
+            if !forwarded.is_empty() {
+                write(master.as_fd(), &forwarded)
+                    .map_err(|error| format!("CVB: PTY write failed: {error}"))?;
+            }
         }
 
         if master_events.contains(nix::poll::PollFlags::POLLIN) {
@@ -433,6 +514,7 @@ fn handle_control_message(
     command_output: &mut Vec<u8>,
     capturing_output: &mut bool,
     copy_output: &mut bool,
+    terminal_focused: bool,
 ) -> Result<(), String> {
     match message {
         ControlMessage::Start {
@@ -448,7 +530,7 @@ fn handle_control_message(
         ControlMessage::End { id: _, status: _ } => {
             *capturing_output = false;
 
-            if !*copy_output {
+            if !*copy_output || !terminal_focused {
                 return Ok(());
             }
 
@@ -592,7 +674,41 @@ fn status_to_code(status: WaitStatus) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::postprocess_output;
+    use super::{FocusTracker, postprocess_output};
+
+    #[test]
+    fn focus_tracker_starts_focused() {
+        assert!(FocusTracker::new().is_focused());
+    }
+
+    #[test]
+    fn focus_tracker_detects_focus_out_and_focus_in() {
+        let mut tracker = FocusTracker::new();
+
+        assert!(tracker.process_input(b"\\x1b[O").is_empty());
+        assert!(!tracker.is_focused());
+
+        assert!(tracker.process_input(b"\\x1b[I").is_empty());
+        assert!(tracker.is_focused());
+    }
+
+    #[test]
+    fn focus_tracker_handles_split_focus_sequences() {
+        let mut tracker = FocusTracker::new();
+
+        assert!(tracker.process_input(b"\\x1b").is_empty());
+        assert!(tracker.is_focused());
+        assert!(tracker.process_input(b"[O").is_empty());
+        assert!(!tracker.is_focused());
+    }
+
+    #[test]
+    fn focus_tracker_preserves_non_focus_input() {
+        let mut tracker = FocusTracker::new();
+
+        assert_eq!(tracker.process_input(b"hello\\r\\n"), b"hello\\r\\n");
+        assert!(tracker.is_focused());
+    }
 
     #[test]
     fn preserves_plain_output() {
