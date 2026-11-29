@@ -2100,22 +2100,6 @@ fn proxy(
                 Err(error) => return Err(format!("CVB: PTY poll failed: {error}")),
             }
 
-            // A held partial marker (an Escape key) or a stalled patch paste goes to
-            // the shell once its deadline has passed.
-            let now = Instant::now();
-            let due = patch_input.flush_if_due(now);
-            if !due.is_empty() {
-                dispatch_paste_events(
-                    due,
-                    master,
-                    child,
-                    &stdout,
-                    &mut screen_terminal,
-                    &mut patch_state,
-                    &mut command_block,
-                )?;
-            }
-
             let picker_due = patch_state
                 .picker
                 .as_mut()
@@ -2321,6 +2305,22 @@ fn proxy(
                 let events = patch_input.feed(&focus_prefix, !capture.capturing, now);
                 dispatch_paste_events(
                     events,
+                    master,
+                    child,
+                    &stdout,
+                    &mut screen_terminal,
+                    &mut patch_state,
+                    &mut command_block,
+                )?;
+            }
+
+            // Consume bytes reported readable by poll() before expiring a paste.
+            // The closing marker may already be queued when the paste deadline
+            // passes; feeding it first lets the recognizer complete the block.
+            let paste_due = patch_input.flush_if_due(Instant::now());
+            if !paste_due.is_empty() {
+                dispatch_paste_events(
+                    paste_due,
                     master,
                     child,
                     &stdout,
