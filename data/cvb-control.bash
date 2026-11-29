@@ -26,9 +26,10 @@ cvb_control_save_directory() {
     if [[ -z $directory || ! $directory -ef . ]]; then
         # Read a NUL-delimited value so command substitution cannot strip
         # trailing newlines that are part of a legal directory name.
-        IFS= read -r -d '' directory < <(pwd -P 2>/dev/null; printf '\\0') || return 0
+        IFS= read -r -d '' directory < <(pwd -P 2>/dev/null; printf '\0') || return 0
         [[ -n $directory ]] || return 0
-        directory=${directory%
+        directory=${directory%$'\n'}
+    fi
 
     printf 'CVB_FINAL_PWD=%q\n' "$directory" >"$CVB_CWD_FILE" 2>/dev/null || :
     return 0
