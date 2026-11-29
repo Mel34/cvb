@@ -235,6 +235,7 @@ mod cwd_sync_tests {
         let final_dir = root.join("final directory");
         let trap_dir = root.join("exit trap with 'quotes'\nand newline");
         let cwd_file = root.join("cwd state");
+        let history_file = root.join("history");
         let exit_marker = root.join("user exit trap ran");
         fs::create_dir_all(&first).unwrap();
         fs::create_dir_all(&final_dir).unwrap();
@@ -258,6 +259,7 @@ mod cwd_sync_tests {
                 ("CVB_TEST_FINAL", &final_dir),
                 ("CVB_TEST_TRAP_DIR", &trap_dir),
                 ("CVB_TEST_EXIT_MARKER", &exit_marker),
+                ("HISTFILE", &history_file),
             ],
         );
         assert!(
