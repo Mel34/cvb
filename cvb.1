@@ -56,6 +56,8 @@ Start a resident CVB Bash session. The Bash wrapper must have been sourced (see 
 
 Commands entered in the session are captured when they complete. Their visible terminal output is copied to the Wayland clipboard.
 
+Automatic command-output capture writes to the clipboard only when the terminal window has keyboard focus at command completion. If the window loses focus while a command is running, that command's automatic clipboard write is skipped. Explicit file and directory bridging, screen capture, and cvb repaste are unaffected.
+
 The active session is indicated by a red dot in the shell prompt. The session ends with the shell's own
 .BR exit .
 .TP
