@@ -72,7 +72,7 @@ cvb() {
 
         umask 077
 
-        cwd_file=$(command mktemp "$runtime_dir/cwd-$-XXXXXX") || {
+        cwd_file=$(command mktemp "$runtime_dir/cwd-XXXXXX") || {
             printf 'CVB: unable to create working-directory handoff file\n' >&2
             rm -f "$init_file" "$history_file" "$parent_history_file"
             umask "$previous_umask"
