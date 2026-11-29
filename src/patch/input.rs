@@ -14,7 +14,7 @@ use crate::patch::paste::{PasteEvent, PasteRecognizer, Pending};
 /// How long a lone Escape (or other partial marker) is held.
 pub(crate) const PARTIAL_MARKER_WAIT: Duration = Duration::from_millis(30);
 /// How long a possible patch may stay silent before it is passed through.
-pub(crate) const PASTE_STALL_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const PATCH_STALL_WAIT: Duration = Duration::from_secs(2);
 /// Ordinary command pastes get time to complete even when clipboard delivery pauses.
 pub(crate) const COMMAND_PASTE_STALL_WAIT: Duration = Duration::from_secs(30);
 
@@ -70,7 +70,7 @@ impl PatchInput {
         self.deadline = match self.recognizer.pending() {
             Pending::Nothing => None,
             Pending::PartialMarker => Some(now + PARTIAL_MARKER_WAIT),
-            Pending::Paste => Some(now + PASTE_STALL_WAIT),
+            Pending::Paste => Some(now + PATCH_STALL_WAIT),
             Pending::CommandPaste => Some(now + COMMAND_PASTE_STALL_WAIT),
         };
     }
@@ -138,11 +138,11 @@ mod tests {
                 .flush_if_due(t0 + Duration::from_millis(2100))
                 .is_empty()
         );
-        let events = input.flush_if_due(t1 + PASTE_STALL_WAIT);
+        let events = input.flush_if_due(t1 + PATCH_STALL_WAIT);
         let mut expected = head.to_vec();
         expected.extend_from_slice(b"@@\n");
         assert_eq!(forwarded(&events), expected);
-        assert_eq!(input.poll_timeout_ms(t1 + PASTE_STALL_WAIT), None);
+        assert_eq!(input.poll_timeout_ms(t1 + PATCH_STALL_WAIT), None);
     }
 
     #[test]
@@ -156,7 +156,7 @@ mod tests {
 
         // A command paste is not abandoned by the shorter patch timeout.
         assert!(input
-            .flush_if_due(start + PASTE_STALL_WAIT)
+            .flush_if_due(start + PATCH_STALL_WAIT)
             .is_empty());
 
         // Even if the closing marker arrives exactly at the command deadline,
@@ -180,7 +180,7 @@ mod tests {
         assert!(input.feed(b"\x1b[200~", true, start).is_empty());
         assert_eq!(input.poll_timeout_ms(start), Some(30_000));
         assert!(input
-            .flush_if_due(start + PASTE_STALL_WAIT)
+            .flush_if_due(start + PATCH_STALL_WAIT)
             .is_empty());
 
         let body = b"printf 'arrived after a pause'\n";
