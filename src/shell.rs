@@ -333,7 +333,7 @@ mod cwd_sync_tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(
-            output.stdout,
+            output.stdout.as_slice(),
             format!("BEGIN{}END:unset:unset", final_dir.display()).as_bytes()
         );
         assert_eq!(
@@ -406,8 +406,7 @@ mod cwd_sync_tests {
         fs::create_dir_all(&final_dir).unwrap();
         fs::create_dir_all(&home).unwrap();
 
-        let write_state =
-            "printf 'CVB_FINAL_PWD=%q' \"$CVB_TEST_FINAL\" > \"$CVB_CWD_FILE\"";
+        let write_state = "printf 'CVB_FINAL_PWD=%q' \"$CVB_TEST_FINAL\" > \"$CVB_CWD_FILE\"";
         let output = run_bash(
             write_state,
             &[("CVB_TEST_FINAL", &final_dir), ("CVB_CWD_FILE", &cwd_file)],
@@ -428,7 +427,7 @@ mod cwd_sync_tests {
         );
         assert!(output.status.success());
         assert_eq!(
-            output.stdout,
+            output.stdout.as_slice(),
             format!("BEGIN{}END", final_dir.display()).as_bytes()
         );
 
