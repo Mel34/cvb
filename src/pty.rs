@@ -1924,7 +1924,7 @@ mod pending_capture_tests {
         let mut pending = Some(ClipboardBuffer::new(b"long-running command output".to_vec()));
         let mut delivered = Vec::new();
 
-        let (first_bytes, first_events) = parser.feed(b"\\x1b[", Instant::now());
+        let (first_bytes, first_events) = parser.feed(b"\x1b[", Instant::now());
         assert!(first_bytes.is_empty());
         assert!(first_events.is_empty());
         dispatch_pending_capture_with(false, &mut pending, |buffer| {
