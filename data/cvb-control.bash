@@ -12,8 +12,7 @@ CVB_SAVED_PROMPT_COMMAND=()
 CVB_SAVED_PROMPT_IS_ARRAY=0
 
 # Keep the parent Bash shell's directory synchronized with this child session.
-# Bash %q produces a reusable assignment that preserves spaces, quotes,
-# newlines and other shell-special characters in the path.
+# Base64 keeps the handoff file data-only while preserving every path byte.
 cvb_control_save_directory() {
     local directory=${PWD-}
 
@@ -31,7 +30,9 @@ cvb_control_save_directory() {
         directory=${directory%$'\n'}
     fi
 
-    printf 'CVB_FINAL_PWD=%q\n' "$directory" >"$CVB_CWD_FILE" 2>/dev/null || :
+    if printf '%s' "$directory" | base64 -w 0 >"$CVB_CWD_FILE" 2>/dev/null; then
+        printf '\n' >>"$CVB_CWD_FILE" 2>/dev/null || :
+    fi
     return 0
 }
 
