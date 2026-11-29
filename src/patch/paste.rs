@@ -28,8 +28,10 @@
 pub(crate) const PASTE_START: &[u8] = b"\x1b[200~";
 /// End of a bracketed paste.
 pub(crate) const PASTE_END: &[u8] = b"\x1b[201~";
-/// Largest paste that is held back (below the 4 MB Mutter clipboard truncation).
+/// Largest patch paste held for recognition (below Mutter's 4 MB clipboard limit).
 pub(crate) const MAX_PATCH_BYTES: usize = 3 * 1024 * 1024;
+/// Ordinary command pastes are independent of patch size and may be substantially larger.
+pub(crate) const MAX_COMMAND_PASTE_BYTES: usize = 16 * 1024 * 1024;
 
 const BEGIN: &[u8] = b"*** Begin Patch";
 const DIFF_GIT: &[u8] = b"diff --git ";
@@ -69,8 +71,10 @@ pub(crate) enum Pending {
     /// A few bytes that might be the start of a paste marker (for example a lone
     /// Escape key). Flush after a very short wait.
     PartialMarker,
-    /// A paste that may still be a patch. Flush after a longer wait.
+    /// A paste that may still be a patch. Flush after the patch wait.
     Paste,
+    /// An ordinary command paste waiting for its closing bracketed-paste marker.
+    CommandPaste,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,7 +259,8 @@ impl PasteRecognizer {
     /// Reports what is held back.
     pub(crate) fn pending(&self) -> Pending {
         match self.state {
-            State::Sniff | State::CommandBuffer | State::Buffer => Pending::Paste,
+            State::Sniff | State::Buffer => Pending::Paste,
+            State::CommandBuffer => Pending::CommandPaste,
             State::Normal | State::Foreign if !self.buf.is_empty() => Pending::PartialMarker,
             _ => Pending::Nothing,
         }
@@ -465,7 +470,7 @@ impl PasteRecognizer {
 
     /// Ordinary command paste: wait for the closing marker before forwarding.
     fn step_command_buffer(&mut self, events: &mut Vec<PasteEvent>) -> bool {
-        if self.buf.len() > MAX_PATCH_BYTES {
+        if self.buf.len() > MAX_COMMAND_PASTE_BYTES {
             self.give_up(events);
             return true;
         }
