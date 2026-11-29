@@ -112,6 +112,18 @@ impl ReportParser {
         (kept, events)
     }
 
+    /// Process bytes already reported readable before checking an expired timeout.
+    /// A completed focus report must win over timeout expiration.
+    pub fn feed_before_timeout(
+        &mut self,
+        input: &[u8],
+        now: Instant,
+    ) -> (Vec<u8>, Vec<FocusEvent>, Vec<u8>) {
+        let (bytes, events) = self.feed(input, now);
+        let expired = self.flush_if_due(now);
+        (bytes, events, expired)
+    }
+
     /// Milliseconds until an incomplete prefix must be passed through as input.
     pub fn poll_timeout_ms(&self, now: Instant) -> Option<u16> {
         let deadline = self.deadline?;
