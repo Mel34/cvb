@@ -296,6 +296,7 @@ mod cwd_sync_tests {
         fs::create_dir_all(&fake_bin).unwrap();
 
         let fake_cvb = fake_bin.join("cvb");
+        let parent_exit_state = root.join("parent exit state");
         fs::write(
             &fake_cvb,
             "#!/usr/bin/env bash\nprintf '%s' \"$CVB_TEST_FINAL\" | base64 -w 0 > \"$CVB_CWD_FILE\"\nprintf '\\n' >> \"$CVB_CWD_FILE\"\nexit 7\n",
@@ -308,7 +309,7 @@ mod cwd_sync_tests {
         path.push(std::env::var_os("PATH").unwrap_or_default());
 
         let script = format!(
-            "set -o history\nsource {}\ncd -- \"$CVB_TEST_PARENT\"\nif cvb; then status=0; else status=$?; fi\nprintf 'BEGIN%sEND:%s:%s:%s:%s' \"$PWD\" \"$status\" \"${CVB_CWD_FILE-unset}\" \"${CVB_ACTIVE-unset}\" \"${CVB_PARENT_HISTORY_FILE-unset}\"",
+            "set -e\ntrap 'printf \"BEGIN%sEND:%s:%s:%s\" \"$PWD\" \"${CVB_CWD_FILE-unset}\" \"${CVB_ACTIVE-unset}\" \"${CVB_PARENT_HISTORY_FILE-unset}\" > \"$CVB_TEST_PARENT_EXIT_STATE\"' EXIT\nset -o history\nsource {}\ncd -- \"$CVB_TEST_PARENT\"\ncvb\nprintf UNREACHABLE",
             bash_quote(&wrapper_script())
         );
         let output = Command::new("bash")
@@ -317,6 +318,7 @@ mod cwd_sync_tests {
             .env("XDG_RUNTIME_DIR", &runtime)
             .env("CVB_TEST_PARENT", &parent)
             .env("CVB_TEST_FINAL", &final_dir)
+            .env("CVB_TEST_PARENT_EXIT_STATE", &parent_exit_state)
             .env("CVB_PARENT_HISTORY_FILE", "previous-parent-history")
             .env("CVB_CWD_FILE", "previous-cwd-file")
             .env_remove("CVB_ACTIVE")
@@ -326,15 +328,16 @@ mod cwd_sync_tests {
             .output()
             .unwrap();
 
-        assert!(
-            output.status.success(),
-            "bash failed: {}",
+        assert_eq!(
+            output.status.code(),
+            Some(7),
+            "bash status was unexpected: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(
-            output.stdout.as_slice(),
+            fs::read(&parent_exit_state).unwrap(),
             format!(
-                "BEGIN{}END:7:previous-cwd-file:unset:previous-parent-history",
+                "BEGIN{}END:previous-cwd-file:unset:previous-parent-history",
                 final_dir.display()
             )
             .as_bytes()
