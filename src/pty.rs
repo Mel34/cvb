@@ -107,8 +107,8 @@ struct CommandBlockCapture {
     /// Lines of the command the shell is still reading.
     open: Vec<String>,
     results: Vec<BlockResult>,
-    /// When the complete paste was accepted by CVB.
-    started_at: Instant,
+    /// When the first command in the pasted block actually started.
+    started_at: Option<Instant>,
     /// At least one command in this block was actually executed.
     executed_any: bool,
 }
@@ -150,9 +150,14 @@ impl CommandBlockCapture {
             consumed: 0,
             open: Vec::new(),
             results: Vec::new(),
-            started_at: Instant::now(),
+            started_at: None,
             executed_any: false,
         }
+    }
+
+    /// Start timing once, when the shell begins executing this pasted block.
+    fn command_started(&mut self) {
+        self.started_at.get_or_insert_with(Instant::now);
     }
 
     /// The shell read the next line and wants more input for the command.
@@ -221,7 +226,10 @@ fn notify_command_block_completion(
         return;
     }
 
-    let elapsed = block.started_at.elapsed();
+    let Some(started_at) = block.started_at else {
+        return;
+    };
+    let elapsed = started_at.elapsed();
     if !should_notify_command_block_completion(elapsed, terminal_unfocused) {
         return;
     }
@@ -267,6 +275,12 @@ mod command_block_notification_tests {
     fn only_blocks_that_executed_a_command_are_notification_candidates() {
         let mut block = CommandBlockCapture::new(b"true\n");
         assert!(!block.executed_any);
+        assert!(block.started_at.is_none());
+
+        block.command_started();
+        let first_start = block.started_at;
+        block.command_started();
+        assert_eq!(block.started_at, first_start);
 
         block.line_completes(Some((0, Vec::new())), 0);
         assert!(block.executed_any);
@@ -2340,6 +2354,9 @@ fn proxy(
                     }
 
                     MarkerEvent::Start => {
+                        if let Some(block) = command_block.as_mut() {
+                            block.command_started();
+                        }
                         let capturing_before = capture.capturing;
                         skip_requested = false;
                         capture.start();
