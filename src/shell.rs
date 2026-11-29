@@ -299,7 +299,7 @@ mod cwd_sync_tests {
         let fake_cvb = fake_bin.join("cvb");
         fs::write(
             &fake_cvb,
-            "#!/usr/bin/env bash\nprintf 'CVB_FINAL_PWD=%q\\n' \"$CVB_TEST_FINAL\" > \"$CVB_CWD_FILE\"\n",
+            "#!/usr/bin/env bash\nprintf 'CVB_FINAL_PWD=%q\\n' \"$CVB_TEST_FINAL\" > \"$CVB_CWD_FILE\"\nexit 7\n",
         )
         .unwrap();
         fs::set_permissions(&fake_cvb, fs::Permissions::from_mode(0o755)).unwrap();
@@ -309,7 +309,7 @@ mod cwd_sync_tests {
         path.push(std::env::var_os("PATH").unwrap_or_default());
 
         let script = format!(
-            "set -o history\nsource {}\ncd -- \"$CVB_TEST_PARENT\"\ncvb\nprintf 'BEGIN%sEND:%s:%s' \"$PWD\" \"${CVB_CWD_FILE-unset}\" \"${CVB_ACTIVE-unset}\"",
+            "set -o history\nsource {}\ncd -- \"$CVB_TEST_PARENT\"\nif cvb; then status=0; else status=$?; fi\nprintf 'BEGIN%sEND:%s:%s:%s' \"$PWD\" \"$status\" \"${CVB_CWD_FILE-unset}\" \"${CVB_ACTIVE-unset}\"",
             bash_quote(&wrapper_script())
         );
         let output = Command::new("bash")
@@ -334,7 +334,7 @@ mod cwd_sync_tests {
         );
         assert_eq!(
             output.stdout.as_slice(),
-            format!("BEGIN{}END:unset:unset", final_dir.display()).as_bytes()
+            format!("BEGIN{}END:7:unset:unset", final_dir.display()).as_bytes()
         );
         assert_eq!(
             fs::read_dir(runtime.join("cvb")).unwrap().count(),
