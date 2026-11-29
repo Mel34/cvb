@@ -149,6 +149,9 @@ def run_command(name, command, clipboard_dir, expected, forbidden=()):
     os.write(master, command.encode("utf-8") + b"\n")
     payloads = wait_for_payload(clipboard_dir, before + 1)
     payload = payloads[before]
+    # Clipboard publication can precede the shell's END marker. Wait until
+    # the command has fully completed before sending the next test input.
+    read_until_end_marker()
 
     check(
         name,
