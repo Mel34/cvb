@@ -205,6 +205,11 @@ impl FocusRegistry {
         let _ = self.publish();
     }
 
+    /// Whether this terminal window currently has keyboard focus.
+    pub fn is_focused(&self) -> bool {
+        self.me.focused
+    }
+
     /// Does this session answer the hotkey that was just pressed? Errors count
     /// as yes.
     pub fn answers_hotkey(&self) -> bool {
@@ -396,12 +401,14 @@ mod tests {
 
         publish_parent(1, monotonic_ns() + 1_000_000_000);
         registry.handle(FocusEvent::Out);
+        assert!(!registry.is_focused());
         assert!(!registry.answers_hotkey(), "the other session has the focus");
 
         publish_parent(0, 1);
         assert!(registry.answers_hotkey(), "nobody focused; this one was last");
 
         registry.handle(FocusEvent::In);
+        assert!(registry.is_focused());
         publish_parent(0, 1);
         assert!(registry.answers_hotkey());
 
