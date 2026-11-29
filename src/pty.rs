@@ -1922,7 +1922,9 @@ mod pending_capture_tests {
     #[test]
     fn split_focus_in_report_dispatches_deferred_capture() {
         let mut parser = ReportParser::default();
-        let mut pending = Some(ClipboardBuffer::new(b"long-running command output".to_vec()));
+        let mut pending = Some(ClipboardBuffer::new(
+            b"long-running command output".to_vec(),
+        ));
         let mut delivered = Vec::new();
 
         let (first_bytes, first_events) = parser.feed(b"\x1b[", Instant::now());
@@ -2262,8 +2264,7 @@ fn proxy(
                 // Focus reports are for CVB, not for the shell or the picker.
                 let typed = match focus.as_mut() {
                     Some(focus) => {
-                        let (typed, reports) =
-                            focus_reports.feed(&buffer[..count], Instant::now());
+                        let (typed, reports) = focus_reports.feed(&buffer[..count], Instant::now());
                         for report in reports {
                             debug_log("focus_report", &format!("{report:?}"));
                             focus.handle(report);

@@ -438,9 +438,19 @@ mod tests {
         assert!(events.is_empty());
         assert_eq!(parser.poll_timeout_ms(now), Some(30));
 
-        assert!(parser.flush_if_due(now + Duration::from_millis(29)).is_empty());
-        assert_eq!(parser.flush_if_due(now + Duration::from_millis(30)), b"\x1b");
-        assert_eq!(parser.poll_timeout_ms(now + Duration::from_millis(30)), None);
+        assert!(
+            parser
+                .flush_if_due(now + Duration::from_millis(29))
+                .is_empty()
+        );
+        assert_eq!(
+            parser.flush_if_due(now + Duration::from_millis(30)),
+            b"\x1b"
+        );
+        assert_eq!(
+            parser.poll_timeout_ms(now + Duration::from_millis(30)),
+            None
+        );
     }
 
     #[test]
