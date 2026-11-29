@@ -440,22 +440,6 @@ fn proxy(
             resize_pty(master, child)?;
         }
 
-        if control_events.intersects(
-            nix::poll::PollFlags::POLLIN
-                | nix::poll::PollFlags::POLLHUP
-                | nix::poll::PollFlags::POLLERR,
-        ) {
-            for message in control.receive()? {
-                handle_control_message(
-                    message,
-                    &mut command_output,
-                    &mut capturing_output,
-                    &mut copy_output,
-                    focus_tracker.is_focused(),
-                )?;
-            }
-        }
-
         if master_events.intersects(
             nix::poll::PollFlags::POLLHUP
                 | nix::poll::PollFlags::POLLERR
@@ -477,6 +461,22 @@ fn proxy(
             if !forwarded.is_empty() {
                 write(master.as_fd(), &forwarded)
                     .map_err(|error| format!("CVB: PTY write failed: {error}"))?;
+            }
+        }
+
+        if control_events.intersects(
+            nix::poll::PollFlags::POLLIN
+                | nix::poll::PollFlags::POLLHUP
+                | nix::poll::PollFlags::POLLERR,
+        ) {
+            for message in control.receive()? {
+                handle_control_message(
+                    message,
+                    &mut command_output,
+                    &mut capturing_output,
+                    &mut copy_output,
+                    focus_tracker.is_focused(),
+                )?;
             }
         }
 
