@@ -61,10 +61,10 @@ cvb() {
 
         mkdir -p "$runtime_dir" || return 1
 
-        init_file="$runtime_dir/init-$-$RANDOM"
-        history_file="$runtime_dir/history-$-$RANDOM"
-        parent_history_file="$runtime_dir/parent-history-$-$RANDOM"
-        cwd_file="$runtime_dir/cwd-$-$RANDOM"
+        init_file="$runtime_dir/init-$$-$RANDOM"
+        history_file="$runtime_dir/history-$$-$RANDOM"
+        parent_history_file="$runtime_dir/parent-history-$$-$RANDOM"
+        cwd_file="$runtime_dir/cwd-$$-$RANDOM"
 
         local previous_umask
         previous_umask=$(umask)
@@ -73,7 +73,7 @@ cvb() {
 
         # Refuse to follow a pre-existing path or symlink in the runtime dir.
         (set -o noclobber; : >"$cwd_file") || {
-            printf 'CVB: unable to create working-directory handoff file\\n' >&2
+            printf 'CVB: unable to create working-directory handoff file\n' >&2
             rm -f "$init_file" "$history_file" "$parent_history_file"
             umask "$previous_umask"
             return 1
@@ -104,7 +104,7 @@ cvb() {
             printf '\n%s\n' '# shopt options'
             shopt -p
         ) >"$init_file" || {
-            rm -f "$init_file" "$parent_history_file"
+            rm -f "$init_file" "$parent_history_file" "$cwd_file"
             umask "$previous_umask"
             printf 'CVB: unable to create shell state file: %s\n' "$init_file" >&2
             return 1
