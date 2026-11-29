@@ -5,16 +5,16 @@ CVB_BASH_SHA256=${CVB_BASH_SHA256%% *}
 export CVB_BASH_SOURCE CVB_BASH_SHA256
 
 # Restore the parent Bash shell to the directory reported by the CVB child.
-# The handoff file contains a Bash-quoted assignment written by CVB itself.
+# The handoff file contains base64 data, never shell code from the child.
 _cvb_restore_parent_directory() {
     local cwd_file=$1
     local parent_pwd=$2
     local parent_physical_pwd=$3
+    local encoded=
     local CVB_FINAL_PWD=
 
-    if [[ -s $cwd_file ]]; then
-        # shellcheck disable=SC1090
-        source "$cwd_file" || CVB_FINAL_PWD=
+    if [[ -s $cwd_file ]] && IFS= read -r encoded < "$cwd_file" && [[ -n $encoded ]]; then
+        IFS= read -r -d '' CVB_FINAL_PWD < <(printf '%s' "$encoded" | base64 -d 2>/dev/null; printf '\\0')
     fi
 
     if [[ -n $CVB_FINAL_PWD ]] && builtin cd -- "$CVB_FINAL_PWD" >/dev/null 2>&1; then
