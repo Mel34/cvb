@@ -148,9 +148,9 @@ mod tests {
     fn ordinary_command_paste_survives_the_patch_stall_window() {
         let mut input = PatchInput::new(true);
         let start = Instant::now();
-        let body = b"printf 'delayed command paste'\\n";
+        let body = b"printf 'delayed command paste'\n";
 
-        assert!(input.feed(b"\\x1b[200~printf 'delayed command paste'\\n", true, start).is_empty());
+        assert!(input.feed(b"\x1b[200~printf 'delayed command paste'\n", true, start).is_empty());
         assert_eq!(input.poll_timeout_ms(start), Some(30_000));
 
         // A command paste is not abandoned by the shorter patch timeout.
@@ -162,7 +162,7 @@ mod tests {
         // readable input is consumed before the deadline is expired.
         let deadline = start + COMMAND_PASTE_STALL_WAIT;
         assert_eq!(
-            input.feed(b"\\x1b[201~", true, deadline),
+            input.feed(b"\x1b[201~", true, deadline),
             vec![PasteEvent::CommandBlock {
                 body: body.to_vec(),
             }]
