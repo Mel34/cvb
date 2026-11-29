@@ -57,8 +57,8 @@ cvb() {
         local previous_cvb_cwd_file=${CVB_CWD_FILE-}
         local previous_cvb_cwd_file_set=${CVB_CWD_FILE+x}
 
-        IFS= read -r -d '' parent_physical_pwd < <(pwd -P 2>/dev/null; printf '\\0') || parent_physical_pwd=
-        parent_physical_pwd=${parent_physical_pwd%
+        IFS= read -r -d '' parent_physical_pwd < <(pwd -P 2>/dev/null; printf '\0') || parent_physical_pwd=
+        parent_physical_pwd=${parent_physical_pwd%$'\n'}
 
         mkdir -p "$runtime_dir" || return 1
 
