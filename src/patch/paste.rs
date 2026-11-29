@@ -359,10 +359,6 @@ impl PasteRecognizer {
 
     /// Sniff: decide whether the paste can still be a patch.
     fn step_sniff(&mut self, events: &mut Vec<PasteEvent>) -> bool {
-        if self.buf.len() > MAX_PATCH_BYTES {
-            self.give_up(events);
-            return true;
-        }
         let end = self.find_end();
         let content_len = end.unwrap_or(self.buf.len());
         let content = &self.buf[self.fence_skip.min(content_len)..content_len];
@@ -379,7 +375,7 @@ impl PasteRecognizer {
             && rest.len() < FENCE.len()
             && FENCE.starts_with(rest)
         {
-            return false; // the start of a fence may be split across reads
+            return self.wait_for_patch_or_give_up(events); // fence may be split across reads
         }
         if self.fence_skip == 0 && rest.starts_with(FENCE) {
             match sniff_fence(rest, end.is_some()) {
@@ -387,7 +383,7 @@ impl PasteRecognizer {
                     self.fence_skip = skip + inner;
                     return true;
                 }
-                FenceSniff::More => return false,
+                FenceSniff::More => return self.wait_for_patch_or_give_up(events),
                 FenceSniff::No => {}
             }
         }
@@ -404,7 +400,7 @@ impl PasteRecognizer {
                     self.not_a_patch(end, events);
                     true
                 }
-                DiffSniff::More => false,
+                DiffSniff::More => self.wait_for_patch_or_give_up(events),
             };
         }
         self.kind = Kind::Envelope;
@@ -415,7 +411,7 @@ impl PasteRecognizer {
                 self.not_a_patch(end, events);
                 return true;
             }
-            return false; // need more bytes
+            return self.wait_for_patch_or_give_up(events); // need more bytes
         }
         if &rest[..BEGIN.len()] != BEGIN {
             self.not_a_patch(end, events);
@@ -432,13 +428,26 @@ impl PasteRecognizer {
                 self.state = State::Buffer;
                 true
             }
-            None => false,
+            None => self.wait_for_patch_or_give_up(events),
             // The start of the end marker may be split across reads.
-            Some(_) if PASTE_END.starts_with(&rest[BEGIN.len()..]) => false,
+            Some(_) if PASTE_END.starts_with(&rest[BEGIN.len()..]) => {
+                self.wait_for_patch_or_give_up(events)
+            }
             Some(_) => {
                 self.not_a_patch(end, events);
                 true
             }
+        }
+    }
+
+    /// Keep an ambiguous patch prefix only while it remains within the patch cap.
+    /// Ordinary command pastes are classified before their separate, larger cap.
+    fn wait_for_patch_or_give_up(&mut self, events: &mut Vec<PasteEvent>) -> bool {
+        if self.buf.len() > MAX_PATCH_BYTES {
+            self.give_up(events);
+            true
+        } else {
+            false
         }
     }
 
@@ -843,6 +852,22 @@ mod tests {
         let input = wrapped(&body);
         let (events, _) = run(&input, &[usize::MAX], true);
         assert_eq!(forwarded(&events), input);
+    }
+
+    #[test]
+    fn ordinary_command_paste_can_exceed_the_patch_size_limit() {
+        let body = vec![b'x'; MAX_PATCH_BYTES + 1];
+        let mut input = PASTE_START.to_vec();
+        input.extend_from_slice(&body);
+        input.extend_from_slice(PASTE_END);
+
+        let (events, recognizer) = run(&input, &[usize::MAX], true);
+
+        assert_eq!(
+            events,
+            vec![PasteEvent::CommandBlock { body }],
+        );
+        assert_eq!(recognizer.pending(), Pending::Nothing);
     }
 
     #[test]
