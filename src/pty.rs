@@ -1920,7 +1920,6 @@ mod pending_capture_tests {
     }
 
     #[test]
-    #[test]
     fn readable_focus_completion_wins_over_expired_timeout_and_dispatches_capture() {
         let mut parser = ReportParser::default();
         let start = Instant::now();
@@ -1930,7 +1929,7 @@ mod pending_capture_tests {
         ));
         let mut delivered = Vec::new();
 
-        let (first_bytes, first_events) = parser.feed(b"\\x1b[", start);
+        let (first_bytes, first_events) = parser.feed(b"\x1b[", start);
         assert!(first_bytes.is_empty());
         assert!(first_events.is_empty());
 
