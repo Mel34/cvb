@@ -61,6 +61,8 @@ The active CVB session is indicated by a red dot in the prompt.
 
 Commands entered inside the session are captured when they complete. Their visible terminal output is copied to the Wayland clipboard.
 
+Automatic command-output capture only writes to the clipboard when the terminal window still has keyboard focus at command completion. If the window loses focus while a command is running, that command's automatic clipboard write is skipped. Explicit file/directory bridging, screen capture and `cvb repaste` are unchanged.
+
 To end the session, type `exit` at its prompt.
 
 The parent shell is left running normally after the CVB child session exits. Commands entered during the session are added to the parent shell's history.
