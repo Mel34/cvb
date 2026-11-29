@@ -1801,10 +1801,7 @@ mod pending_capture_tests {
         .unwrap();
 
         assert!(delivered.is_empty());
-        assert_eq!(
-            pending.as_ref().unwrap().as_bytes(),
-            b"TESTINGGggggg"
-        );
+        assert_eq!(pending.as_ref().unwrap().as_bytes(), b"TESTINGGggggg");
 
         dispatch_pending_capture_with(true, &mut pending, |buffer| {
             delivered.push(buffer.as_bytes().to_vec());
