@@ -124,8 +124,12 @@ cvb() {
         export CVB_PARENT_HISTORY_FILE="$parent_history_file"
         export CVB_CWD_FILE="$cwd_file"
 
-        CVB_INIT_FILE="$init_file" command cvb "$@"
-        local status=$?
+        local status
+        if CVB_INIT_FILE="$init_file" command cvb "$@"; then
+            status=0
+        else
+            status=$?
+        fi
 
         _cvb_restore_parent_directory "$cwd_file" "$parent_pwd" "$parent_physical_pwd"
 
