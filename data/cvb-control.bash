@@ -73,11 +73,12 @@ cvb_control_debug() {
 
     # Save before commands such as exit or exec, which may not reach the
     # next prompt (and therefore cannot rely on PROMPT_COMMAND).
-    cvb_control_save_directory
-
     if [[ $command == exit || $command == exit[[:space:]]* || $command == logout || $command == logout[[:space:]]* ]]; then
+        cvb_control_save_directory
         history -d "$HISTCMD"
         set +o history
+    elif [[ $command == exec || $command == exec[[:space:]]* ]]; then
+        cvb_control_save_directory
     fi
 
     # Record only top-level commands. FUNCNAME holds just this trap function
