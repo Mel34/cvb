@@ -21,7 +21,6 @@ _cvb_restore_parent_directory() {
         return 0
     fi
 
-    # The original directory may have been removed while CVB was running.
     if [[ -n $parent_pwd ]] && builtin cd -- "$parent_pwd" >/dev/null 2>&1; then
         return 0
     fi
@@ -58,23 +57,19 @@ cvb() {
         local previous_cvb_cwd_file_set=${CVB_CWD_FILE+x}
 
         IFS= read -r -d '' parent_physical_pwd < <(pwd -P 2>/dev/null; printf '\0') || parent_physical_pwd=
-        parent_physical_pwd=${parent_physical_pwd%$'\n'}
-
-        mkdir -p "$runtime_dir" || return 1
+        parent_physical_pwd=${parent_physical_pwd%
 
         init_file="$runtime_dir/init-$$-$RANDOM"
         history_file="$runtime_dir/history-$$-$RANDOM"
         parent_history_file="$runtime_dir/parent-history-$$-$RANDOM"
-        cwd_file="$runtime_dir/cwd-$$-$RANDOM"
 
         local previous_umask
         previous_umask=$(umask)
 
         umask 077
 
-        # Refuse to follow a pre-existing path or symlink in the runtime dir.
-        (set -o noclobber; : >"$cwd_file") || {
-            printf 'CVB: unable to create working-directory handoff file\n' >&2
+        cwd_file=$(mktemp "$runtime_dir/cwd-$-XXXXXX") || {
+            printf 'CVB: unable to create working-directory handoff file\\n' >&2
             rm -f "$init_file" "$history_file" "$parent_history_file"
             umask "$previous_umask"
             return 1
@@ -344,27 +339,18 @@ _cvb_ltrim_colon() {
 }
 
 complete -F _cvb_complete cvb
-\\n'}
+\n'}
 
         mkdir -p "$runtime_dir" || return 1
 
         init_file="$runtime_dir/init-$$-$RANDOM"
         history_file="$runtime_dir/history-$$-$RANDOM"
         parent_history_file="$runtime_dir/parent-history-$$-$RANDOM"
-        cwd_file="$runtime_dir/cwd-$$-$RANDOM"
 
         local previous_umask
         previous_umask=$(umask)
 
         umask 077
-
-        # Refuse to follow a pre-existing path or symlink in the runtime dir.
-        (set -o noclobber; : >"$cwd_file") || {
-            printf 'CVB: unable to create working-directory handoff file\n' >&2
-            rm -f "$init_file" "$history_file" "$parent_history_file"
-            umask "$previous_umask"
-            return 1
-        }
 
         history -w "$parent_history_file" || {
             printf 'CVB: unable to create history snapshot: %s\n' "$parent_history_file" >&2
@@ -409,16 +395,9 @@ complete -F _cvb_complete cvb
         export CVB_ACTIVE=1
         export CVB_HISTORY_FILE="$history_file"
         export CVB_PARENT_HISTORY_FILE="$parent_history_file"
-        export CVB_CWD_FILE="$cwd_file"
 
-        local status
-        if CVB_INIT_FILE="$init_file" command cvb "$@"; then
-            status=0
-        else
-            status=$?
-        fi
-
-        _cvb_restore_parent_directory "$cwd_file" "$parent_pwd" "$parent_physical_pwd"
+        CVB_INIT_FILE="$init_file" command cvb "$@"
+        local status=$?
 
         if [[ -s $history_file ]]; then
             # Flush the parent's pending history first. Entries loaded with
@@ -436,7 +415,7 @@ complete -F _cvb_complete cvb
 
         rm -f "$parent_history_file"
 
-        rm -f "$init_file" "$cwd_file"
+        rm -f "$init_file"
 
         if [[ -n $previous_cvb_active ]]; then
             export CVB_ACTIVE="$previous_cvb_active_value"
@@ -448,12 +427,6 @@ complete -F _cvb_complete cvb
             export CVB_HISTORY_FILE="$previous_cvb_history_file"
         else
             unset CVB_HISTORY_FILE
-        fi
-
-        if [[ -n $previous_cvb_cwd_file_set ]]; then
-            export CVB_CWD_FILE="$previous_cvb_cwd_file"
-        else
-            unset CVB_CWD_FILE
         fi
 
         return "$status"
