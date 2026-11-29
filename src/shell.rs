@@ -14,8 +14,7 @@ pub fn create_rcfile() -> Result<PathBuf, String> {
     env::var_os("CVB_HISTORY_FILE")
         .ok_or_else(|| "CVB: CVB_HISTORY_FILE is not set".to_string())?;
 
-    env::var_os("CVB_CWD_FILE")
-        .ok_or_else(|| "CVB: CVB_CWD_FILE is not set".to_string())?;
+    env::var_os("CVB_CWD_FILE").ok_or_else(|| "CVB: CVB_CWD_FILE is not set".to_string())?;
 
     let runtime_dir = env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -189,7 +188,6 @@ fn timestamp_suffix() -> u32 {
         .unwrap_or(0)
 }
 
-
 #[cfg(test)]
 mod cwd_sync_tests {
     use super::bash_quote;
@@ -203,10 +201,8 @@ mod cwd_sync_tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "cvb-cwd-{label}-{}-{nonce}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("cvb-cwd-{label}-{}-{nonce}", std::process::id()));
         fs::create_dir_all(&path).unwrap();
         path
     }
@@ -276,7 +272,10 @@ mod cwd_sync_tests {
             .output()
             .unwrap();
         assert!(output.status.success());
-        assert_eq!(output.stdout.as_slice(), trap_dir.as_os_str().as_encoded_bytes());
+        assert_eq!(
+            output.stdout.as_slice(),
+            trap_dir.as_os_str().as_encoded_bytes()
+        );
 
         fs::remove_dir_all(root).unwrap();
     }
@@ -309,7 +308,7 @@ mod cwd_sync_tests {
         path.push(std::env::var_os("PATH").unwrap_or_default());
 
         let script = format!(
-            "set -e\ntrap 'printf \"BEGIN%sEND:%s:%s:%s\" \"$PWD\" \"${CVB_CWD_FILE-unset}\" \"${CVB_ACTIVE-unset}\" \"${CVB_PARENT_HISTORY_FILE-unset}\" > \"$CVB_TEST_PARENT_EXIT_STATE\"' EXIT\nset -o history\nsource {}\ncd -- \"$CVB_TEST_PARENT\"\ncvb\nprintf UNREACHABLE",
+            "set -e\ntrap 'printf \"BEGIN%sEND:%s:%s:%s\" \"$PWD\" \"${{CVB_CWD_FILE-unset}}\" \"${{CVB_ACTIVE-unset}}\" \"${{CVB_PARENT_HISTORY_FILE-unset}}\" > \"$CVB_TEST_PARENT_EXIT_STATE\"' EXIT\nset -o history\nsource {}\ncd -- \"$CVB_TEST_PARENT\"\ncvb\nprintf UNREACHABLE",
             bash_quote(&wrapper_script())
         );
         let output = Command::new("bash")
@@ -374,10 +373,7 @@ mod cwd_sync_tests {
         );
         let output = run_bash(
             &restore,
-            &[
-                ("CVB_CWD_FILE", &cwd_file),
-                ("CVB_TEST_PARENT", &parent),
-            ],
+            &[("CVB_CWD_FILE", &cwd_file), ("CVB_TEST_PARENT", &parent)],
         );
         assert!(output.status.success());
         assert_eq!(
@@ -388,10 +384,7 @@ mod cwd_sync_tests {
         fs::remove_dir_all(&final_dir).unwrap();
         let output = run_bash(
             &restore,
-            &[
-                ("CVB_CWD_FILE", &cwd_file),
-                ("CVB_TEST_PARENT", &parent),
-            ],
+            &[("CVB_CWD_FILE", &cwd_file), ("CVB_TEST_PARENT", &parent)],
         );
         assert!(output.status.success());
         assert_eq!(
@@ -409,11 +402,7 @@ mod cwd_sync_tests {
         let cwd_file = root.join("malicious cwd state");
         let marker = root.join("must not be created");
         fs::create_dir_all(&parent).unwrap();
-        fs::write(
-            &cwd_file,
-            format!("$(touch '{}')", marker.display()),
-        )
-        .unwrap();
+        fs::write(&cwd_file, format!("$(touch '{}')", marker.display())).unwrap();
 
         let script = format!(
             "source {}; cd -- \"$CVB_TEST_PARENT\"; _cvb_restore_parent_directory \"$CVB_CWD_FILE\" \"$CVB_TEST_PARENT\" \"$CVB_TEST_PARENT\"; printf 'BEGIN%sEND' \"$PWD\"",
@@ -421,17 +410,17 @@ mod cwd_sync_tests {
         );
         let output = run_bash(
             &script,
-            &[
-                ("CVB_CWD_FILE", &cwd_file),
-                ("CVB_TEST_PARENT", &parent),
-            ],
+            &[("CVB_CWD_FILE", &cwd_file), ("CVB_TEST_PARENT", &parent)],
         );
         assert!(output.status.success());
         assert_eq!(
             output.stdout.as_slice(),
             format!("BEGIN{}END", parent.display()).as_bytes()
         );
-        assert!(!marker.exists(), "cwd handoff contents must never be evaluated");
+        assert!(
+            !marker.exists(),
+            "cwd handoff contents must never be evaluated"
+        );
 
         fs::remove_dir_all(root).unwrap();
     }
