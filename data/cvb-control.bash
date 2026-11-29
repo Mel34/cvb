@@ -27,7 +27,7 @@ cvb_control_save_directory() {
         directory=$(pwd -P 2>/dev/null) || return 0
     fi
 
-    printf 'CVB_FINAL_PWD=%q\\n' "$directory" >"$CVB_CWD_FILE" 2>/dev/null || :
+    printf 'CVB_FINAL_PWD=%q\n' "$directory" >"$CVB_CWD_FILE" 2>/dev/null || :
     return 0
 }
 
