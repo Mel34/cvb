@@ -505,11 +505,7 @@ fn clear_chunk_status() -> Result<(), String> {
         .map_err(|error| format!("CVB: unable to clear chunk status: {error}"))
 }
 
-fn copy_chunk_sequence_with<C, R>(
-    chunks: &[String],
-    copy: C,
-    read_key: R,
-) -> Result<(), String>
+fn copy_chunk_sequence_with<C, R>(chunks: &[String], copy: C, read_key: R) -> Result<(), String>
 where
     C: FnMut(&ClipboardBuffer) -> Result<(), String>,
     R: FnMut() -> Result<ChunkKey, String>,

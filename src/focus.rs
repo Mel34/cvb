@@ -365,8 +365,7 @@ mod tests {
         let answering: Vec<u32> = all
             .iter()
             .filter(|me| {
-                let others: Vec<Entry> =
-                    all.iter().filter(|e| e.pid != me.pid).cloned().collect();
+                let others: Vec<Entry> = all.iter().filter(|e| e.pid != me.pid).cloned().collect();
                 answers_hotkey(me, &others)
             })
             .map(|me| me.pid)
@@ -402,10 +401,16 @@ mod tests {
         publish_parent(1, monotonic_ns() + 1_000_000_000);
         registry.handle(FocusEvent::Out);
         assert!(!registry.is_focused());
-        assert!(!registry.answers_hotkey(), "the other session has the focus");
+        assert!(
+            !registry.answers_hotkey(),
+            "the other session has the focus"
+        );
 
         publish_parent(0, 1);
-        assert!(registry.answers_hotkey(), "nobody focused; this one was last");
+        assert!(
+            registry.answers_hotkey(),
+            "nobody focused; this one was last"
+        );
 
         registry.handle(FocusEvent::In);
         assert!(registry.is_focused());
@@ -416,7 +421,11 @@ mod tests {
         let mut finished = std::process::Command::new("true").spawn().unwrap();
         let dead = finished.id();
         finished.wait().unwrap();
-        fs::write(dir.join(dead.to_string()), format!("{dead} 1 {} 1\n", u64::MAX)).unwrap();
+        fs::write(
+            dir.join(dead.to_string()),
+            format!("{dead} 1 {} 1\n", u64::MAX),
+        )
+        .unwrap();
         assert!(registry.answers_hotkey());
         assert!(!dir.join(dead.to_string()).exists());
 
@@ -430,7 +439,10 @@ mod tests {
         assert!(!dir.join(parent.to_string()).exists());
 
         drop(registry);
-        assert!(!dir.join(me.to_string()).exists(), "own file removed on exit");
+        assert!(
+            !dir.join(me.to_string()).exists(),
+            "own file removed on exit"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

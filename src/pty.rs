@@ -569,14 +569,14 @@ fn render_transcript(
 #[cfg(test)]
 mod transcript_tests {
     use super::{
-        CommandBlockCapture, Transcript, TranscriptSegment,
-        render_command_block_report, render_transcript, split_pasted_lines,
-        transcript_is_visibly_empty,
+        CommandBlockCapture, Transcript, TranscriptSegment, render_command_block_report,
+        render_transcript, split_pasted_lines, transcript_is_visibly_empty,
     };
 
     #[test]
     fn command_block_report_marks_the_unfinished_command_and_lists_unstarted_lines() {
-        let mut block = CommandBlockCapture::new(b"printf one\nexec sleep 30\n# note\ntrue\nfalse\n");
+        let mut block =
+            CommandBlockCapture::new(b"printf one\nexec sleep 30\n# note\ntrue\nfalse\n");
         block.line_completes(Some((0, b"one\n".to_vec())), 0);
 
         let report = String::from_utf8(render_command_block_report(&block)).unwrap();
@@ -611,7 +611,10 @@ mod transcript_tests {
 
         assert!(block.finished());
         assert_eq!(block.results.len(), 3);
-        assert_eq!(block.results[0].source, vec!["if true; then", "  echo yes", "fi"]);
+        assert_eq!(
+            block.results[0].source,
+            vec!["if true; then", "  echo yes", "fi"]
+        );
         assert_eq!(block.results[1].source.len(), 4);
 
         let report = String::from_utf8(render_command_block_report(&block)).unwrap();
@@ -646,7 +649,10 @@ mod transcript_tests {
 
     #[test]
     fn pasted_text_is_split_into_lines_like_the_shell_reads_it() {
-        assert_eq!(split_pasted_lines("a\nb\r\nc\rd\n\n"), vec!["a", "b", "c", "d", ""]);
+        assert_eq!(
+            split_pasted_lines("a\nb\r\nc\rd\n\n"),
+            vec!["a", "b", "c", "d", ""]
+        );
         assert_eq!(split_pasted_lines("a\nb"), vec!["a", "b"]);
         assert!(split_pasted_lines("").is_empty());
     }
@@ -1030,9 +1036,7 @@ mod marker_scanner_tests {
         let mut scanner = MarkerScanner::new();
 
         assert_eq!(
-            scanner.process(
-                b"\x1b]777;CVB;COMMAND;6769742064696666202d2d636865636b\x07"
-            ),
+            scanner.process(b"\x1b]777;CVB;COMMAND;6769742064696666202d2d636865636b\x07"),
             vec![MarkerEvent::Command("git diff --check".to_string())]
         );
     }
@@ -1053,9 +1057,7 @@ mod marker_scanner_tests {
     fn ignores_malformed_command_metadata() {
         let mut scanner = MarkerScanner::new();
 
-        assert!(scanner
-            .process(b"\x1b]777;CVB;COMMAND;xyz\x07")
-            .is_empty());
+        assert!(scanner.process(b"\x1b]777;CVB;COMMAND;xyz\x07").is_empty());
     }
 
     #[test]
@@ -1209,11 +1211,7 @@ extern "C" fn handle_sigwinch(_: libc::c_int) {
     }
 }
 
-fn capture_terminal_output(
-    capture: &mut CaptureState,
-    transcript: &mut Transcript,
-    output: &[u8],
-) {
+fn capture_terminal_output(capture: &mut CaptureState, transcript: &mut Transcript, output: &[u8]) {
     if capture.capturing {
         transcript.push_terminal(output);
         capture.push(output);
@@ -1299,21 +1297,9 @@ fn run_pty(rcfile: &Path) -> Result<i32, String> {
             }
 
             unsafe {
-                libc::setenv(
-                    c"PAGER".as_ptr(),
-                    c"cat".as_ptr(),
-                    1,
-                );
-                libc::setenv(
-                    c"GIT_PAGER".as_ptr(),
-                    c"cat".as_ptr(),
-                    1,
-                );
-                libc::setenv(
-                    c"SYSTEMD_PAGER".as_ptr(),
-                    c"cat".as_ptr(),
-                    1,
-                );
+                libc::setenv(c"PAGER".as_ptr(), c"cat".as_ptr(), 1);
+                libc::setenv(c"GIT_PAGER".as_ptr(), c"cat".as_ptr(), 1);
+                libc::setenv(c"SYSTEMD_PAGER".as_ptr(), c"cat".as_ptr(), 1);
             }
 
             let bash = CString::new("bash").unwrap();
@@ -1516,7 +1502,11 @@ struct PatchState {
 
 impl PatchState {
     fn new() -> Self {
-        Self { review_on: crate::patch::review::enabled(), review: None, picker: None }
+        Self {
+            review_on: crate::patch::review::enabled(),
+            review: None,
+            picker: None,
+        }
     }
 }
 
@@ -1545,8 +1535,7 @@ fn dispatch_paste_events(
                 }
             }
             PasteEvent::CommandBlock { body } => {
-                let mut bytes =
-                    gate_input(state, body, master, child, stdout, screen_terminal)?;
+                let mut bytes = gate_input(state, body, master, child, stdout, screen_terminal)?;
                 if bytes.is_empty() {
                     continue;
                 }
@@ -1558,7 +1547,10 @@ fn dispatch_paste_events(
                 *command_block = Some(CommandBlockCapture::new(&bytes));
             }
             PasteEvent::Patch(text) => {
-                debug_log("patch_paste", &format!("bytes={} review={}", text.len(), state.review_on));
+                debug_log(
+                    "patch_paste",
+                    &format!("bytes={} review={}", text.len(), state.review_on),
+                );
                 // A new patch replaces whatever was waiting.
                 state.picker = None;
                 if state.review_on {
@@ -1602,7 +1594,10 @@ fn apply_and_present(
     let (report, picker) = crate::patch::deliver::apply_offering_picker(text, child.as_raw());
     present_patch_report(&report, master, stdout, screen_terminal)?;
     if let Some(picker) = picker {
-        debug_log("patch_picker_open", &format!("hunks={}", picker.hunk_count()));
+        debug_log(
+            "patch_picker_open",
+            &format!("hunks={}", picker.hunk_count()),
+        );
         let first_view = picker.first_view();
         let review_bundle = picker.review_bundle();
         state.picker = Some(picker);
@@ -1853,9 +1848,7 @@ fn dispatch_pending_capture(
     focused: bool,
     pending: &mut Option<crate::clipboard::ClipboardBuffer>,
 ) -> Result<(), String> {
-    if let Err(error) =
-        dispatch_pending_capture_with(focused, pending, crate::clipboard::process)
-    {
+    if let Err(error) = dispatch_pending_capture_with(focused, pending, crate::clipboard::process) {
         // A transient clipboard failure must not terminate the terminal proxy.
         // Keep the pending capture for the next focus-in event or cvb repaste.
         debug_log(
@@ -2011,73 +2004,51 @@ fn proxy(
     }
     debug_log(
         "proxy_start",
-        &format!("pid={} focus_selection={}", std::process::id(), focus.is_some()),
+        &format!(
+            "pid={} focus_selection={}",
+            std::process::id(),
+            focus.is_some()
+        ),
     );
 
     let proxy_result = (|| -> Result<(), String> {
-    loop {
-        let keyboard_fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(keyboard.fd()) };
-        let keybind_fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(keybind_watcher.fd()) };
+        loop {
+            let keyboard_fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(keyboard.fd()) };
+            let keybind_fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(keybind_watcher.fd()) };
 
-        let mut poll_fds = [
-            nix::poll::PollFd::new(stdin.as_fd(), nix::poll::PollFlags::POLLIN),
-            nix::poll::PollFd::new(master.as_fd(), nix::poll::PollFlags::POLLIN),
-            nix::poll::PollFd::new(signal_read.as_fd(), nix::poll::PollFlags::POLLIN),
-            nix::poll::PollFd::new(control.fd().as_fd(), nix::poll::PollFlags::POLLIN),
-            nix::poll::PollFd::new(keyboard_fd, nix::poll::PollFlags::POLLIN),
-            nix::poll::PollFd::new(keybind_fd, nix::poll::PollFlags::POLLIN),
-        ];
+            let mut poll_fds = [
+                nix::poll::PollFd::new(stdin.as_fd(), nix::poll::PollFlags::POLLIN),
+                nix::poll::PollFd::new(master.as_fd(), nix::poll::PollFlags::POLLIN),
+                nix::poll::PollFd::new(signal_read.as_fd(), nix::poll::PollFlags::POLLIN),
+                nix::poll::PollFd::new(control.fd().as_fd(), nix::poll::PollFlags::POLLIN),
+                nix::poll::PollFd::new(keyboard_fd, nix::poll::PollFlags::POLLIN),
+                nix::poll::PollFd::new(keybind_fd, nix::poll::PollFlags::POLLIN),
+            ];
 
-        let now = Instant::now();
-        let picker_timeout = patch_state
-            .picker
-            .as_ref()
-            .and_then(|picker| picker.poll_timeout_ms(now));
-        let poll_timeout = match (patch_input.poll_timeout_ms(now), picker_timeout) {
-            (Some(left), Some(right)) => Some(left.min(right)),
-            (Some(timeout), None) | (None, Some(timeout)) => Some(timeout),
-            (None, None) => None,
-        };
+            let now = Instant::now();
+            let picker_timeout = patch_state
+                .picker
+                .as_ref()
+                .and_then(|picker| picker.poll_timeout_ms(now));
+            let poll_timeout = match (patch_input.poll_timeout_ms(now), picker_timeout) {
+                (Some(left), Some(right)) => Some(left.min(right)),
+                (Some(timeout), None) | (None, Some(timeout)) => Some(timeout),
+                (None, None) => None,
+            };
 
-        match nix::poll::poll(&mut poll_fds, poll_timeout) {
-            Ok(_) => {}
-            Err(nix::errno::Errno::EINTR) => continue,
-            Err(error) => return Err(format!("CVB: PTY poll failed: {error}")),
-        }
+            match nix::poll::poll(&mut poll_fds, poll_timeout) {
+                Ok(_) => {}
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(error) => return Err(format!("CVB: PTY poll failed: {error}")),
+            }
 
-        // A held partial marker (an Escape key) or a stalled patch paste goes to
-        // the shell once its deadline has passed.
-        let now = Instant::now();
-        let due = patch_input.flush_if_due(now);
-        if !due.is_empty() {
-            dispatch_paste_events(
-                due,
-                master,
-                child,
-                &stdout,
-                &mut screen_terminal,
-                &mut patch_state,
-                &mut command_block,
-            )?;
-        }
-
-        let picker_due = patch_state
-            .picker
-            .as_mut()
-            .and_then(|picker| picker.flush_if_due(now));
-        if let Some(step) = picker_due {
-            let incoming = picker_step(
-                &mut patch_state,
-                step,
-                master,
-                child,
-                &stdout,
-                &mut screen_terminal,
-            )?;
-            if !incoming.is_empty() {
-                let events = patch_input.feed(&incoming, !capture.capturing, now);
+            // A held partial marker (an Escape key) or a stalled patch paste goes to
+            // the shell once its deadline has passed.
+            let now = Instant::now();
+            let due = patch_input.flush_if_due(now);
+            if !due.is_empty() {
                 dispatch_paste_events(
-                    events,
+                    due,
                     master,
                     child,
                     &stdout,
@@ -2086,315 +2057,275 @@ fn proxy(
                     &mut command_block,
                 )?;
             }
-        }
 
-        let stdin_events = poll_fds[0]
-            .revents()
-            .unwrap_or(nix::poll::PollFlags::empty());
-
-        let master_events = poll_fds[1]
-            .revents()
-            .unwrap_or(nix::poll::PollFlags::empty());
-
-        let signal_events = poll_fds[2]
-            .revents()
-            .unwrap_or(nix::poll::PollFlags::empty());
-
-        let control_events = poll_fds[3]
-            .revents()
-            .unwrap_or(nix::poll::PollFlags::empty());
-
-        let keyboard_events = poll_fds[4]
-            .revents()
-            .unwrap_or(nix::poll::PollFlags::empty());
-
-        let keybind_events = poll_fds[5]
-            .revents()
-            .unwrap_or(nix::poll::PollFlags::empty());
-
-        for (name, events) in [
-            ("stdin", stdin_events),
-            ("PTY master", master_events),
-            ("signal pipe", signal_events),
-            ("control socket", control_events),
-            ("keyboard monitor", keyboard_events),
-            ("keybind watcher", keybind_events),
-        ] {
-            if events.contains(nix::poll::PollFlags::POLLNVAL) {
-                return Err(format!("CVB: {name} descriptor became invalid (POLLNVAL)"));
-            }
-        }
-
-        if keybind_events.contains(nix::poll::PollFlags::POLLIN)
-            && keybind_watcher.changed()?
-        {
-            match keybind::load() {
-                Ok(bindings) => keyboard.set_bindings(bindings),
-                Err(error) => eprintln!("{error}"),
-            }
-        }
-
-        if keybind_events.intersects(
-            nix::poll::PollFlags::POLLERR | nix::poll::PollFlags::POLLHUP,
-        ) {
-            return Err(format!(
-                "CVB: keybind watcher failed: {:?}",
-                keybind_events
-            ));
-        }
-
-        if signal_events.contains(nix::poll::PollFlags::POLLIN) {
-            let count = loop {
-                match read(signal_read.as_fd(), &mut signal_buffer) {
-                    Ok(count) => break count,
-                    Err(nix::errno::Errno::EINTR) => continue,
-                    Err(error) => {
-                        return Err(format!("CVB: signal pipe read failed: {error}"));
-                    }
+            let picker_due = patch_state
+                .picker
+                .as_mut()
+                .and_then(|picker| picker.flush_if_due(now));
+            if let Some(step) = picker_due {
+                let incoming = picker_step(
+                    &mut patch_state,
+                    step,
+                    master,
+                    child,
+                    &stdout,
+                    &mut screen_terminal,
+                )?;
+                if !incoming.is_empty() {
+                    let events = patch_input.feed(&incoming, !capture.capturing, now);
+                    dispatch_paste_events(
+                        events,
+                        master,
+                        child,
+                        &stdout,
+                        &mut screen_terminal,
+                        &mut patch_state,
+                        &mut command_block,
+                    )?;
                 }
-            };
-
-            if count == 0 {
-                return Err("CVB: signal pipe closed unexpectedly".to_string());
             }
 
-            let winsize = resize_pty(master, child)?;
-            rows = winsize.ws_row;
-            cols = winsize.ws_col;
-            screen_terminal
-                .screen_mut()
-                .set_size(winsize.ws_row, winsize.ws_col);
-        }
-        if signal_events.intersects(
-            nix::poll::PollFlags::POLLERR | nix::poll::PollFlags::POLLHUP,
-        ) {
-            return Err(format!("CVB: signal pipe failed: {:?}", signal_events));
-        }
+            let stdin_events = poll_fds[0]
+                .revents()
+                .unwrap_or(nix::poll::PollFlags::empty());
 
+            let master_events = poll_fds[1]
+                .revents()
+                .unwrap_or(nix::poll::PollFlags::empty());
 
-        if keyboard_events.contains(nix::poll::PollFlags::POLLIN) && keyboard.poll()? {
-            // Every session sees the key press; only the one whose terminal
-            // was focused last answers it.
-            if focus.as_ref().is_none_or(|focus| focus.answers_hotkey()) {
-                capture_screen(&mut screen_terminal)?;
+            let signal_events = poll_fds[2]
+                .revents()
+                .unwrap_or(nix::poll::PollFlags::empty());
 
-                if let Some(sound) = sound {
-                    sound.play("screen-capture");
+            let control_events = poll_fds[3]
+                .revents()
+                .unwrap_or(nix::poll::PollFlags::empty());
+
+            let keyboard_events = poll_fds[4]
+                .revents()
+                .unwrap_or(nix::poll::PollFlags::empty());
+
+            let keybind_events = poll_fds[5]
+                .revents()
+                .unwrap_or(nix::poll::PollFlags::empty());
+
+            for (name, events) in [
+                ("stdin", stdin_events),
+                ("PTY master", master_events),
+                ("signal pipe", signal_events),
+                ("control socket", control_events),
+                ("keyboard monitor", keyboard_events),
+                ("keybind watcher", keybind_events),
+            ] {
+                if events.contains(nix::poll::PollFlags::POLLNVAL) {
+                    return Err(format!("CVB: {name} descriptor became invalid (POLLNVAL)"));
                 }
-            } else {
-                debug_log("hotkey_ignored", "another session was focused last");
             }
-        }
-        if keyboard_events.intersects(
-            nix::poll::PollFlags::POLLERR | nix::poll::PollFlags::POLLHUP,
-        ) {
-            return Err(format!(
-                "CVB: keyboard monitor failed: {:?}",
-                keyboard_events
-            ));
-        }
 
-
-        if stdin_events.contains(nix::poll::PollFlags::POLLIN) {
-            let count = loop {
-                match read(stdin.as_fd(), &mut buffer) {
-                    Ok(count) => break count,
-                    Err(nix::errno::Errno::EINTR) => continue,
-                    Err(error) => {
-                        return Err(format!("CVB: stdin read failed: {error}"));
-                    }
+            if keybind_events.contains(nix::poll::PollFlags::POLLIN) && keybind_watcher.changed()? {
+                match keybind::load() {
+                    Ok(bindings) => keyboard.set_bindings(bindings),
+                    Err(error) => eprintln!("{error}"),
                 }
-            };
-
-            if count == 0 {
-                break;
             }
 
-            // A paste only counts as a patch when the shell is at a prompt: not
-            // while a command (an editor, `cat`, ssh) is running.
-            let idle = !capture.capturing;
-            // Focus reports are for CVB, not for the shell or the picker.
-            let typed = match focus.as_mut() {
-                Some(focus) => {
-                    let (typed, reports) = crate::focus::strip_focus_reports(&buffer[..count]);
-                    for report in reports {
-                        debug_log("focus_report", &format!("{report:?}"));
-                        focus.handle(report);
+            if keybind_events
+                .intersects(nix::poll::PollFlags::POLLERR | nix::poll::PollFlags::POLLHUP)
+            {
+                return Err(format!("CVB: keybind watcher failed: {:?}", keybind_events));
+            }
 
-                        if report == crate::focus::FocusEvent::In {
-                            dispatch_pending_capture(
-                                focus.is_focused(),
-                                &mut pending_capture,
-                            )?;
+            if signal_events.contains(nix::poll::PollFlags::POLLIN) {
+                let count = loop {
+                    match read(signal_read.as_fd(), &mut signal_buffer) {
+                        Ok(count) => break count,
+                        Err(nix::errno::Errno::EINTR) => continue,
+                        Err(error) => {
+                            return Err(format!("CVB: signal pipe read failed: {error}"));
                         }
                     }
-                    typed
+                };
+
+                if count == 0 {
+                    return Err("CVB: signal pipe closed unexpectedly".to_string());
                 }
-                None => buffer[..count].to_vec(),
-            };
-            // A patch waiting for review, or a picker, sees the input first.
-            let incoming = if typed.is_empty() {
-                Vec::new()
-            } else {
-                gate_input(
-                    &mut patch_state,
-                    typed,
-                    master,
-                    child,
-                    &stdout,
-                    &mut screen_terminal,
-                )?
-            };
-            if !incoming.is_empty() {
-                let events = patch_input.feed(&incoming, idle, Instant::now());
-                dispatch_paste_events(
-                    events,
-                    master,
-                    child,
-                    &stdout,
-                    &mut screen_terminal,
-                    &mut patch_state,
-                    &mut command_block,
-                )?;
-            }
-        } else if stdin_events.intersects(
-            nix::poll::PollFlags::POLLHUP | nix::poll::PollFlags::POLLERR,
-        ) {
-            break;
-        }
 
-        if master_events.intersects(
-            nix::poll::PollFlags::POLLIN
-                | nix::poll::PollFlags::POLLHUP
-                | nix::poll::PollFlags::POLLERR,
-        ) {
-            let count = loop {
-                match read(master.as_fd(), &mut buffer) {
-                    Ok(count) => break count,
-                    Err(nix::errno::Errno::EINTR) => continue,
-                    Err(nix::errno::Errno::EIO) => break 0,
-                    Err(error) => {
-                        return Err(format!("CVB: PTY read failed: {error}"));
+                let winsize = resize_pty(master, child)?;
+                rows = winsize.ws_row;
+                cols = winsize.ws_col;
+                screen_terminal
+                    .screen_mut()
+                    .set_size(winsize.ws_row, winsize.ws_col);
+            }
+            if signal_events
+                .intersects(nix::poll::PollFlags::POLLERR | nix::poll::PollFlags::POLLHUP)
+            {
+                return Err(format!("CVB: signal pipe failed: {:?}", signal_events));
+            }
+
+            if keyboard_events.contains(nix::poll::PollFlags::POLLIN) && keyboard.poll()? {
+                // Every session sees the key press; only the one whose terminal
+                // was focused last answers it.
+                if focus.as_ref().is_none_or(|focus| focus.answers_hotkey()) {
+                    capture_screen(&mut screen_terminal)?;
+
+                    if let Some(sound) = sound {
+                        sound.play("screen-capture");
                     }
+                } else {
+                    debug_log("hotkey_ignored", "another session was focused last");
                 }
-            };
-
-            if count == 0 {
-                break;
+            }
+            if keyboard_events
+                .intersects(nix::poll::PollFlags::POLLERR | nix::poll::PollFlags::POLLHUP)
+            {
+                return Err(format!(
+                    "CVB: keyboard monitor failed: {:?}",
+                    keyboard_events
+                ));
             }
 
-            let output = &buffer[..count];
-
-            screen_terminal.process(output);
-
-            let mut stdout = stdout.lock();
-
-            stdout
-                .write_all(output)
-                .map_err(|error| format!("CVB: stdout write failed: {error}"))?;
-
-            // A program that leaves the screen may switch focus reports off.
-            if focus.is_some() && focus_mode.mentions_mode(output) {
-                stdout
-                    .write_all(crate::focus::ENABLE)
-                    .map_err(|error| format!("CVB: stdout write failed: {error}"))?;
-            }
-
-            let events = marker_scanner.process(output);
-
-            for event in events {
-                match event {
-                    MarkerEvent::Data(output) => {
-                        capture_terminal_output(&mut capture, &mut transcript, &output);
+            if stdin_events.contains(nix::poll::PollFlags::POLLIN) {
+                let count = loop {
+                    match read(stdin.as_fd(), &mut buffer) {
+                        Ok(count) => break count,
+                        Err(nix::errno::Errno::EINTR) => continue,
+                        Err(error) => {
+                            return Err(format!("CVB: stdin read failed: {error}"));
+                        }
                     }
+                };
 
-                    MarkerEvent::Pathop => {
-                        let capturing_before = capture.capturing;
+                if count == 0 {
+                    break;
+                }
 
-                        debug_log(
-                            "marker_pathop",
-                            &format!(
-                                "capturing_before={capturing_before} \
-                                 capture_preserved=true"
-                            ),
-                        );
-                    }
+                // A paste only counts as a patch when the shell is at a prompt: not
+                // while a command (an editor, `cat`, ssh) is running.
+                let idle = !capture.capturing;
+                // Focus reports are for CVB, not for the shell or the picker.
+                let typed = match focus.as_mut() {
+                    Some(focus) => {
+                        let (typed, reports) = crate::focus::strip_focus_reports(&buffer[..count]);
+                        for report in reports {
+                            debug_log("focus_report", &format!("{report:?}"));
+                            focus.handle(report);
 
-                    MarkerEvent::Skip => {
-                        skip_requested = capture.capturing;
-
-                        debug_log("marker_skip", &format!("skip_requested={skip_requested}"));
-                    }
-
-                    MarkerEvent::Continue => {
-                        if let Some(block) = command_block.as_mut() {
-                            block.line_continues();
-                            debug_log(
-                                "command_block_continue",
-                                &format!("consumed={} lines={}", block.consumed, block.lines.len()),
-                            );
-                            if block.finished() {
-                                // The paste ended inside a compound command.
-                                let rendered = render_command_block_report(block);
-                                let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
-                                retain_or_dispatch_capture(
-                                    buffer,
-                                    focus.as_ref().is_none_or(|focus| focus.is_focused()),
-                                    &mut pending_capture,
-                                )?;
-                                command_block = None;
+                            if report == crate::focus::FocusEvent::In {
+                                dispatch_pending_capture(focus.is_focused(), &mut pending_capture)?;
                             }
                         }
+                        typed
                     }
+                    None => buffer[..count].to_vec(),
+                };
+                // A patch waiting for review, or a picker, sees the input first.
+                let incoming = if typed.is_empty() {
+                    Vec::new()
+                } else {
+                    gate_input(
+                        &mut patch_state,
+                        typed,
+                        master,
+                        child,
+                        &stdout,
+                        &mut screen_terminal,
+                    )?
+                };
+                if !incoming.is_empty() {
+                    let events = patch_input.feed(&incoming, idle, Instant::now());
+                    dispatch_paste_events(
+                        events,
+                        master,
+                        child,
+                        &stdout,
+                        &mut screen_terminal,
+                        &mut patch_state,
+                        &mut command_block,
+                    )?;
+                }
+            } else if stdin_events
+                .intersects(nix::poll::PollFlags::POLLHUP | nix::poll::PollFlags::POLLERR)
+            {
+                break;
+            }
 
-                    MarkerEvent::Command(command) => {
-                        if capture.capturing {
-                            commands.push(command);
+            if master_events.intersects(
+                nix::poll::PollFlags::POLLIN
+                    | nix::poll::PollFlags::POLLHUP
+                    | nix::poll::PollFlags::POLLERR,
+            ) {
+                let count = loop {
+                    match read(master.as_fd(), &mut buffer) {
+                        Ok(count) => break count,
+                        Err(nix::errno::Errno::EINTR) => continue,
+                        Err(nix::errno::Errno::EIO) => break 0,
+                        Err(error) => {
+                            return Err(format!("CVB: PTY read failed: {error}"));
                         }
                     }
+                };
 
-                    MarkerEvent::Start => {
-                        if let Some(block) = command_block.as_mut() {
-                            block.command_started();
+                if count == 0 {
+                    break;
+                }
+
+                let output = &buffer[..count];
+
+                screen_terminal.process(output);
+
+                let mut stdout = stdout.lock();
+
+                stdout
+                    .write_all(output)
+                    .map_err(|error| format!("CVB: stdout write failed: {error}"))?;
+
+                // A program that leaves the screen may switch focus reports off.
+                if focus.is_some() && focus_mode.mentions_mode(output) {
+                    stdout
+                        .write_all(crate::focus::ENABLE)
+                        .map_err(|error| format!("CVB: stdout write failed: {error}"))?;
+                }
+
+                let events = marker_scanner.process(output);
+
+                for event in events {
+                    match event {
+                        MarkerEvent::Data(output) => {
+                            capture_terminal_output(&mut capture, &mut transcript, &output);
                         }
-                        let capturing_before = capture.capturing;
-                        skip_requested = false;
-                        capture.start();
-                        commands.clear();
 
-                        debug_log(
-                            "marker_start",
-                            &format!(
-                                "capturing_before={capturing_before} capturing_after={}",
-                                capture.capturing
-                            ),
-                        );
-                    }
+                        MarkerEvent::Pathop => {
+                            let capturing_before = capture.capturing;
 
-                    MarkerEvent::End(status) => {
-                        let capturing_before = capture.capturing;
-                        let skip_listed = std::mem::take(&mut skip_requested);
-                        let repaste = std::mem::take(&mut repaste_requested);
-
-                        if !capturing_before {
                             debug_log(
-                                "marker_end_no_capture",
+                                "marker_pathop",
                                 &format!(
-                                    "capturing_before={capturing_before} capturing_after={}",
-                                    capture.capturing
+                                    "capturing_before={capturing_before} \
+                                 capture_preserved=true"
                                 ),
                             );
-                            // A pasted line the shell finished without running
-                            // a command (blank, comment, syntax error) still
-                            // counts as read.
+                        }
+
+                        MarkerEvent::Skip => {
+                            skip_requested = capture.capturing;
+
+                            debug_log("marker_skip", &format!("skip_requested={skip_requested}"));
+                        }
+
+                        MarkerEvent::Continue => {
                             if let Some(block) = command_block.as_mut() {
-                                block.line_completes(None, status);
+                                block.line_continues();
+                                debug_log(
+                                    "command_block_continue",
+                                    &format!(
+                                        "consumed={} lines={}",
+                                        block.consumed,
+                                        block.lines.len()
+                                    ),
+                                );
                                 if block.finished() {
-                                    notify_command_block_completion(
-                                        block,
-                                        focus.as_ref().is_some_and(|focus| !focus.is_focused()),
-                                        sound,
-                                    );
+                                    // The paste ended inside a compound command.
                                     let rendered = render_command_block_report(block);
                                     let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
                                     retain_or_dispatch_capture(
@@ -2405,145 +2336,210 @@ fn proxy(
                                     command_block = None;
                                 }
                             }
-                            continue;
                         }
 
-                        let _captured = capture.end();
-
-                        // `cvb repaste` offers the last copy again instead of
-                        // capturing its own (empty) output.
-                        if repaste && command_block.is_none() {
-                            if let Some(last) = crate::clipboard::last_copy() {
-                                debug_log("repaste", &format!("bytes={}", last.len()));
-                                retain_or_dispatch_capture(
-                                    last,
-                                    focus.as_ref().is_none_or(|focus| focus.is_focused()),
-                                    &mut pending_capture,
-                                )?;
+                        MarkerEvent::Command(command) => {
+                            if capture.capturing {
+                                commands.push(command);
                             }
-                            transcript = Transcript::default();
-                            commands.clear();
-                            continue;
                         }
 
-                        if let Some(block) = command_block.as_mut() {
-                            let rendered =
-                                render_transcript(&transcript, rows, cols, status, &commands);
-                            block.line_completes(Some((status, rendered)), status);
+                        MarkerEvent::Start => {
+                            if let Some(block) = command_block.as_mut() {
+                                block.command_started();
+                            }
+                            let capturing_before = capture.capturing;
+                            skip_requested = false;
+                            capture.start();
+                            commands.clear();
+
                             debug_log(
-                                "command_block_result",
+                                "marker_start",
                                 &format!(
-                                    "consumed={} lines={} results={} status={status} skip_listed={skip_listed}",
-                                    block.consumed,
-                                    block.lines.len(),
-                                    block.results.len()
+                                    "capturing_before={capturing_before} capturing_after={}",
+                                    capture.capturing
                                 ),
                             );
+                        }
 
-                            if block.finished() {
-                                notify_command_block_completion(
-                                    block,
-                                    focus.as_ref().is_some_and(|focus| !focus.is_focused()),
-                                    sound,
-                                );
-                                let rendered = render_command_block_report(block);
-                                let captured_bytes = rendered.len();
-                                let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
+                        MarkerEvent::End(status) => {
+                            let capturing_before = capture.capturing;
+                            let skip_listed = std::mem::take(&mut skip_requested);
+                            let repaste = std::mem::take(&mut repaste_requested);
+
+                            if !capturing_before {
                                 debug_log(
-                                    "command_block_dispatch",
+                                    "marker_end_no_capture",
                                     &format!(
-                                        "lines={} results={} captured_bytes={captured_bytes}",
+                                        "capturing_before={capturing_before} capturing_after={}",
+                                        capture.capturing
+                                    ),
+                                );
+                                // A pasted line the shell finished without running
+                                // a command (blank, comment, syntax error) still
+                                // counts as read.
+                                if let Some(block) = command_block.as_mut() {
+                                    block.line_completes(None, status);
+                                    if block.finished() {
+                                        notify_command_block_completion(
+                                            block,
+                                            focus.as_ref().is_some_and(|focus| !focus.is_focused()),
+                                            sound,
+                                        );
+                                        let rendered = render_command_block_report(block);
+                                        let buffer =
+                                            crate::clipboard::ClipboardBuffer::new(rendered);
+                                        retain_or_dispatch_capture(
+                                            buffer,
+                                            focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                            &mut pending_capture,
+                                        )?;
+                                        command_block = None;
+                                    }
+                                }
+                                continue;
+                            }
+
+                            let _captured = capture.end();
+
+                            // `cvb repaste` offers the last copy again instead of
+                            // capturing its own (empty) output.
+                            if repaste && command_block.is_none() {
+                                if let Some(last) = crate::clipboard::last_copy() {
+                                    debug_log("repaste", &format!("bytes={}", last.len()));
+                                    retain_or_dispatch_capture(
+                                        last,
+                                        focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                        &mut pending_capture,
+                                    )?;
+                                }
+                                transcript = Transcript::default();
+                                commands.clear();
+                                continue;
+                            }
+
+                            if let Some(block) = command_block.as_mut() {
+                                let rendered =
+                                    render_transcript(&transcript, rows, cols, status, &commands);
+                                block.line_completes(Some((status, rendered)), status);
+                                debug_log(
+                                    "command_block_result",
+                                    &format!(
+                                        "consumed={} lines={} results={} status={status} skip_listed={skip_listed}",
+                                        block.consumed,
                                         block.lines.len(),
                                         block.results.len()
                                     ),
                                 );
-                                retain_or_dispatch_capture(
-                                    buffer,
-                                    focus.as_ref().is_none_or(|focus| focus.is_focused()),
-                                    &mut pending_capture,
-                                )?;
-                                command_block = None;
+
+                                if block.finished() {
+                                    notify_command_block_completion(
+                                        block,
+                                        focus.as_ref().is_some_and(|focus| !focus.is_focused()),
+                                        sound,
+                                    );
+                                    let rendered = render_command_block_report(block);
+                                    let captured_bytes = rendered.len();
+                                    let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
+                                    debug_log(
+                                        "command_block_dispatch",
+                                        &format!(
+                                            "lines={} results={} captured_bytes={captured_bytes}",
+                                            block.lines.len(),
+                                            block.results.len()
+                                        ),
+                                    );
+                                    retain_or_dispatch_capture(
+                                        buffer,
+                                        focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                        &mut pending_capture,
+                                    )?;
+                                    command_block = None;
+                                }
+
+                                transcript = Transcript::default();
+                                commands.clear();
+                                continue;
                             }
 
+                            // A skip-listed command line with no visible output
+                            // leaves the clipboard untouched. Any output, such as
+                            // an error message, is captured as usual.
+                            if skip_listed && transcript_is_visibly_empty(&transcript, rows, cols) {
+                                debug_log("capture_skipped", "reason=skip_listed_no_output");
+                                transcript = Transcript::default();
+                                commands.clear();
+                                continue;
+                            }
+
+                            let rendered =
+                                render_transcript(&transcript, rows, cols, status, &commands);
+                            let captured_bytes = rendered.len();
+                            let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
+
+                            debug_log(
+                                "clipboard_dispatch_begin",
+                                &format!(
+                                    "capturing_before={capturing_before} capturing_after={} captured_bytes={captured_bytes}",
+                                    capture.capturing
+                                ),
+                            );
+
+                            retain_or_dispatch_capture(
+                                buffer,
+                                focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                &mut pending_capture,
+                            )?;
+                            debug_log(
+                                "clipboard_capture_retained",
+                                &format!(
+                                    "capturing_before={capturing_before} capturing_after={} captured_bytes={captured_bytes}",
+                                    capture.capturing
+                                ),
+                            );
+
                             transcript = Transcript::default();
                             commands.clear();
-                            continue;
                         }
-
-                        // A skip-listed command line with no visible output
-                        // leaves the clipboard untouched. Any output, such as
-                        // an error message, is captured as usual.
-                        if skip_listed && transcript_is_visibly_empty(&transcript, rows, cols) {
-                            debug_log("capture_skipped", "reason=skip_listed_no_output");
-                            transcript = Transcript::default();
-                            commands.clear();
-                            continue;
-                        }
-
-                        let rendered =
-                            render_transcript(&transcript, rows, cols, status, &commands);
-                        let captured_bytes = rendered.len();
-                        let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
-
-                        debug_log(
-                            "clipboard_dispatch_begin",
-                            &format!(
-                                "capturing_before={capturing_before} capturing_after={} captured_bytes={captured_bytes}",
-                                capture.capturing
-                            ),
-                        );
-
-                        retain_or_dispatch_capture(
-                            buffer,
-                            focus.as_ref().is_none_or(|focus| focus.is_focused()),
-                            &mut pending_capture,
-                        )?;
-                        debug_log(
-                            "clipboard_capture_retained",
-                            &format!(
-                                "capturing_before={capturing_before} capturing_after={} captured_bytes={captured_bytes}",
-                                capture.capturing
-                            ),
-                        );
-
-                        transcript = Transcript::default();
-                        commands.clear();
                     }
                 }
+
+                stdout
+                    .flush()
+                    .map_err(|error| format!("CVB: stdout flush failed: {error}"))?;
             }
 
-            stdout
-                .flush()
-                .map_err(|error| format!("CVB: stdout flush failed: {error}"))?;
+            if control_events.intersects(
+                nix::poll::PollFlags::POLLIN
+                    | nix::poll::PollFlags::POLLHUP
+                    | nix::poll::PollFlags::POLLERR,
+            ) {
+                for message in control.receive()? {
+                    handle_control_message(
+                        message,
+                        control,
+                        &mut transcript,
+                        &mut repaste_requested,
+                    )?;
+                }
+
+                if control_events.contains(nix::poll::PollFlags::POLLERR) {
+                    return Err(format!("CVB: control socket failed: {:?}", control_events));
+                }
+
+                if control_events.contains(nix::poll::PollFlags::POLLHUP) {
+                    break;
+                }
+            }
         }
-
-        if control_events.intersects(
-            nix::poll::PollFlags::POLLIN
-                | nix::poll::PollFlags::POLLHUP
-                | nix::poll::PollFlags::POLLERR,
-        ) {
-            for message in control.receive()? {
-                handle_control_message(message, control, &mut transcript, &mut repaste_requested)?;
-            }
-
-            if control_events.contains(nix::poll::PollFlags::POLLERR) {
-                return Err(format!(
-                    "CVB: control socket failed: {:?}",
-                    control_events
-                ));
-            }
-
-            if control_events.contains(nix::poll::PollFlags::POLLHUP) {
-                break;
-            }
-        }
-    }
-    Ok(())
+        Ok(())
     })();
 
     if focus.is_some() {
         let mut out = stdout.lock();
-        let _ = out.write_all(crate::focus::DISABLE).and_then(|()| out.flush());
+        let _ = out
+            .write_all(crate::focus::DISABLE)
+            .and_then(|()| out.flush());
     }
 
     let finalization_result = if let Some(block) = command_block.as_ref() {
@@ -2591,7 +2587,10 @@ fn handle_control_message(
                 *repaste_requested = true;
                 (0, String::new())
             } else {
-                (1, "CVB: nothing has been copied yet in this session".to_string())
+                (
+                    1,
+                    "CVB: nothing has been copied yet in this session".to_string(),
+                )
             };
 
             debug_log("repaste_request", &format!("id={id} status={status}"));
@@ -2784,13 +2783,15 @@ mod tests {
     #[test]
     fn proxy_failure_cleanup_terminates_and_reaps_child() {
         use nix::errno::Errno;
-        use nix::sys::wait::{waitpid, WaitPidFlag};
-        use nix::unistd::{fork, ForkResult};
+        use nix::sys::wait::{WaitPidFlag, waitpid};
+        use nix::unistd::{ForkResult, fork};
 
         let child = match unsafe { fork() }.expect("fork") {
             ForkResult::Parent { child } => child,
             ForkResult::Child => loop {
-                unsafe { libc::pause(); }
+                unsafe {
+                    libc::pause();
+                }
             },
         };
 
@@ -2856,11 +2857,7 @@ mod tests {
         capture.start();
         let mut transcript = super::Transcript::default();
 
-        super::capture_terminal_output(
-            &mut capture,
-            &mut transcript,
-            sample_data,
-        );
+        super::capture_terminal_output(&mut capture, &mut transcript, sample_data);
 
         assert_eq!(capture.end().as_slice(), sample_data);
         assert_eq!(
@@ -2872,11 +2869,7 @@ mod tests {
         let mut capture = super::CaptureState::default();
         let mut transcript = super::Transcript::default();
 
-        super::capture_terminal_output(
-            &mut capture,
-            &mut transcript,
-            sample_data,
-        );
+        super::capture_terminal_output(&mut capture, &mut transcript, sample_data);
 
         assert!(capture.end().is_empty());
         assert!(transcript.segments.is_empty());

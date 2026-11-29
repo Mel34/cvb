@@ -65,11 +65,16 @@ impl Review {
         let mut just_armed = false;
         for (at, &byte) in bytes.iter().enumerate() {
             if byte != CONFIRM_KEY {
-                return Step::Cancel { rest: bytes[at..].to_vec() };
+                return Step::Cancel {
+                    rest: bytes[at..].to_vec(),
+                };
             }
             if self.armed {
                 let text = std::mem::take(&mut self.text);
-                return Step::Apply { text, rest: bytes[at + 1..].to_vec() };
+                return Step::Apply {
+                    text,
+                    rest: bytes[at + 1..].to_vec(),
+                };
             }
             self.armed = true;
             just_armed = true;
@@ -147,7 +152,8 @@ fn summary(parsed: &ParsedPatch, line_count: usize) -> String {
 }
 
 /// Printed when the first Ctrl+B arrives.
-pub(crate) const ARMED_NOTE: &str = "CVB patch: press Ctrl+B once more to apply; any other key cancels.";
+pub(crate) const ARMED_NOTE: &str =
+    "CVB patch: press Ctrl+B once more to apply; any other key cancels.";
 
 /// Printed when a review is dropped.
 pub(crate) const CANCELLED_NOTE: &str = "CVB patch: cancelled, nothing was applied.";
@@ -178,7 +184,10 @@ mod tests {
         assert_eq!(r.feed(&[CONFIRM_KEY]), Step::Waiting { just_armed: true });
         assert_eq!(
             r.feed(&[CONFIRM_KEY]),
-            Step::Apply { text: "PATCH".into(), rest: vec![] }
+            Step::Apply {
+                text: "PATCH".into(),
+                rest: vec![]
+            }
         );
     }
 
@@ -187,36 +196,69 @@ mod tests {
         let mut r = review();
         assert_eq!(
             r.feed(b"\x02\x02ls\n"),
-            Step::Apply { text: "PATCH".into(), rest: b"ls\n".to_vec() }
+            Step::Apply {
+                text: "PATCH".into(),
+                rest: b"ls\n".to_vec()
+            }
         );
     }
 
     #[test]
     fn another_key_cancels_and_is_handed_back() {
         let mut r = review();
-        assert_eq!(r.feed(b"x"), Step::Cancel { rest: b"x".to_vec() });
+        assert_eq!(
+            r.feed(b"x"),
+            Step::Cancel {
+                rest: b"x".to_vec()
+            }
+        );
         let mut r = review();
-        assert_eq!(r.feed(b"\r"), Step::Cancel { rest: b"\r".to_vec() });
+        assert_eq!(
+            r.feed(b"\r"),
+            Step::Cancel {
+                rest: b"\r".to_vec()
+            }
+        );
         // An arrow key starts with Escape: it cancels and arrives whole.
         let mut r = review();
-        assert_eq!(r.feed(b"\x1b[A"), Step::Cancel { rest: b"\x1b[A".to_vec() });
+        assert_eq!(
+            r.feed(b"\x1b[A"),
+            Step::Cancel {
+                rest: b"\x1b[A".to_vec()
+            }
+        );
     }
 
     #[test]
     fn a_key_between_the_presses_cancels() {
         let mut r = review();
         assert_eq!(r.feed(&[CONFIRM_KEY]), Step::Waiting { just_armed: true });
-        assert_eq!(r.feed(b"x"), Step::Cancel { rest: b"x".to_vec() });
+        assert_eq!(
+            r.feed(b"x"),
+            Step::Cancel {
+                rest: b"x".to_vec()
+            }
+        );
         // In one read too: the second press never counts.
         let mut r = review();
-        assert_eq!(r.feed(b"\x02x\x02"), Step::Cancel { rest: b"x\x02".to_vec() });
+        assert_eq!(
+            r.feed(b"\x02x\x02"),
+            Step::Cancel {
+                rest: b"x\x02".to_vec()
+            }
+        );
     }
 
     #[test]
     fn a_paste_cancels_and_arrives_whole_for_the_recognizer() {
         let mut r = review();
         let paste = b"\x1b[200~*** Begin Patch\n*** End Patch\x1b[201~";
-        assert_eq!(r.feed(paste), Step::Cancel { rest: paste.to_vec() });
+        assert_eq!(
+            r.feed(paste),
+            Step::Cancel {
+                rest: paste.to_vec()
+            }
+        );
     }
 
     #[test]
@@ -242,15 +284,18 @@ mod tests {
     fn the_display_shows_the_patch_a_summary_and_how_to_go_on() {
         let parsed = parse_any(SMALL).unwrap();
         let text = display(SMALL, &parsed);
-        assert!(text.starts_with("*** Begin Patch\n*** Update File: a.txt\n"), "{text}");
         assert!(
-            text.contains(
-                "CVB patch REVIEW (apply_patch, 6 lines, 1 file): update a.txt\n"
-            ),
+            text.starts_with("*** Begin Patch\n*** Update File: a.txt\n"),
             "{text}"
         );
         assert!(
-            text.ends_with("Not applied yet. Press Ctrl+B twice to apply; any other key cancels.\n"),
+            text.contains("CVB patch REVIEW (apply_patch, 6 lines, 1 file): update a.txt\n"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(
+                "Not applied yet. Press Ctrl+B twice to apply; any other key cancels.\n"
+            ),
             "{text}"
         );
     }
@@ -270,7 +315,10 @@ mod tests {
     fn the_summary_says_git_diff_for_a_diff() {
         let diff = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
         let text = display(diff, &parse_any(diff).unwrap());
-        assert!(text.contains("CVB patch REVIEW (git diff, 6 lines, 1 file): update x\n"), "{text}");
+        assert!(
+            text.contains("CVB patch REVIEW (git diff, 6 lines, 1 file): update x\n"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -294,7 +342,10 @@ mod tests {
         // 403 patch lines: 150 shown at each end, 103 hidden.
         assert!(text.contains("... 103 lines not shown ...\n"), "{text}");
         assert!(text.starts_with("*** Begin Patch\n*** Add File: big\n+line 0\n"));
-        assert!(text.contains("+line 399\n*** End Patch\n"), "the tail is shown: {text}");
+        assert!(
+            text.contains("+line 399\n*** End Patch\n"),
+            "the tail is shown: {text}"
+        );
         assert!(!text.contains("+line 200\n"), "the middle is hidden");
         assert!(text.contains("(apply_patch, 403 lines, 1 file)"), "{text}");
         // Exactly at the limit nothing is hidden.

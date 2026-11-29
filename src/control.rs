@@ -83,7 +83,7 @@ impl ControlChannel {
                 Ok(0) => {
                     if !self.receive_buffer.is_empty() {
                         return Err(
-                            "CVB: control channel closed with an incomplete frame".to_string(),
+                            "CVB: control channel closed with an incomplete frame".to_string()
                         );
                     }
 
@@ -461,18 +461,11 @@ mod tests {
         use std::os::fd::FromRawFd;
 
         let mut fds = [0; 2];
-        let result = unsafe {
-            libc::socketpair(
-                libc::AF_UNIX,
-                libc::SOCK_STREAM,
-                0,
-                fds.as_mut_ptr(),
-            )
-        };
+        let result =
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
         assert_eq!(result, 0, "socketpair must succeed");
 
-        let mut channel =
-            ControlChannel::new(unsafe { OwnedFd::from_raw_fd(fds[0]) });
+        let mut channel = ControlChannel::new(unsafe { OwnedFd::from_raw_fd(fds[0]) });
         let peer = unsafe { OwnedFd::from_raw_fd(fds[1]) };
 
         // Declare a 5000-byte payload, but send only 4092 bytes of it.
@@ -483,7 +476,11 @@ mod tests {
         frame.resize(4096, 0);
 
         let written = nix::unistd::write(peer.as_fd(), &frame).unwrap();
-        assert_eq!(written, frame.len(), "the complete test fragment must be written");
+        assert_eq!(
+            written,
+            frame.len(),
+            "the complete test fragment must be written"
+        );
         drop(peer);
 
         let result = channel.receive();
@@ -499,14 +496,8 @@ mod tests {
         use std::os::fd::FromRawFd;
 
         let mut fds = [0; 2];
-        let result = unsafe {
-            libc::socketpair(
-                libc::AF_UNIX,
-                libc::SOCK_STREAM,
-                0,
-                fds.as_mut_ptr(),
-            )
-        };
+        let result =
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
         assert_eq!(result, 0, "socketpair must succeed");
 
         let mut channel = ControlChannel::new(unsafe { OwnedFd::from_raw_fd(fds[0]) });

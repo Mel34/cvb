@@ -8,7 +8,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::patch::paste::{Pending, PasteEvent, PasteRecognizer};
+use crate::patch::paste::{PasteEvent, PasteRecognizer, Pending};
 
 /// How long a lone Escape (or other partial marker) is held.
 pub(crate) const PARTIAL_MARKER_WAIT: Duration = Duration::from_millis(30);
@@ -25,7 +25,11 @@ pub(crate) struct PatchInput {
 impl PatchInput {
     /// A disabled input forwards every byte untouched.
     pub(crate) fn new(enabled: bool) -> Self {
-        Self { enabled, recognizer: PasteRecognizer::new(), deadline: None }
+        Self {
+            enabled,
+            recognizer: PasteRecognizer::new(),
+            deadline: None,
+        }
     }
 
     /// Feeds bytes from the terminal; `idle` says whether the shell is at a prompt.
@@ -99,9 +103,16 @@ mod tests {
         let t0 = Instant::now();
         assert!(input.feed(b"\x1b", true, t0).is_empty());
         assert_eq!(input.poll_timeout_ms(t0), Some(30));
-        assert_eq!(input.poll_timeout_ms(t0 + Duration::from_millis(10)), Some(20));
+        assert_eq!(
+            input.poll_timeout_ms(t0 + Duration::from_millis(10)),
+            Some(20)
+        );
         // Too early: nothing happens.
-        assert!(input.flush_if_due(t0 + Duration::from_millis(29)).is_empty());
+        assert!(
+            input
+                .flush_if_due(t0 + Duration::from_millis(29))
+                .is_empty()
+        );
         let events = input.flush_if_due(t0 + Duration::from_millis(30));
         assert_eq!(forwarded(&events), b"\x1b");
         assert_eq!(input.poll_timeout_ms(t0 + Duration::from_millis(30)), None);
@@ -118,7 +129,11 @@ mod tests {
         let t1 = t0 + Duration::from_millis(1500);
         assert!(input.feed(b"@@\n", true, t1).is_empty());
         assert_eq!(input.poll_timeout_ms(t1), Some(2000));
-        assert!(input.flush_if_due(t0 + Duration::from_millis(2100)).is_empty());
+        assert!(
+            input
+                .flush_if_due(t0 + Duration::from_millis(2100))
+                .is_empty()
+        );
         let events = input.flush_if_due(t1 + PASTE_STALL_WAIT);
         let mut expected = head.to_vec();
         expected.extend_from_slice(b"@@\n");

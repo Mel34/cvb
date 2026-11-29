@@ -25,9 +25,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::patch::parse::{
-    Change, FileOp, Format, ParseError, ParsedPatch, checked_path, show,
-};
+use crate::patch::parse::{Change, FileOp, Format, ParseError, ParsedPatch, checked_path, show};
 
 const DEV_NULL: &str = "/dev/null";
 
@@ -56,11 +54,17 @@ struct FileDiff {
 }
 
 fn bad(line: usize, message: &str) -> ParseError {
-    ParseError::BadDiff { line, message: message.to_string() }
+    ParseError::BadDiff {
+        line,
+        message: message.to_string(),
+    }
 }
 
 fn unsupported(line: usize, what: &str) -> ParseError {
-    ParseError::Unsupported { line, what: what.to_string() }
+    ParseError::Unsupported {
+        line,
+        what: what.to_string(),
+    }
 }
 
 /// `a/P b/P` (the rest of a `diff --git` line) to `P`, when both halves agree.
@@ -106,7 +110,13 @@ fn parse_hunk_header(header: &str) -> Option<HunkHeader<'_>> {
     let (new, tail) = rest.split_once(" @@")?;
     let (old_start, old_count) = range(old)?;
     let (new_start, new_count) = range(new)?;
-    Some(HunkHeader { old_start, new_start, old_count, new_count, tail })
+    Some(HunkHeader {
+        old_start,
+        new_start,
+        old_count,
+        new_count,
+        tail,
+    })
 }
 
 /// A `---` or `+++` operand: path without the timestamp git tools may append.
@@ -114,13 +124,20 @@ fn operand(text: &str) -> &str {
     text.split('\t').next().unwrap_or(text)
 }
 
-fn strip_prefix_ab(path: &str, prefix: &str, line: usize) -> Result<(Option<String>, bool), ParseError> {
+fn strip_prefix_ab(
+    path: &str,
+    prefix: &str,
+    line: usize,
+) -> Result<(Option<String>, bool), ParseError> {
     let path = operand(path);
     if path == DEV_NULL {
         return Ok((None, true));
     }
     if path.starts_with('"') {
-        return Err(unsupported(line, "quoted file names (use a path without special characters)"));
+        return Err(unsupported(
+            line,
+            "quoted file names (use a path without special characters)",
+        ));
     }
     match path.strip_prefix(prefix) {
         Some(rest) if !rest.is_empty() => Ok((Some(rest.to_string()), false)),
@@ -138,7 +155,9 @@ fn strip_prefix_ab(path: &str, prefix: &str, line: usize) -> Result<(Option<Stri
 fn starts_file_header(lines: &[(usize, &str)], at: usize) -> bool {
     let line = lines[at].1;
     (line.starts_with("--- a/") || line.starts_with("--- /dev/null"))
-        && lines.get(at + 1).is_some_and(|next| next.1.starts_with("+++ "))
+        && lines
+            .get(at + 1)
+            .is_some_and(|next| next.1.starts_with("+++ "))
 }
 
 /// One hunk, read by structure, with its counts recomputed.
@@ -156,20 +175,27 @@ struct Hunk {
 fn read_hunk(lines: &[(usize, &str)], raws: &[&str], at: usize) -> Result<Hunk, ParseError> {
     let (number, header_text) = lines[at];
     let Some(header) = parse_hunk_header(header_text) else {
-        return Err(bad(number, &format!("malformed hunk header: {}", show(header_text))));
+        return Err(bad(
+            number,
+            &format!("malformed hunk header: {}", show(header_text)),
+        ));
     };
 
     let mut body: Vec<usize> = Vec::new();
     let mut i = at + 1;
     while let Some(&(n, text)) = lines.get(i) {
-        if text.starts_with("@@") || text.starts_with("diff --git ") || starts_file_header(lines, i) {
+        if text.starts_with("@@") || text.starts_with("diff --git ") || starts_file_header(lines, i)
+        {
             break;
         }
         match text.chars().next() {
             // An empty line is a context line whose blank was stripped in transit.
             Some(' ' | '-' | '+' | '\\') | None => body.push(i),
             Some(_) => {
-                return Err(bad(n, &format!("line does not belong to the hunk: {}", show(text))));
+                return Err(bad(
+                    n,
+                    &format!("line does not belong to the hunk: {}", show(text)),
+                ));
             }
         }
         i += 1;
@@ -187,10 +213,17 @@ fn read_hunk(lines: &[(usize, &str)], raws: &[&str], at: usize) -> Result<Hunk, 
     };
     // Blank lines at the very end are context only when the header has room for
     // them; otherwise they separate this hunk from what follows.
-    let blanks = body.iter().rev().take_while(|&&k| lines[k].1.is_empty()).count();
+    let blanks = body
+        .iter()
+        .rev()
+        .take_while(|&&k| lines[k].1.is_empty())
+        .count();
     let core = body.len() - blanks;
     let (core_old, core_new) = tally(&body[..core]);
-    let room = header.old_count.saturating_sub(core_old).min(header.new_count.saturating_sub(core_new));
+    let room = header
+        .old_count
+        .saturating_sub(core_old)
+        .min(header.new_count.saturating_sub(core_new));
     body.truncate(core + blanks.min(room));
     if body.is_empty() {
         return Err(ParseError::Truncated { line: number });
@@ -212,12 +245,20 @@ fn read_hunk(lines: &[(usize, &str)], raws: &[&str], at: usize) -> Result<Hunk, 
         let raw = raws[k];
         // Git reads an empty line as blank context; say so explicitly.
         emit.push(if lines[k].1.is_empty() {
-            if raw.ends_with('\r') { " \r".to_string() } else { " ".to_string() }
+            if raw.ends_with('\r') {
+                " \r".to_string()
+            } else {
+                " ".to_string()
+            }
         } else {
             raw.to_string()
         });
     }
-    Ok(Hunk { end: i, emit, corrected })
+    Ok(Hunk {
+        end: i,
+        emit,
+        corrected,
+    })
 }
 
 /// Parses `text`, which must be one complete diff.
@@ -262,7 +303,10 @@ pub(crate) fn parse_git_diff(text: &str) -> Result<ParsedPatch, ParseError> {
             };
             if current.as_ref().is_none_or(|f| f.has_files) {
                 files.extend(current.take());
-                current = Some(FileDiff { line: n, ..FileDiff::default() });
+                current = Some(FileDiff {
+                    line: n,
+                    ..FileDiff::default()
+                });
             }
             let file = current.as_mut().expect("just ensured");
             (file.old_path, file.old_null) = strip_prefix_ab(old, "a/", n)?;
@@ -335,7 +379,13 @@ pub(crate) fn parse_git_diff(text: &str) -> Result<ParsedPatch, ParseError> {
         ));
         normalized = Some(format!("{}\n", out.join("\n")));
     }
-    Ok(ParsedPatch { ops, format: Format::GitDiff, modes, normalized, notes })
+    Ok(ParsedPatch {
+        ops,
+        format: Format::GitDiff,
+        modes,
+        normalized,
+        notes,
+    })
 }
 
 /// `100755` to the permission bits; only regular-file modes are accepted.
@@ -361,11 +411,12 @@ fn convert(
         return Err(unsupported(line, "copies (copy from / copy to)"));
     }
     if file.quoted {
-        return Err(unsupported(line, "quoted file names (use a path without special characters)"));
+        return Err(unsupported(
+            line,
+            "quoted file names (use a path without special characters)",
+        ));
     }
-    let any_path = |first: &Option<String>| {
-        first.clone().or_else(|| file.header_path.clone())
-    };
+    let any_path = |first: &Option<String>| first.clone().or_else(|| file.header_path.clone());
 
     let is_add = file.new_file_mode.is_some() || file.old_null;
     let is_delete = file.deleted_file_mode.is_some() || file.new_null;
@@ -384,43 +435,74 @@ fn convert(
         if let Some(mode) = &file.new_file_mode {
             modes.insert(path.clone(), file_mode(mode, line)?);
         }
-        ops.push(FileOp { path, change: Change::Add, line });
+        ops.push(FileOp {
+            path,
+            change: Change::Add,
+            line,
+        });
     } else if is_delete {
         let path = any_path(&file.old_path).ok_or_else(no_path)?;
         let path = checked_path(&path, line, seen)?;
         if let Some(mode) = &file.deleted_file_mode {
             file_mode(mode, line)?;
         }
-        ops.push(FileOp { path, change: Change::Delete, line });
+        ops.push(FileOp {
+            path,
+            change: Change::Delete,
+            line,
+        });
     } else if renamed {
         let (Some(from), Some(to)) = (&file.rename_from, &file.rename_to) else {
-            return Err(bad(line, "a rename needs both 'rename from' and 'rename to'"));
+            return Err(bad(
+                line,
+                "a rename needs both 'rename from' and 'rename to'",
+            ));
         };
         if file.old_mode.is_some() || file.new_mode.is_some() {
-            return Err(unsupported(line, "a mode change (chmod) together with a rename"));
+            return Err(unsupported(
+                line,
+                "a mode change (chmod) together with a rename",
+            ));
         }
         if file.has_files
             && (file.old_path.as_deref() != Some(from.as_str())
                 || file.new_path.as_deref() != Some(to.as_str()))
         {
-            return Err(bad(line, "the rename lines and the '---' / '+++' lines name different files"));
+            return Err(bad(
+                line,
+                "the rename lines and the '---' / '+++' lines name different files",
+            ));
         }
         let from = checked_path(from, line, seen)?;
         let to = checked_path(to, line, seen)?;
-        ops.push(FileOp { path: from, change: Change::Move { to }, line });
+        ops.push(FileOp {
+            path: from,
+            change: Change::Move { to },
+            line,
+        });
     } else {
         if file.old_mode.is_some() || file.new_mode.is_some() {
-            return Err(unsupported(line, "a mode change (chmod); apply it with chmod"));
+            return Err(unsupported(
+                line,
+                "a mode change (chmod); apply it with chmod",
+            ));
         }
         let path = any_path(&file.new_path).ok_or_else(no_path)?;
         if file.has_files && file.old_path.as_deref() != file.new_path.as_deref() {
-            return Err(bad(line, "the '---' and '+++' lines name different files (not a rename?)"));
+            return Err(bad(
+                line,
+                "the '---' and '+++' lines name different files (not a rename?)",
+            ));
         }
         let path = checked_path(&path, line, seen)?;
         if file.hunks == 0 {
             return Err(ParseError::EmptyUpdate { line, path });
         }
-        ops.push(FileOp { path, change: Change::Update, line });
+        ops.push(FileOp {
+            path,
+            change: Change::Update,
+            line,
+        });
     }
     Ok(())
 }
@@ -438,7 +520,11 @@ mod tests {
     }
 
     fn op(path: &str, change: Change, line: usize) -> FileOp {
-        FileOp { path: path.to_string(), change, line }
+        FileOp {
+            path: path.to_string(),
+            change,
+            line,
+        }
     }
 
     const MODIFY: &str = "diff --git a/src/a.rs b/src/a.rs\nindex 111..222 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n";
@@ -462,7 +548,8 @@ mod tests {
 
     #[test]
     fn an_empty_new_file_has_no_hunks_and_is_still_an_add() {
-        let parsed = ok("diff --git a/empty b/empty\nnew file mode 100644\nindex 0000000..e69de29\n");
+        let parsed =
+            ok("diff --git a/empty b/empty\nnew file mode 100644\nindex 0000000..e69de29\n");
         assert_eq!(parsed.ops, vec![op("empty", Change::Add, 1)]);
         assert_eq!(parsed.modes.get("empty"), Some(&0o644));
     }
@@ -477,12 +564,26 @@ mod tests {
 
     #[test]
     fn a_rename_with_and_without_changes_is_a_move() {
-        let pure = ok("diff --git a/a.txt b/b.txt\nsimilarity index 100%\nrename from a.txt\nrename to b.txt\n");
-        assert_eq!(pure.ops, vec![op("a.txt", Change::Move { to: "b.txt".into() }, 1)]);
+        let pure = ok(
+            "diff --git a/a.txt b/b.txt\nsimilarity index 100%\nrename from a.txt\nrename to b.txt\n",
+        );
+        assert_eq!(
+            pure.ops,
+            vec![op("a.txt", Change::Move { to: "b.txt".into() }, 1)]
+        );
         let edited = ok(
             "diff --git a/a.txt b/d/b.txt\nsimilarity index 80%\nrename from a.txt\nrename to d/b.txt\nindex 1..2 100644\n--- a/a.txt\n+++ b/d/b.txt\n@@ -1 +1 @@\n-x\n+y\n",
         );
-        assert_eq!(edited.ops, vec![op("a.txt", Change::Move { to: "d/b.txt".into() }, 1)]);
+        assert_eq!(
+            edited.ops,
+            vec![op(
+                "a.txt",
+                Change::Move {
+                    to: "d/b.txt".into()
+                },
+                1
+            )]
+        );
     }
 
     #[test]
@@ -497,7 +598,9 @@ mod tests {
 
     #[test]
     fn a_plain_unified_diff_without_git_headers_is_accepted() {
-        let parsed = ok("--- a/x.txt\t2026-01-01 00:00:00\n+++ b/x.txt\t2026-01-02 00:00:00\n@@ -1 +1 @@\n-a\n+b\n");
+        let parsed = ok(
+            "--- a/x.txt\t2026-01-01 00:00:00\n+++ b/x.txt\t2026-01-02 00:00:00\n@@ -1 +1 @@\n-a\n+b\n",
+        );
         assert_eq!(parsed.ops, vec![op("x.txt", Change::Update, 1)]);
         let new = ok("--- /dev/null\n+++ b/y.txt\n@@ -0,0 +1 @@\n+y\n");
         assert_eq!(new.ops, vec![op("y.txt", Change::Add, 1)]);
@@ -506,21 +609,26 @@ mod tests {
 
     #[test]
     fn two_plain_diffs_in_a_row_are_two_files() {
-        let parsed = ok("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-c\n+d\n");
+        let parsed =
+            ok("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-c\n+d\n");
         assert_eq!(parsed.ops.len(), 2);
     }
 
     #[test]
     fn dashes_in_content_are_content_and_only_a_real_file_header_ends_a_hunk() {
         // The removed line "-- note" prints as "--- note"; it is not a file header.
-        let parsed = ok("diff --git a/s.sql b/s.sql\n--- a/s.sql\n+++ b/s.sql\n@@ -1,2 +1,1 @@\n--- note\n keep\n");
+        let parsed = ok(
+            "diff --git a/s.sql b/s.sql\n--- a/s.sql\n+++ b/s.sql\n@@ -1,2 +1,1 @@\n--- note\n keep\n",
+        );
         assert_eq!(parsed.ops, vec![op("s.sql", Change::Update, 1)]);
         assert_eq!(parsed.normalized, None, "the counts were right");
         // A removed line that looks like "+++ " is content as well.
         ok("diff --git a/s b/s\n--- a/s\n+++ b/s\n@@ -1,2 +1,1 @@\n-x\n-+++ y\n+z\n");
         // A `--- a/...` line followed by `+++ ` does start the next file, even when the
         // hunk above claims more lines than it has.
-        let two = ok("--- a/x\n+++ b/x\n@@ -1,9 +1,9 @@\n-a\n+b\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-c\n+d\n");
+        let two = ok(
+            "--- a/x\n+++ b/x\n@@ -1,9 +1,9 @@\n-a\n+b\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-c\n+d\n",
+        );
         let paths: Vec<&str> = two.ops.iter().map(|o| o.path.as_str()).collect();
         assert_eq!(paths, ["x", "y"]);
     }
@@ -532,7 +640,9 @@ mod tests {
 
     #[test]
     fn no_newline_markers_do_not_count_as_lines() {
-        ok("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file\n");
+        ok(
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file\n",
+        );
     }
 
     #[test]
@@ -542,7 +652,9 @@ mod tests {
 
     #[test]
     fn several_hunks_and_trailing_blank_lines_are_accepted() {
-        ok("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n@@ -10 +10 @@\n-c\n+d\n\n\n");
+        ok(
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n@@ -10 +10 @@\n-c\n+d\n\n\n",
+        );
     }
 
     #[test]
@@ -559,21 +671,34 @@ mod tests {
         // is a malformed header; after it, no lines) is refused.
         for cut in full.find("@@").unwrap()..header_end {
             let result = parse_git_diff(&full[..cut]);
-            assert!(result.is_err(), "accepted a diff cut inside or right after a hunk header: {:?}", &full[..cut]);
+            assert!(
+                result.is_err(),
+                "accepted a diff cut inside or right after a hunk header: {:?}",
+                &full[..cut]
+            );
         }
-        let ParseError::Truncated { line } = err(&full[..header_end]) else { panic!() };
+        let ParseError::Truncated { line } = err(&full[..header_end]) else {
+            panic!()
+        };
         assert_eq!(line, 5);
         let message = err(&full[..header_end]).to_string();
-        assert!(message.starts_with("incomplete paste") && message.contains("4 MB"), "{message}");
+        assert!(
+            message.starts_with("incomplete paste") && message.contains("4 MB"),
+            "{message}"
+        );
         assert!(parse_git_diff(full).is_ok());
-        assert!(parse_git_diff(&full[..full.len() - 1]).is_ok(), "no final line feed is normal");
+        assert!(
+            parse_git_diff(&full[..full.len() - 1]).is_ok(),
+            "no final line feed is normal"
+        );
     }
 
     /// The price of not trusting counts, pinned: once a hunk has a line, a cut
     /// later in it cannot be noticed. The review gate is the safety net.
     #[test]
     fn a_cut_after_the_first_line_of_a_hunk_is_the_known_blind_spot() {
-        let cut = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,4 +1,4 @@\n a\n-b\n+c = compute(1, 2";
+        let cut =
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,4 +1,4 @@\n a\n-b\n+c = compute(1, 2";
         assert!(parse_git_diff(cut).is_ok());
     }
 
@@ -596,9 +721,16 @@ mod tests {
         let parsed = ok(text);
         let fixed = parsed.normalized.as_deref().expect("corrected");
         assert!(!fixed.contains("@@ -15,7 +15,7 @@"), "{fixed}");
-        assert!(fixed.contains("\n@@ -15,8 +15,8 @@ pub fn Pool(comptime T: type) type {\n"), "{fixed}");
+        assert!(
+            fixed.contains("\n@@ -15,8 +15,8 @@ pub fn Pool(comptime T: type) type {\n"),
+            "{fixed}"
+        );
         assert_eq!(parsed.notes.len(), 1);
-        assert!(parsed.notes[0].contains("corrected the line counts of 1 hunk header "), "{:?}", parsed.notes);
+        assert!(
+            parsed.notes[0].contains("corrected the line counts of 1 hunk header "),
+            "{:?}",
+            parsed.notes
+        );
     }
 
     #[test]
@@ -607,7 +739,10 @@ mod tests {
         let text = "diff --git a/t.zig b/t.zig\n--- a/t.zig\n+++ b/t.zig\n@@ -98,9 +98,11 @@ test \"x\" {\n     try a();\n     try b();\n\n+    // c\n+    try d();\n     var results: [2]u32 = undefined;\n-    try collect();\n+    for (&results) |*slot| {\n+        slot.* = 1;\n+    }\n     try e();\n }\n";
         let parsed = ok(text);
         let fixed = parsed.normalized.as_deref().expect("corrected");
-        assert!(fixed.contains("\n@@ -98,7 +98,11 @@ test \"x\" {\n"), "{fixed}");
+        assert!(
+            fixed.contains("\n@@ -98,7 +98,11 @@ test \"x\" {\n"),
+            "{fixed}"
+        );
         assert_eq!(parsed.ops, vec![op("t.zig", Change::Update, 1)]);
     }
 
@@ -623,18 +758,29 @@ mod tests {
     fn corrections_keep_crlf_line_endings() {
         let text = "diff --git a/a b/a\r\n--- a/a\r\n+++ b/a\r\n@@ -1,5 +1,5 @@\r\n-y\r\n+z\r\n";
         let fixed = ok(text).normalized.expect("corrected");
-        assert_eq!(fixed, "diff --git a/a b/a\r\n--- a/a\r\n+++ b/a\r\n@@ -1,1 +1,1 @@\r\n-y\r\n+z\r\n");
+        assert_eq!(
+            fixed,
+            "diff --git a/a b/a\r\n--- a/a\r\n+++ b/a\r\n@@ -1,1 +1,1 @@\r\n-y\r\n+z\r\n"
+        );
     }
 
     #[test]
     fn blank_lines_at_the_end_of_a_hunk_are_context_only_when_the_header_has_room() {
         // Header says 3 and 3: the stripped blank last line is a context line.
         let kept = ok("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,3 +1,3 @@\n x\n-y\n+z\n\n");
-        assert_eq!(kept.normalized, None, "counts were right, the blank is context");
+        assert_eq!(
+            kept.normalized, None,
+            "counts were right, the blank is context"
+        );
         // Blank lines between two files are separators, not context.
-        let split = ok("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-y\n+z\n\n\ndiff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-p\n+q\n");
+        let split = ok(
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-y\n+z\n\n\ndiff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-p\n+q\n",
+        );
         assert_eq!(split.ops.len(), 2);
-        assert_eq!(split.normalized, None, "the separators were dropped without changing a header");
+        assert_eq!(
+            split.normalized, None,
+            "the separators were dropped without changing a header"
+        );
     }
 
     #[test]
@@ -650,7 +796,9 @@ mod tests {
 
     #[test]
     fn a_blank_context_line_in_the_middle_is_written_as_a_space() {
-        let fixed = ok("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,9 +1,9 @@\n x\n\n-y\n+z\n").normalized.unwrap();
+        let fixed = ok("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,9 +1,9 @@\n x\n\n-y\n+z\n")
+            .normalized
+            .unwrap();
         assert!(fixed.contains("\n x\n \n-y\n"), "{fixed:?}");
     }
 
@@ -665,15 +813,33 @@ mod tests {
     #[test]
     fn unsupported_things_say_what_they_are() {
         let cases = [
-            ("diff --git a/x b/x\nindex 1..2\nBinary files a/x and b/x differ\n", "binary"),
-            ("diff --git a/x b/x\nGIT binary patch\nliteral 1\n", "binary"),
+            (
+                "diff --git a/x b/x\nindex 1..2\nBinary files a/x and b/x differ\n",
+                "binary",
+            ),
+            (
+                "diff --git a/x b/x\nGIT binary patch\nliteral 1\n",
+                "binary",
+            ),
             ("diff --git a/x b/y\ncopy from x\ncopy to y\n", "copies"),
-            ("diff --git a/x b/x\nold mode 100644\nnew mode 100755\n", "mode change"),
-            ("diff --git a/l b/l\nnew file mode 120000\n--- /dev/null\n+++ b/l\n@@ -0,0 +1 @@\n+target\n", "symbolic"),
+            (
+                "diff --git a/x b/x\nold mode 100644\nnew mode 100755\n",
+                "mode change",
+            ),
+            (
+                "diff --git a/l b/l\nnew file mode 120000\n--- /dev/null\n+++ b/l\n@@ -0,0 +1 @@\n+target\n",
+                "symbolic",
+            ),
             ("diff --git a/m b/m\nnew file mode 160000\n", "submodule"),
-            ("diff --git \"a/x y\" \"b/x y\"\n--- \"a/x y\"\n+++ \"b/x y\"\n@@ -1 +1 @@\n-a\n+b\n", "quoted"),
+            (
+                "diff --git \"a/x y\" \"b/x y\"\n--- \"a/x y\"\n+++ \"b/x y\"\n@@ -1 +1 @@\n-a\n+b\n",
+                "quoted",
+            ),
             ("diff --cc x\n", "unexpected"),
-            ("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@@ -1,1 -1,1 +1,1 @@@\n", "merge"),
+            (
+                "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@@ -1,1 -1,1 +1,1 @@@\n",
+                "merge",
+            ),
         ];
         for (text, word) in cases {
             let message = err(text).to_string();
@@ -690,9 +856,14 @@ mod tests {
     #[test]
     fn unsafe_paths_are_rejected_like_in_the_other_format() {
         for path in ["../x", "/etc/passwd", ".git/config", "a/../../b"] {
-            let text = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-a\n+b\n");
+            let text = format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-a\n+b\n"
+            );
             let result = parse_git_diff(&text);
-            assert!(matches!(result, Err(ParseError::UnsafePath { .. })), "{path}: {result:?}");
+            assert!(
+                matches!(result, Err(ParseError::UnsafePath { .. })),
+                "{path}: {result:?}"
+            );
         }
     }
 
@@ -704,7 +875,10 @@ mod tests {
 
     #[test]
     fn a_section_without_hunks_or_changes_is_an_empty_update() {
-        assert!(matches!(err("diff --git a/x b/x\nindex 1..1 100644\n"), ParseError::EmptyUpdate { .. }));
+        assert!(matches!(
+            err("diff --git a/x b/x\nindex 1..1 100644\n"),
+            ParseError::EmptyUpdate { .. }
+        ));
     }
 
     #[test]
@@ -717,7 +891,10 @@ mod tests {
 
     #[test]
     fn prose_before_or_after_the_diff_is_rejected() {
-        assert!(matches!(err("Here is the diff:\ndiff --git a/x b/x\n"), ParseError::BadDiff { .. }));
+        assert!(matches!(
+            err("Here is the diff:\ndiff --git a/x b/x\n"),
+            ParseError::BadDiff { .. }
+        ));
         let trailing = format!("{MODIFY}That should do it.\n");
         assert!(matches!(err(&trailing), ParseError::BadDiff { .. }));
     }
@@ -728,7 +905,12 @@ mod tests {
         assert_eq!(parse_any(MODIFY).unwrap().format, Format::GitDiff);
         let patch = "*** Begin Patch\n*** Delete File: x\n*** End Patch\n";
         assert_eq!(parse_any(patch).unwrap().format, Format::ApplyPatch);
-        assert_eq!(parse_any("\n\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n").unwrap().format, Format::GitDiff);
+        assert_eq!(
+            parse_any("\n\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n")
+                .unwrap()
+                .format,
+            Format::GitDiff
+        );
         assert!(matches!(parse_any("hello"), Err(ParseError::MissingBegin)));
     }
 

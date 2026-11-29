@@ -24,7 +24,13 @@ pub fn tracked_files(dir: Option<&Path>) -> Result<Vec<OsString>, String> {
     let mut cmd = Command::new("git");
     // Tracked files plus untracked ones that .gitignore does not hide, so a file
     // that has not been added or committed yet can be pulled.
-    cmd.args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
+    cmd.args([
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ]);
     if let Some(d) = dir {
         cmd.current_dir(d);
     }
@@ -34,9 +40,7 @@ pub fn tracked_files(dir: Option<&Path>) -> Result<Vec<OsString>, String> {
         .map_err(|error| format!("CVB pull: unable to run git ls-files: {error}"))?;
 
     if !output.status.success() {
-        return Err(
-            "CVB pull: unable to list files; run inside a Git repository.".to_string(),
-        );
+        return Err("CVB pull: unable to list files; run inside a Git repository.".to_string());
     }
 
     let files = output
@@ -56,7 +60,9 @@ pub fn tracked_files(dir: Option<&Path>) -> Result<Vec<OsString>, String> {
         .collect::<Vec<_>>();
 
     if files.is_empty() {
-        return Err("CVB pull: no files found (tracked, or untracked and not ignored).".to_string());
+        return Err(
+            "CVB pull: no files found (tracked, or untracked and not ignored).".to_string(),
+        );
     }
 
     Ok(files)
@@ -92,7 +98,9 @@ pub enum Trim {
 
 fn parse_trim_count(name: &str, value: &str) -> Result<usize, String> {
     let error = || {
-        format!("CVB pull: {name}: must be followed by a positive integer (digits only, at least 1).")
+        format!(
+            "CVB pull: {name}: must be followed by a positive integer (digits only, at least 1)."
+        )
     };
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
         return Err(error());
@@ -521,11 +529,12 @@ fn parse_search_records(raw: &[u8]) -> Vec<(String, usize, String)> {
             i = next_i;
 
             if let Ok(line_str) = std::str::from_utf8(line_bytes)
-                && let Ok(line_num) = line_str.parse::<usize>() {
-                    let path_str = String::from_utf8_lossy(path_bytes).into_owned();
-                    let content_str = String::from_utf8_lossy(content_bytes).into_owned();
-                    results.push((path_str, line_num, content_str));
-                }
+                && let Ok(line_num) = line_str.parse::<usize>()
+            {
+                let path_str = String::from_utf8_lossy(path_bytes).into_owned();
+                let content_str = String::from_utf8_lossy(content_bytes).into_owned();
+                results.push((path_str, line_num, content_str));
+            }
         }
 
         return results;
@@ -537,9 +546,10 @@ fn parse_search_records(raw: &[u8]) -> Vec<(String, usize, String)> {
         if let Some(content) = matching_content(line) {
             let mut parts = line.splitn(3, ':');
             if let (Some(path), Some(line_str)) = (parts.next(), parts.next())
-                && let Ok(line_num) = line_str.parse::<usize>() {
-                    results.push((path.to_string(), line_num, content.to_string()));
-                }
+                && let Ok(line_num) = line_str.parse::<usize>()
+            {
+                results.push((path.to_string(), line_num, content.to_string()));
+            }
         }
     }
     results
@@ -577,7 +587,8 @@ fn is_callable_name(name: &str) -> bool {
 /// Whether `callers:` reads `path`: Rust, or a language `units` knows (Bash
 /// included).
 fn callers_understands(path: &str) -> bool {
-    Path::new(path).extension() == Some(OsStr::new("rs")) || units::callers_language_for(path).is_some()
+    Path::new(path).extension() == Some(OsStr::new("rs"))
+        || units::callers_language_for(path).is_some()
 }
 
 fn extract_callers_scope(args: &[String]) -> Result<Option<(String, Vec<String>)>, String> {
@@ -891,7 +902,10 @@ fn resolve_unit(path: &str, line: usize, source: &str) -> SearchUnit {
 
 /// An empty list means no restriction.
 fn line_in_ranges(line: usize, ranges: &[(usize, usize)]) -> bool {
-    ranges.is_empty() || ranges.iter().any(|&(start, end)| start <= line && line <= end)
+    ranges.is_empty()
+        || ranges
+            .iter()
+            .any(|&(start, end)| start <= line && line <= end)
 }
 
 fn count_units_for_term(
@@ -1450,25 +1464,30 @@ pub fn run_capture(args: &[String], dir: Option<&Path>) -> (i32, String, String)
     stdout.push_str(&restriction_note);
 
     if let Some(depth) = cascade_depth
-        && depth > 0 {
-            let scope_desc = if !scopes.is_empty() {
-                format!("initial search in {}, dependencies repo-wide", scopes.join(", "))
-            } else {
-                "repo-wide".to_string()
-            };
-            stdout.push_str(&format!(
-                "Cascade: depth {depth} | limits {} units, {} chars | scope: {scope_desc}\n",
-                cascade::MAX_ADDED_UNITS,
-                cascade::MAX_ADDED_CHARS
-            ));
-        }
+        && depth > 0
+    {
+        let scope_desc = if !scopes.is_empty() {
+            format!(
+                "initial search in {}, dependencies repo-wide",
+                scopes.join(", ")
+            )
+        } else {
+            "repo-wide".to_string()
+        };
+        stdout.push_str(&format!(
+            "Cascade: depth {depth} | limits {} units, {} chars | scope: {scope_desc}\n",
+            cascade::MAX_ADDED_UNITS,
+            cascade::MAX_ADDED_CHARS
+        ));
+    }
 
     for exc in &query.excluded {
         if let Some(&count) = eliminated_by_exclusion.get(exc)
-            && count > 0 {
-                let unit_str = if count == 1 { "unit" } else { "units" };
-                stdout.push_str(&format!("-{exc}: excluded {count} {unit_str}\n"));
-            }
+            && count > 0
+        {
+            let unit_str = if count == 1 { "unit" } else { "units" };
+            stdout.push_str(&format!("-{exc}: excluded {count} {unit_str}\n"));
+        }
     }
 
     if list_mode {
@@ -1507,7 +1526,11 @@ pub fn run_capture(args: &[String], dir: Option<&Path>) -> (i32, String, String)
             let hits: Vec<String> = term_hits
                 .iter()
                 .map(|(term, lines)| {
-                    let list = lines.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+                    let list = lines
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
                     format!("{term}: {list}")
                 })
                 .collect();
@@ -1574,15 +1597,16 @@ pub fn run_capture(args: &[String], dir: Option<&Path>) -> (i32, String, String)
     }
 
     if let Some(depth) = cascade_depth
-        && depth > 0 {
-            let cascade_bundle = cascade::run_with_reserved_chars(
-                &matching_units,
-                dir,
-                depth,
-                PATCH_REMINDER.chars().count() + 1,
-            );
-            stdout.push_str(&cascade_bundle);
-        }
+        && depth > 0
+    {
+        let cascade_bundle = cascade::run_with_reserved_chars(
+            &matching_units,
+            dir,
+            depth,
+            PATCH_REMINDER.chars().count() + 1,
+        );
+        stdout.push_str(&cascade_bundle);
+    }
 
     append_patch_reminder(&mut stdout);
     (0, stdout, stderr)
@@ -1928,35 +1952,39 @@ pub fn is_call_invocation(trees: &[proc_macro2::TokenTree], i: usize) -> bool {
 
     if let Some(next) = trees.get(i + 1) {
         if let TokenTree::Group(group) = next
-            && group.delimiter() == Delimiter::Parenthesis {
-                return true;
-            }
+            && group.delimiter() == Delimiter::Parenthesis
+        {
+            return true;
+        }
 
         if let TokenTree::Punct(p1) = next
             && p1.as_char() == ':'
-                && let (Some(TokenTree::Punct(p2)), Some(TokenTree::Punct(p3))) =
-                    (trees.get(i + 2), trees.get(i + 3))
-                    && p2.as_char() == ':' && p3.as_char() == '<' {
-                        let mut depth = 0;
-                        let mut j = i + 3;
-                        while j < trees.len() {
-                            if let TokenTree::Punct(p) = &trees[j] {
-                                if p.as_char() == '<' {
-                                    depth += 1;
-                                } else if p.as_char() == '>' {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        if let Some(TokenTree::Group(call_group)) = trees.get(j + 1)
-                                            && call_group.delimiter() == Delimiter::Parenthesis {
-                                                return true;
-                                            }
-                                        break;
-                                    }
-                                }
+            && let (Some(TokenTree::Punct(p2)), Some(TokenTree::Punct(p3))) =
+                (trees.get(i + 2), trees.get(i + 3))
+            && p2.as_char() == ':'
+            && p3.as_char() == '<'
+        {
+            let mut depth = 0;
+            let mut j = i + 3;
+            while j < trees.len() {
+                if let TokenTree::Punct(p) = &trees[j] {
+                    if p.as_char() == '<' {
+                        depth += 1;
+                    } else if p.as_char() == '>' {
+                        depth -= 1;
+                        if depth == 0 {
+                            if let Some(TokenTree::Group(call_group)) = trees.get(j + 1)
+                                && call_group.delimiter() == Delimiter::Parenthesis
+                            {
+                                return true;
                             }
-                            j += 1;
+                            break;
                         }
                     }
+                }
+                j += 1;
+            }
+        }
     }
     false
 }
@@ -2030,13 +2058,13 @@ pub fn rust_callers(source: &str, target: &str) -> Option<Vec<RustCallerMatch>> 
                     .segments
                     .last()
                     .is_some_and(|segment| segment.ident == self.target)
-                {
-                    self.matches.push(RustCallerMatch {
-                        line: node.span().start().line,
-                        enclosing_function: self.enclosing_function.clone(),
-                        kind: RustCallKind::Function,
-                    });
-                }
+            {
+                self.matches.push(RustCallerMatch {
+                    line: node.span().start().line,
+                    enclosing_function: self.enclosing_function.clone(),
+                    kind: RustCallKind::Function,
+                });
+            }
 
             visit::visit_expr_call(self, node);
         }
@@ -2102,9 +2130,10 @@ pub fn markdown_section_range(source: &str, match_line: usize) -> Option<(usize,
         let indent = line.bytes().take_while(|byte| *byte == b' ').count();
         if indent > 3 {
             if fence.is_none()
-                && let Some(level) = markdown_heading_level(line) {
-                    headings.push((index + 1, level));
-                }
+                && let Some(level) = markdown_heading_level(line)
+            {
+                headings.push((index + 1, level));
+            }
             continue;
         }
 
@@ -2471,7 +2500,9 @@ mod pull_tests {
             let args = [format!("callers:{target}")];
             assert!(extract_callers_scope(&args).unwrap().is_some(), "{target}");
         }
-        for file in ["a.rs", "a.py", "a.go", "a.sh", "a.tsx", "a.java", "a.lua", "a.zig", "a.cpp", "a.js"] {
+        for file in [
+            "a.rs", "a.py", "a.go", "a.sh", "a.tsx", "a.java", "a.lua", "a.zig", "a.cpp", "a.js",
+        ] {
             let args = [format!("file:{file}"), "callers:run".to_string()];
             assert!(extract_callers_scope(&args).is_ok(), "{file}");
         }
@@ -2684,9 +2715,18 @@ fn target() {
         let (code, out, err) = run_capture(&["list:".into(), "compute".into()], Some(&dir));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(code, 0, "{err}");
-        assert!(out.contains("List: 2 units in 1 file; bodies not shown."), "{out}");
-        assert!(out.contains("  Python function: tool.py:3-5 (3 lines) def compute():"), "{out}");
-        assert!(out.contains("  Python function: tool.py:7-8 (2 lines) def other():"), "{out}");
+        assert!(
+            out.contains("List: 2 units in 1 file; bodies not shown."),
+            "{out}"
+        );
+        assert!(
+            out.contains("  Python function: tool.py:3-5 (3 lines) def compute():"),
+            "{out}"
+        );
+        assert!(
+            out.contains("  Python function: tool.py:7-8 (2 lines) def other():"),
+            "{out}"
+        );
         assert!(out.contains("compute: 3"), "{out}");
         assert!(!out.contains("secret_body_line"), "{out}");
         assert!(!out.contains("return 8"), "{out}");
@@ -2736,7 +2776,11 @@ fn target() {
             "const std = @import(\"std\");\npub fn compute() u32 {\n    return 7;\n}\n",
         )
         .unwrap();
-        std::fs::write(dir.join("tool.py"), "import os\n\ndef compute():\n    return 8\n\nX = 1\n").unwrap();
+        std::fs::write(
+            dir.join("tool.py"),
+            "import os\n\ndef compute():\n    return 8\n\nX = 1\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("lib.c"), "int compute(void) {\n  return 9;\n}\n").unwrap();
         let (code, out, err) = run_capture(&["compute".into()], Some(&dir));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2745,7 +2789,10 @@ fn target() {
         assert!(out.contains("Python function: tool.py:3-4"), "{out}");
         assert!(out.contains("C function: lib.c:1-3"), "{out}");
         // The whole unit is printed, not only the matching line.
-        assert!(out.contains("return 7;") && out.contains("return 8") && out.contains("return 9;"), "{out}");
+        assert!(
+            out.contains("return 7;") && out.contains("return 8") && out.contains("return 9;"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -2757,10 +2804,22 @@ fn target() {
         std::fs::write(dir.join("d.rs"), "fn k() { run(); }\n").unwrap();
         let (code, out, err) = run_capture(&["callers:run".into()], Some(&dir));
         assert_eq!(code, 0, "{err}");
-        assert!(out.contains("a.py:2: function call to run inside f"), "{out}");
-        assert!(out.contains("b.go:4: method-call candidate to run inside g"), "{out}");
-        assert!(out.contains("c.sh:2: function call to run inside h"), "{out}");
-        assert!(out.contains("d.rs:1: function call to run inside k"), "{out}");
+        assert!(
+            out.contains("a.py:2: function call to run inside f"),
+            "{out}"
+        );
+        assert!(
+            out.contains("b.go:4: method-call candidate to run inside g"),
+            "{out}"
+        );
+        assert!(
+            out.contains("c.sh:2: function call to run inside h"),
+            "{out}"
+        );
+        assert!(
+            out.contains("d.rs:1: function call to run inside k"),
+            "{out}"
+        );
 
         let (code, out, _) = run_capture(&["file:a.py".into(), "callers:run".into()], Some(&dir));
         assert_eq!(code, 0);
@@ -2768,17 +2827,27 @@ fn target() {
 
         let (code, out, _) = run_capture(&["callers:nothing_calls_this".into()], Some(&dir));
         assert_eq!(code, 1);
-        assert!(out.contains("No callers found for: nothing_calls_this"), "{out}");
+        assert!(
+            out.contains("No callers found for: nothing_calls_this"),
+            "{out}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn callers_in_a_broken_file_are_found_but_an_empty_result_is_not_trusted() {
         let dir = scratch_repo("callers-broken");
-        std::fs::write(dir.join("a.py"), "def good():\n    run()\n\ndef bad(:\n    x = (\n").unwrap();
+        std::fs::write(
+            dir.join("a.py"),
+            "def good():\n    run()\n\ndef bad(:\n    x = (\n",
+        )
+        .unwrap();
         let (code, out, err) = run_capture(&["callers:run".into()], Some(&dir));
         assert_eq!(code, 0, "{out}{err}");
-        assert!(out.contains("a.py:2: function call to run inside good"), "{out}");
+        assert!(
+            out.contains("a.py:2: function call to run inside good"),
+            "{out}"
+        );
         assert!(err.contains("a.py has syntax errors"), "{err}");
 
         let (code, _, err) = run_capture(&["callers:absent".into()], Some(&dir));
@@ -2794,7 +2863,11 @@ fn target() {
         let (code, out, err) = run_capture(&["needle".into()], Some(&dir));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(code, 0, "{err}");
-        assert!(err.contains("skipping unparseable file bad.py") || out.contains("skipping unparseable file bad.py"), "{out}{err}");
+        assert!(
+            err.contains("skipping unparseable file bad.py")
+                || out.contains("skipping unparseable file bad.py"),
+            "{out}{err}"
+        );
         assert!(out.contains("needle"), "{out}");
     }
 
@@ -2915,14 +2988,13 @@ fn target() {
 
     #[test]
     fn extract_file_scope_lines_need_exactly_one_scope() {
-        let error = extract_file_scope(&[
-            "file:a.rs".into(),
-            "file:b.rs".into(),
-            "lines:1-2".into(),
-        ])
-        .unwrap_err();
+        let error =
+            extract_file_scope(&["file:a.rs".into(), "file:b.rs".into(), "lines:1-2".into()])
+                .unwrap_err();
         assert_eq!(error, "CVB pull: lines: requires exactly one file: scope.");
-        assert!(extract_file_scope(&["file:a.rs".into(), "file:a.rs".into(), "lines:1".into()]).is_ok());
+        assert!(
+            extract_file_scope(&["file:a.rs".into(), "file:a.rs".into(), "lines:1".into()]).is_ok()
+        );
     }
 
     #[test]
@@ -3357,8 +3429,7 @@ fn other() {
 
     #[test]
     fn run_capture_truncates_line_range_at_eof() {
-        let dir = std::env::temp_dir()
-            .join(format!("cvb-pull-lines-eof-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cvb-pull-lines-eof-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
 
@@ -3378,10 +3449,8 @@ fn other() {
         run_cmd(&["git", "add", "src/lib.rs"]);
         run_cmd(&["git", "commit", "-m", "init"]);
 
-        let (status, stdout, stderr) = run_capture(
-            &["file:src/lib.rs".into(), "lines:2-5".into()],
-            Some(&dir),
-        );
+        let (status, stdout, stderr) =
+            run_capture(&["file:src/lib.rs".into(), "lines:2-5".into()], Some(&dir));
 
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -3403,11 +3472,10 @@ fn other() {
 
     #[test]
     fn patch_reminder_only_appears_once_on_successful_content_captures() {
-        const REMINDER: &str =
-            "Edit with a patch: apply_patch format or git diff, pasted at the prompt of this session.";
+        const REMINDER: &str = "Edit with a patch: apply_patch format or git diff, pasted at the prompt of this session.";
 
-        let dir = std::env::temp_dir()
-            .join(format!("cvb-pull-patch-reminder-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("cvb-pull-patch-reminder-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
 
@@ -3431,10 +3499,8 @@ fn other() {
         run_cmd(&["git", "add", "src/lib.rs"]);
         run_cmd(&["git", "commit", "-m", "init"]);
 
-        let (line_status, line_stdout, line_stderr) = run_capture(
-            &["file:src/lib.rs".into(), "lines:1-2".into()],
-            Some(&dir),
-        );
+        let (line_status, line_stdout, line_stderr) =
+            run_capture(&["file:src/lib.rs".into(), "lines:1-2".into()], Some(&dir));
         assert_eq!(line_status, 0, "{line_stderr}");
         assert_eq!(
             line_stdout.matches(REMINDER).count(),
@@ -3476,7 +3542,6 @@ fn other() {
         assert!(!PATCH_REMINDER.contains("surgery"));
         assert!(!PATCH_REMINDER.contains("token"));
     }
-
 
     #[test]
     fn run_end_to_end_in_temporary_git_repo() {
@@ -3577,16 +3642,22 @@ fn other() {
         let (code, out, err) = pull(&dir, &["file:a.rs", "file:b.rs", "needle"]);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(code, 0, "{err}");
-        assert!(out.contains("a.rs:1-3") && out.contains("b.rs:1-3"), "{out}");
+        assert!(
+            out.contains("a.rs:1-3") && out.contains("b.rs:1-3"),
+            "{out}"
+        );
         assert!(!out.contains("c.rs"), "{out}");
     }
 
     #[test]
     fn one_matching_scope_among_several_is_enough_for_results() {
-        let dir = pull_repo("one-hits", &[
-            ("a.rs", "fn alpha() {\n    let needle = 1;\n}\n"),
-            ("b.rs", "fn beta() {}\n"),
-        ]);
+        let dir = pull_repo(
+            "one-hits",
+            &[
+                ("a.rs", "fn alpha() {\n    let needle = 1;\n}\n"),
+                ("b.rs", "fn beta() {}\n"),
+            ],
+        );
         let (code, out, err) = pull(&dir, &["file:a.rs", "file:b.rs", "needle"]);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(code, 0, "{err}");
@@ -3612,7 +3683,10 @@ fn other() {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(code, 2);
         assert!(out.is_empty(), "no partial results: {out}");
-        assert!(err.contains("file scope matches no searchable file") && err.contains("nope.rs"), "{err}");
+        assert!(
+            err.contains("file scope matches no searchable file") && err.contains("nope.rs"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -3630,21 +3704,30 @@ fn other() {
 
     #[test]
     fn callers_accepts_two_file_scopes() {
-        let dir = pull_repo("callers-two", &[
-            ("a.rs", "fn one() { run(); }\n"),
-            ("b.rs", "fn two() { run(); }\n"),
-            ("c.rs", "fn three() { run(); }\n"),
-        ]);
+        let dir = pull_repo(
+            "callers-two",
+            &[
+                ("a.rs", "fn one() { run(); }\n"),
+                ("b.rs", "fn two() { run(); }\n"),
+                ("c.rs", "fn three() { run(); }\n"),
+            ],
+        );
         let (code, out, err) = pull(&dir, &["file:a.rs", "file:b.rs", "callers:run"]);
         assert_eq!(code, 0, "{err}");
-        assert!(out.contains("a.rs:1") && out.contains("b.rs:1") && !out.contains("c.rs"), "{out}");
+        assert!(
+            out.contains("a.rs:1") && out.contains("b.rs:1") && !out.contains("c.rs"),
+            "{out}"
+        );
         let (code, _, err) = pull(&dir, &["file:a.rs", "file:missing.rs", "callers:run"]);
         assert_eq!(code, 2);
         assert!(err.contains("missing.rs"), "{err}");
         let (code, _, err) = pull(&dir, &["file:a.rs", "file:notes.txt", "callers:run"]);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(code, 2);
-        assert!(err.contains("callers: file scope must be a source file"), "{err}");
+        assert!(
+            err.contains("callers: file scope must be a source file"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -3657,7 +3740,10 @@ fn other() {
         let (code, _, err) = pull(&dir, &["file:a.rs", "file:b.rs", "lines:1-2"]);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(code, 2);
-        assert!(err.contains("lines: requires exactly one file: scope."), "{err}");
+        assert!(
+            err.contains("lines: requires exactly one file: scope."),
+            "{err}"
+        );
     }
 
     #[test]
@@ -3666,7 +3752,10 @@ fn other() {
         let (code, out, _) = pull(&dir, &["file:a.rs"]);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(code, 0);
-        assert!(out.starts_with("a.rs:1: fn alpha() {\na.rs:2:     let needle = 1;\na.rs:3: }\n"), "{out}");
+        assert!(
+            out.starts_with("a.rs:1: fn alpha() {\na.rs:2:     let needle = 1;\na.rs:3: }\n"),
+            "{out}"
+        );
     }
 
     fn numbered(count: usize) -> String {
@@ -3675,13 +3764,23 @@ fn other() {
 
     fn line_numbers(out: &str, path: &str) -> Vec<usize> {
         out.lines()
-            .filter_map(|l| l.strip_prefix(path)?.strip_prefix(':')?.split(':').next()?.parse().ok())
+            .filter_map(|l| {
+                l.strip_prefix(path)?
+                    .strip_prefix(':')?
+                    .split(':')
+                    .next()?
+                    .parse()
+                    .ok()
+            })
             .collect()
     }
 
     #[test]
     fn head_and_tail_on_a_long_file() {
-        let dir = pull_repo("headtail", &[("long.txt", &numbered(300)), ("short.txt", &numbered(3))]);
+        let dir = pull_repo(
+            "headtail",
+            &[("long.txt", &numbered(300)), ("short.txt", &numbered(3))],
+        );
         let (code, out, err) = pull(&dir, &["file:long.txt", "head:50"]);
         assert_eq!(code, 0, "{err}");
         assert_eq!(line_numbers(&out, "long.txt"), (1..=50).collect::<Vec<_>>());
@@ -3689,7 +3788,10 @@ fn other() {
 
         let (code, out, _) = pull(&dir, &["tail:20", "file:long.txt"]);
         assert_eq!(code, 0);
-        assert_eq!(line_numbers(&out, "long.txt"), (281..=300).collect::<Vec<_>>());
+        assert_eq!(
+            line_numbers(&out, "long.txt"),
+            (281..=300).collect::<Vec<_>>()
+        );
         assert!(out.contains("long.txt:281: line 281\n"));
 
         let (_, out, _) = pull(&dir, &["file:short.txt", "head:2"]);
@@ -3730,7 +3832,17 @@ fn other() {
     #[test]
     fn head_and_tail_reject_zero_and_non_numeric_counts() {
         let dir = pull_repo("headtail-bad", &[("f.txt", &numbered(5))]);
-        for arg in ["head:0", "tail:0", "head:abc", "tail:-3", "head:+3", "head:", "tail:1.5", "head: 3", "head:99999999999999999999999"] {
+        for arg in [
+            "head:0",
+            "tail:0",
+            "head:abc",
+            "tail:-3",
+            "head:+3",
+            "head:",
+            "tail:1.5",
+            "head: 3",
+            "head:99999999999999999999999",
+        ] {
             let (code, out, err) = pull(&dir, &["file:f.txt", arg]);
             assert_eq!(code, 2, "{arg}");
             assert!(out.is_empty(), "{arg}: {out}");
@@ -3741,17 +3853,41 @@ fn other() {
 
     #[test]
     fn head_and_tail_reject_every_combination_but_a_single_file_and_lines() {
-        let dir = pull_repo("headtail-combos", &[("f.rs", "fn f() { run(); }\n"), ("g.rs", "fn g() {}\n")]);
+        let dir = pull_repo(
+            "headtail-combos",
+            &[("f.rs", "fn f() { run(); }\n"), ("g.rs", "fn g() {}\n")],
+        );
         let cases: [(&[&str], &str); 9] = [
-            (&["file:f.rs", "head:1", "tail:1"], "head: and tail: cannot be combined"),
+            (
+                &["file:f.rs", "head:1", "tail:1"],
+                "head: and tail: cannot be combined",
+            ),
             (&["file:f.rs", "head:1", "head:2"], "only one head:"),
-            (&["file:f.rs", "head:1", "run"], "head:/tail: cannot be combined with search terms."),
-            (&["head:1", "run"], "head:/tail: cannot be combined with search terms."),
-            (&["file:f.rs", "tail:1", "lines:1", "run"], "head:/tail: cannot be combined with search terms."),
-            (&["callers:run", "head:1"], "head:/tail: cannot be combined with callers:."),
-            (&["file:f.rs", "head:1", "cascade:1"], "head:/tail: cannot be combined with cascade:."),
+            (
+                &["file:f.rs", "head:1", "run"],
+                "head:/tail: cannot be combined with search terms.",
+            ),
+            (
+                &["head:1", "run"],
+                "head:/tail: cannot be combined with search terms.",
+            ),
+            (
+                &["file:f.rs", "tail:1", "lines:1", "run"],
+                "head:/tail: cannot be combined with search terms.",
+            ),
+            (
+                &["callers:run", "head:1"],
+                "head:/tail: cannot be combined with callers:.",
+            ),
+            (
+                &["file:f.rs", "head:1", "cascade:1"],
+                "head:/tail: cannot be combined with cascade:.",
+            ),
             (&["head:1"], "head:/tail: requires a file: scope."),
-            (&["file:f.rs", "file:g.rs", "tail:1"], "head:/tail: requires exactly one file: scope."),
+            (
+                &["file:f.rs", "file:g.rs", "tail:1"],
+                "head:/tail: requires exactly one file: scope.",
+            ),
         ];
         for (args, expected) in cases {
             let (code, out, err) = pull(&dir, args);
@@ -3792,9 +3928,15 @@ fn other() {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(code, 0, "{err}");
         assert!(out.contains("Rust function: x.rs:5-9"), "{out}");
-        assert!(out.contains("let first = 1;") && out.contains("let last = 3;"), "{out}");
+        assert!(
+            out.contains("let first = 1;") && out.contains("let last = 3;"),
+            "{out}"
+        );
         assert!(!out.contains("fn after"), "{out}");
-        assert!(out.contains("Query: needle\nRestricted to lines 7 of x.rs"), "{out}");
+        assert!(
+            out.contains("Query: needle\nRestricted to lines 7 of x.rs"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -3802,11 +3944,19 @@ fn other() {
         let dir = pull_repo("lines-outside", &[("x.rs", FN_FILE)]);
         let (code, out, _) = pull(&dir, &["file:x.rs", "lines:1-9", "needle"]);
         assert_eq!(code, 0);
-        assert!(out.contains("x.rs:5-9") && !out.contains("x.rs:11-13") && !out.contains("let needle = 4;"), "{out}");
+        assert!(
+            out.contains("x.rs:5-9")
+                && !out.contains("x.rs:11-13")
+                && !out.contains("let needle = 4;"),
+            "{out}"
+        );
         let (code, out, err) = pull(&dir, &["file:x.rs", "lines:10-13", "needle"]);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(code, 0, "{err}");
-        assert!(out.contains("x.rs:11-13") && !out.contains("x.rs:5-9"), "{out}");
+        assert!(
+            out.contains("x.rs:11-13") && !out.contains("x.rs:5-9"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -3815,7 +3965,10 @@ fn other() {
         let (code, out, err) = pull(&dir, &["file:x.rs", "lines:7", "lines:12", "needle"]);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(code, 0, "{err}");
-        assert!(out.contains("x.rs:5-9") && out.contains("x.rs:11-13"), "{out}");
+        assert!(
+            out.contains("x.rs:5-9") && out.contains("x.rs:11-13"),
+            "{out}"
+        );
         assert!(out.contains("Restricted to lines 7, 12 of x.rs"), "{out}");
     }
 
@@ -3825,8 +3978,14 @@ fn other() {
         let (code, out, err) = pull(&dir, &["file:x.rs", "lines:1-3", "needle"]);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(code, 1, "{err}");
-        assert!(out.contains("Query: needle\n") && out.contains("Restricted to lines 1-3 of x.rs"), "{out}");
-        assert!(out.contains("No matches.") && out.contains("needle: 0 units"), "{out}");
+        assert!(
+            out.contains("Query: needle\n") && out.contains("Restricted to lines 1-3 of x.rs"),
+            "{out}"
+        );
+        assert!(
+            out.contains("No matches.") && out.contains("needle: 0 units"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -3834,11 +3993,17 @@ fn other() {
         let dir = pull_repo("lines-eof", &[("x.rs", FN_FILE)]);
         let (code, out, err) = pull(&dir, &["file:x.rs", "lines:12-99", "needle"]);
         assert_eq!(code, 0, "{err}");
-        assert!(out.contains("truncated to 12-13") && out.contains("x.rs:11-13"), "{out}");
+        assert!(
+            out.contains("truncated to 12-13") && out.contains("x.rs:11-13"),
+            "{out}"
+        );
         let (code, out, err) = pull(&dir, &["file:x.rs", "lines:50-60", "needle"]);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(code, 2);
-        assert!(out.is_empty() && err.contains("starts beyond"), "{out}{err}");
+        assert!(
+            out.is_empty() && err.contains("starts beyond"),
+            "{out}{err}"
+        );
     }
 
     #[test]
@@ -3866,18 +4031,27 @@ fn other() {
         let dir = pull_repo("lines-plain", &[("x.rs", FN_FILE)]);
         let (code, out, _) = pull(&dir, &["file:x.rs", "lines:6-7"]);
         assert_eq!(code, 0);
-        assert!(out.starts_with("x.rs:6:     let first = 1;\nx.rs:7:     let needle = 2;\n"), "{out}");
+        assert!(
+            out.starts_with("x.rs:6:     let first = 1;\nx.rs:7:     let needle = 2;\n"),
+            "{out}"
+        );
         assert!(!out.contains("Restricted"), "{out}");
         let (code, _, err) = pull(&dir, &["file:x.rs", "lines:6", "callers:needle"]);
         assert_eq!(code, 2);
-        assert!(err.contains("callers: cannot be combined with lines:"), "{err}");
+        assert!(
+            err.contains("callers: cannot be combined with lines:"),
+            "{err}"
+        );
         let (code, _, err) = pull(&dir, &["lines:6", "needle"]);
         assert_eq!(code, 2);
         assert!(err.contains("lines: requires a file: scope."), "{err}");
         let (code, _, err) = pull(&dir, &["file:x.rs", "file:y.rs", "lines:6", "needle"]);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(code, 2);
-        assert!(err.contains("lines: requires exactly one file: scope."), "{err}");
+        assert!(
+            err.contains("lines: requires exactly one file: scope."),
+            "{err}"
+        );
     }
 
     #[test]
@@ -3887,10 +4061,18 @@ fn other() {
         let dir = pull_repo("lines-md-sh", &[("d.md", md), ("s.sh", sh)]);
         let (code, out, err) = pull(&dir, &["file:d.md", "lines:6", "needle"]);
         assert_eq!(code, 0, "{err}");
-        assert!(out.contains("d.md:4-6") && out.contains("beta") && !out.contains("alpha"), "{out}");
+        assert!(
+            out.contains("d.md:4-6") && out.contains("beta") && !out.contains("alpha"),
+            "{out}"
+        );
         let (code, out, err) = pull(&dir, &["file:s.sh", "lines:6", "needle"]);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(code, 0, "{err}");
-        assert!(out.contains("Bash function: s.sh:4-7") && out.contains("echo one") && !out.contains("first()"), "{out}");
+        assert!(
+            out.contains("Bash function: s.sh:4-7")
+                && out.contains("echo one")
+                && !out.contains("first()"),
+            "{out}"
+        );
     }
 }

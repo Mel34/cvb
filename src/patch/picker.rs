@@ -91,7 +91,9 @@ impl Picker {
         let files = read(text, format);
         let mut items = Vec::new();
         for (file_index, file) in files.iter().enumerate() {
-            let Some(original) = originals.get(&file.path) else { continue };
+            let Some(original) = originals.get(&file.path) else {
+                continue;
+            };
             let lines: Vec<&str> = original.lines().collect();
             for (hunk_index, hunk) in file.hunks.iter().enumerate() {
                 if matches(hunk, &lines) {
@@ -107,7 +109,12 @@ impl Picker {
                         file.path
                     ));
                 }
-                items.push(Item { file: file_index, hunk: hunk_index, candidates: found, not_shown });
+                items.push(Item {
+                    file: file_index,
+                    hunk: hunk_index,
+                    candidates: found,
+                    not_shown,
+                });
             }
         }
         if items.is_empty() {
@@ -206,12 +213,7 @@ impl Picker {
                 out.push_str(&format!("{note}\n"));
             }
             for (number, candidate) in item.candidates.iter().enumerate() {
-                out.push_str(&candidate_review_view(
-                    number + 1,
-                    candidate,
-                    hunk,
-                    &lines,
-                ));
+                out.push_str(&candidate_review_view(number + 1, candidate, hunk, &lines));
             }
         }
 
@@ -245,7 +247,9 @@ impl Picker {
             if self.confirming() {
                 let byte = input[at];
                 if byte != CONFIRM_KEY {
-                    return Step::Cancel { rest: input[at..].to_vec() };
+                    return Step::Cancel {
+                        rest: input[at..].to_vec(),
+                    };
                 }
                 if self.armed {
                     return Step::Apply {
@@ -294,7 +298,9 @@ impl Picker {
                 }
 
                 // Unknown sequences are returned to the shell unchanged.
-                return Step::Cancel { rest: rest.to_vec() };
+                return Step::Cancel {
+                    rest: rest.to_vec(),
+                };
             }
 
             match byte {
@@ -316,7 +322,11 @@ impl Picker {
                     at += 1;
                     changed = true;
                 }
-                _ => return Step::Cancel { rest: input[at..].to_vec() },
+                _ => {
+                    return Step::Cancel {
+                        rest: input[at..].to_vec(),
+                    };
+                }
             }
         }
 
@@ -333,8 +343,7 @@ impl Picker {
     pub(crate) fn poll_timeout_ms(&self, now: Instant) -> Option<u16> {
         let deadline = self.escape_deadline?;
         let left = deadline.saturating_duration_since(now);
-        let millis = left.as_millis()
-            + u128::from(left.subsec_nanos() % 1_000_000 != 0);
+        let millis = left.as_millis() + u128::from(left.subsec_nanos() % 1_000_000 != 0);
         Some(millis.min(u128::from(u16::MAX)) as u16)
     }
 
@@ -355,7 +364,10 @@ impl Picker {
     }
 
     fn confirm_step(&self) -> Step {
-        Step::Confirm { view: self.confirm_view(), patch: self.corrected() }
+        Step::Confirm {
+            view: self.confirm_view(),
+            patch: self.corrected(),
+        }
     }
 
     /// The patch with every chosen hunk moved to its chosen place.
@@ -370,7 +382,13 @@ impl Picker {
                 candidate: &self.items[i].candidates[pick],
             })
             .collect();
-        reanchor(&self.text, self.format, &self.files, &choices, &self.originals)
+        reanchor(
+            &self.text,
+            self.format,
+            &self.files,
+            &choices,
+            &self.originals,
+        )
     }
 
     /// Over every pick made so far: how many removed lines are replaced by the
@@ -388,7 +406,8 @@ impl Picker {
     }
 
     fn confirm_view(&self) -> String {
-        let mut out = String::from("CVB patch: corrected patch (hunks moved to the chosen places):\n");
+        let mut out =
+            String::from("CVB patch: corrected patch (hunks moved to the chosen places):\n");
         out.push_str(&clip(&self.corrected()));
         let (replaced, dropped) = self.removal_effects();
         if replaced > 0 {
@@ -459,7 +478,10 @@ fn expected_view(hunk: &Hunk) -> String {
         out.push_str(&format!("  {mark} {}\n", cut(text)));
     }
     if old.len() > MAX_EXPECTED_LINES {
-        out.push_str(&format!("    ... {} more lines\n", old.len() - MAX_EXPECTED_LINES));
+        out.push_str(&format!(
+            "    ... {} more lines\n",
+            old.len() - MAX_EXPECTED_LINES
+        ));
     }
     out
 }
@@ -523,7 +545,11 @@ fn candidate_view(number: usize, candidate: &Candidate, hunk: &Hunk, file: &[&st
                 out.push_str(&format!("    + only in file: {}\n", cut(file[line])));
             }
             Pair::Missing { old: o } => {
-                let dropped = if old[o].0 == LineKind::Remove { " (removal dropped)" } else { "" };
+                let dropped = if old[o].0 == LineKind::Remove {
+                    " (removal dropped)"
+                } else {
+                    ""
+                };
                 out.push_str(&format!("    - not in file{dropped}: {}\n", cut(old[o].1)));
             }
         }
@@ -532,7 +558,10 @@ fn candidate_view(number: usize, candidate: &Candidate, hunk: &Hunk, file: &[&st
     let corrected = corrected_hunk(hunk, candidate, file);
     for (shown, (kind, text)) in corrected.iter().enumerate() {
         if shown == MAX_CANDIDATE_LINES {
-            out.push_str(&format!("      ... {} more lines\n", corrected.len() - shown));
+            out.push_str(&format!(
+                "      ... {} more lines\n",
+                corrected.len() - shown
+            ));
             break;
         }
         out.push_str(&format!("    {}{}\n", kind.prefix(), cut(text)));
@@ -554,8 +583,7 @@ fn candidate_review_view(
     let confidence = if candidate.loose { "LOOSE" } else { "STRICT" };
     let mut out = format!(
         "\n[{number}] lines {first}-{last}; {confidence}; score {:.3}; {} changed line(s)\n",
-        candidate.score,
-        candidate.changed,
+        candidate.score, candidate.changed,
     );
     let (replaced, dropped) = removal_effects(candidate, hunk, file);
     if replaced > 0 {
@@ -570,7 +598,11 @@ fn candidate_review_view(
     }
 
     if let Some(line) = enclosing_line(candidate, file) {
-        out.push_str(&format!("  enclosing scope (nearest less-indented line above) L{}: {}\n", line + 1, file[line]));
+        out.push_str(&format!(
+            "  enclosing scope (nearest less-indented line above) L{}: {}\n",
+            line + 1,
+            file[line]
+        ));
     }
     for (line, content) in file
         .iter()
@@ -596,7 +628,11 @@ fn candidate_review_view(
                 out.push_str(&format!("  + file-only L{}: {}\n", line + 1, file[line]));
             }
             Pair::Missing { old: o } => {
-                let dropped = if old[o].0 == LineKind::Remove { " (removal dropped)" } else { "" };
+                let dropped = if old[o].0 == LineKind::Remove {
+                    " (removal dropped)"
+                } else {
+                    ""
+                };
                 out.push_str(&format!("  - patch-only{dropped}: {}\n", old[o].1));
             }
         }
@@ -622,7 +658,11 @@ fn candidate_review_view(
 fn enclosing_line(candidate: &Candidate, file: &[&str]) -> Option<usize> {
     let indent = |text: &str| text.len() - text.trim_start().len();
     let window = &file[candidate.start..(candidate.start + candidate.len).min(file.len())];
-    let inside = window.iter().filter(|l| !l.trim().is_empty()).map(|l| indent(l)).min()?;
+    let inside = window
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| indent(l))
+        .min()?;
     (0..candidate.start)
         .rev()
         .find(|&line| !file[line].trim().is_empty() && indent(file[line]) < inside)
@@ -671,7 +711,8 @@ pub(crate) const CONFIRM_NOTE: &str =
 mod tests {
     use super::*;
 
-    const FILE: &str = "fn main() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    run(a, b, c);\n}\n";
+    const FILE: &str =
+        "fn main() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    run(a, b, c);\n}\n";
 
     fn originals() -> HashMap<String, String> {
         HashMap::from([("f".to_string(), FILE.to_string())])
@@ -683,7 +724,9 @@ mod tests {
 
     /// Misquotes a context line: one candidate, strict.
     fn one_hunk() -> String {
-        envelope("*** Update File: f\n@@\n fn main() {\n     let a = 11;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n")
+        envelope(
+            "*** Update File: f\n@@\n fn main() {\n     let a = 11;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n",
+        )
     }
 
     fn picker(text: &str) -> Picker {
@@ -697,13 +740,17 @@ mod tests {
         assert_eq!(digests["f"], sha256_hex(FILE.as_bytes()));
         // A different file content has a different digest.
         let other = HashMap::from([("f".to_string(), FILE.replace("b = 2", "b = 3"))]);
-        let changed = Picker::new(&one_hunk(), Format::ApplyPatch, other).expect("picker").digests();
+        let changed = Picker::new(&one_hunk(), Format::ApplyPatch, other)
+            .expect("picker")
+            .digests();
         assert_ne!(changed["f"], digests["f"]);
     }
 
     #[test]
     fn nothing_is_offered_when_every_hunk_matches() {
-        let text = envelope("*** Update File: f\n@@\n fn main() {\n     let a = 1;\n-    let b = 2;\n+    let b = 5;\n");
+        let text = envelope(
+            "*** Update File: f\n@@\n fn main() {\n     let a = 1;\n-    let b = 2;\n+    let b = 5;\n",
+        );
         let error = Picker::new(&text, Format::ApplyPatch, originals()).unwrap_err();
         assert!(error.starts_with("no suggestions"), "{error}");
     }
@@ -729,10 +776,16 @@ mod tests {
         let view = p.first_view();
         assert!(view.contains("1 hunk did not match"), "{view}");
         assert!(view.contains("The patch expects:"), "{view}");
-        assert!(view.contains("expected:      let a = 11;") || view.contains("expected: "), "{view}");
+        assert!(
+            view.contains("expected:      let a = 11;") || view.contains("expected: "),
+            "{view}"
+        );
         assert!(view.contains("let a = 1;"), "{view}");
         assert!(view.contains("[1] lines 1-4"), "{view}");
-        assert!(view.contains("Left/Right browse candidates; Enter selects"), "{view}");
+        assert!(
+            view.contains("Left/Right browse candidates; Enter selects"),
+            "{view}"
+        );
     }
 
     #[test]
@@ -752,16 +805,32 @@ mod tests {
     #[test]
     fn two_presses_apply_the_corrected_patch() {
         let mut p = picker(&one_hunk());
-        let Step::Confirm { patch, .. } = p.feed(b"1") else { panic!() };
+        let Step::Confirm { patch, .. } = p.feed(b"1") else {
+            panic!()
+        };
         assert_eq!(p.feed(&[CONFIRM_KEY]), Step::Waiting { just_armed: true });
-        assert_eq!(p.feed(&[CONFIRM_KEY]), Step::Apply { text: patch, rest: vec![] });
+        assert_eq!(
+            p.feed(&[CONFIRM_KEY]),
+            Step::Apply {
+                text: patch,
+                rest: vec![]
+            }
+        );
     }
 
     #[test]
     fn both_presses_in_one_read_apply_and_keep_what_follows() {
         let mut p = picker(&one_hunk());
-        let Step::Confirm { patch, .. } = p.feed(b"1") else { panic!() };
-        assert_eq!(p.feed(b"\x02\x02ls\n"), Step::Apply { text: patch, rest: b"ls\n".to_vec() });
+        let Step::Confirm { patch, .. } = p.feed(b"1") else {
+            panic!()
+        };
+        assert_eq!(
+            p.feed(b"\x02\x02ls\n"),
+            Step::Apply {
+                text: patch,
+                rest: b"ls\n".to_vec()
+            }
+        );
     }
 
     #[test]
@@ -778,11 +847,21 @@ mod tests {
     fn another_key_while_confirming_cancels_and_is_handed_on() {
         let mut p = picker(&one_hunk());
         let _ = p.feed(b"1");
-        assert_eq!(p.feed(b"x"), Step::Cancel { rest: b"x".to_vec() });
+        assert_eq!(
+            p.feed(b"x"),
+            Step::Cancel {
+                rest: b"x".to_vec()
+            }
+        );
         let mut p = picker(&one_hunk());
         let _ = p.feed(b"1");
         let _ = p.feed(&[CONFIRM_KEY]);
-        assert_eq!(p.feed(b"\r"), Step::Cancel { rest: b"\r".to_vec() });
+        assert_eq!(
+            p.feed(b"\r"),
+            Step::Cancel {
+                rest: b"\r".to_vec()
+            }
+        );
     }
 
     #[test]
@@ -796,9 +875,19 @@ mod tests {
     #[test]
     fn an_unknown_key_cancels_and_is_handed_on_whole() {
         let mut p = picker(&one_hunk());
-        assert_eq!(p.feed(b"z"), Step::Cancel { rest: b"z".to_vec() });
+        assert_eq!(
+            p.feed(b"z"),
+            Step::Cancel {
+                rest: b"z".to_vec()
+            }
+        );
         let mut p = picker(&one_hunk());
-        assert_eq!(p.feed(&[CONFIRM_KEY]), Step::Cancel { rest: vec![CONFIRM_KEY] });
+        assert_eq!(
+            p.feed(&[CONFIRM_KEY]),
+            Step::Cancel {
+                rest: vec![CONFIRM_KEY]
+            }
+        );
     }
 
     #[test]
@@ -812,7 +901,9 @@ mod tests {
             "    }\n",
             "}\n",
         );
-        let patch = envelope("*** Update File: f\n@@ fn start\n         self.ready = false;\n-        self.count = 11;\n+        self.count = 2;\n         self.run();\n");
+        let patch = envelope(
+            "*** Update File: f\n@@ fn start\n         self.ready = false;\n-        self.count = 11;\n+        self.count = 2;\n         self.run();\n",
+        );
         let p = Picker::new(
             &patch,
             Format::ApplyPatch,
@@ -821,10 +912,19 @@ mod tests {
         .unwrap();
         let bundle = p.review_bundle();
         assert!(bundle.contains("Patch locator (@@): fn start"), "{bundle}");
-        assert!(bundle.contains("enclosing scope (nearest less-indented line above) L2:     fn start(&mut self) {"), "{bundle}");
+        assert!(
+            bundle.contains(
+                "enclosing scope (nearest less-indented line above) L2:     fn start(&mut self) {"
+            ),
+            "{bundle}"
+        );
         assert!(bundle.contains(". before L1: impl Engine {"), "{bundle}");
         assert!(bundle.contains(". after L6:     }"), "{bundle}");
-        assert!(p.first_view().contains("(the patch says: @@ fn start)"), "{}", p.first_view());
+        assert!(
+            p.first_view().contains("(the patch says: @@ fn start)"),
+            "{}",
+            p.first_view()
+        );
     }
 
     #[test]
@@ -834,9 +934,20 @@ mod tests {
             file.push_str(&format!("p\nq\nr{n}\n--\n"));
         }
         let patch = envelope("*** Update File: f\n@@\n p\n q\n-rX\n+rY\n");
-        let p = Picker::new(&patch, Format::ApplyPatch, HashMap::from([("f".to_string(), file)])).unwrap();
-        assert!(p.review_bundle().contains("Showing 5; not shown: 3 more similar places beyond the limit."));
-        assert!(p.first_view().contains("Showing 5; not shown: 3 more similar places beyond the limit."));
+        let p = Picker::new(
+            &patch,
+            Format::ApplyPatch,
+            HashMap::from([("f".to_string(), file)]),
+        )
+        .unwrap();
+        assert!(
+            p.review_bundle()
+                .contains("Showing 5; not shown: 3 more similar places beyond the limit.")
+        );
+        assert!(
+            p.first_view()
+                .contains("Showing 5; not shown: 3 more similar places beyond the limit.")
+        );
     }
 
     fn two_candidate_picker() -> Picker {
@@ -881,10 +992,7 @@ mod tests {
         let mut p = two_candidate_picker();
         let now = Instant::now();
 
-        assert_eq!(
-            p.feed_at(b"\x1b", now),
-            Step::Waiting { just_armed: false }
-        );
+        assert_eq!(p.feed_at(b"\x1b", now), Step::Waiting { just_armed: false });
         assert_eq!(
             p.feed_at(b"[", now + Duration::from_millis(5)),
             Step::Waiting { just_armed: false }
@@ -902,10 +1010,7 @@ mod tests {
         let mut p = two_candidate_picker();
         let now = Instant::now();
 
-        assert_eq!(
-            p.feed_at(b"\x1b", now),
-            Step::Waiting { just_armed: false }
-        );
+        assert_eq!(p.feed_at(b"\x1b", now), Step::Waiting { just_armed: false });
         assert_eq!(p.poll_timeout_ms(now), Some(30));
         assert_eq!(p.flush_if_due(now + Duration::from_millis(29)), None);
         assert_eq!(
@@ -925,7 +1030,9 @@ mod tests {
         );
         assert_eq!(
             p.flush_if_due(now + ESCAPE_SEQUENCE_WAIT),
-            Some(Step::Cancel { rest: b"\x1b[".to_vec() })
+            Some(Step::Cancel {
+                rest: b"\x1b[".to_vec()
+            })
         );
     }
 
@@ -935,8 +1042,8 @@ mod tests {
         let bundle = p.review_bundle();
         assert!(bundle.contains("CVB FAILED-HUNK REVIEW"), "{bundle}");
         assert!(bundle.contains("fn missing()"), "{bundle}");
-    assert!(bundle.contains("actual L1: fn first_here()"), "{bundle}");
-    assert!(bundle.contains("actual L6: fn second_here()"), "{bundle}");
+        assert!(bundle.contains("actual L1: fn first_here()"), "{bundle}");
+        assert!(bundle.contains("actual L6: fn second_here()"), "{bundle}");
         assert!(bundle.contains("LOOSE"), "{bundle}");
     }
 
@@ -944,7 +1051,12 @@ mod tests {
     fn a_digit_without_a_candidate_is_ignored() {
         let mut p = picker(&one_hunk());
         assert_eq!(p.feed(b"2"), Step::Waiting { just_armed: false });
-        assert_eq!(p.feed(b"0"), Step::Cancel { rest: b"0".to_vec() });
+        assert_eq!(
+            p.feed(b"0"),
+            Step::Cancel {
+                rest: b"0".to_vec()
+            }
+        );
         let mut p = picker(&one_hunk());
         assert_eq!(p.feed(b"9"), Step::Waiting { just_armed: false });
         assert!(matches!(p.feed(b"1"), Step::Confirm { .. }));
@@ -953,8 +1065,12 @@ mod tests {
     const TWO_FILE: &str = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\no\n";
 
     fn two_hunks() -> (String, HashMap<String, String>) {
-        let text = envelope("*** Update File: f\n@@\n a\n bb\n-c\n+C\n d\n@@\n l\n mm\n-n\n+N\n o\n");
-        (text, HashMap::from([("f".to_string(), TWO_FILE.to_string())]))
+        let text =
+            envelope("*** Update File: f\n@@\n a\n bb\n-c\n+C\n d\n@@\n l\n mm\n-n\n+N\n o\n");
+        (
+            text,
+            HashMap::from([("f".to_string(), TWO_FILE.to_string())]),
+        )
     }
 
     #[test]
@@ -962,9 +1078,15 @@ mod tests {
         let (text, originals) = two_hunks();
         let mut p = Picker::new(&text, Format::ApplyPatch, originals).unwrap();
         assert_eq!(p.hunk_count(), 2);
-        assert!(p.first_view().contains("Hunk 1 of 2 to decide: f, hunk 1 of 2"));
+        assert!(
+            p.first_view()
+                .contains("Hunk 1 of 2 to decide: f, hunk 1 of 2")
+        );
         match p.feed(b"1") {
-            Step::Show(view) => assert!(view.contains("Hunk 2 of 2 to decide: f, hunk 2 of 2"), "{view}"),
+            Step::Show(view) => assert!(
+                view.contains("Hunk 2 of 2 to decide: f, hunk 2 of 2"),
+                "{view}"
+            ),
             other => panic!("{other:?}"),
         }
         match p.feed(b"1") {
@@ -990,14 +1112,18 @@ mod tests {
         let originals = HashMap::from([("f".to_string(), TWO_FILE.to_string())]);
         let mut p = Picker::new(&text, Format::ApplyPatch, originals).unwrap();
         assert_eq!(p.hunk_count(), 1);
-        let Step::Confirm { patch, .. } = p.feed(b"1") else { panic!() };
+        let Step::Confirm { patch, .. } = p.feed(b"1") else {
+            panic!()
+        };
         assert!(patch.contains(" a\n-b\n+B\n c\n"), "{patch}");
     }
 
     #[test]
     fn each_candidate_shows_the_corrected_hunk_it_would_apply() {
         // Context line `let a` is misquoted; the added line lands after `let b`.
-        let text = envelope("*** Update File: f\n@@\n fn main() {\n     let a = 11;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n");
+        let text = envelope(
+            "*** Update File: f\n@@\n fn main() {\n     let a = 11;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n",
+        );
         let mut p = picker(&text);
         let first = p.first_view();
         assert!(first.contains("Corrected hunk if chosen:"), "{first}");
@@ -1011,11 +1137,19 @@ mod tests {
             assert!(first.contains(line), "missing {line:?} in\n{first}");
         }
         let bundle = p.review_bundle();
-        assert!(bundle.contains("corrected hunk if chosen (exactly what would be applied):"), "{bundle}");
+        assert!(
+            bundle.contains("corrected hunk if chosen (exactly what would be applied):"),
+            "{bundle}"
+        );
         assert!(bundle.contains("  |      let a = 1;\n"), "{bundle}");
-        assert!(bundle.contains("  | -    let b = 2;\n  | +    let b = 5;\n"), "{bundle}");
+        assert!(
+            bundle.contains("  | -    let b = 2;\n  | +    let b = 5;\n"),
+            "{bundle}"
+        );
         // The shown hunk is the one that is applied.
-        let Step::Confirm { patch, .. } = p.feed(b"1") else { panic!() };
+        let Step::Confirm { patch, .. } = p.feed(b"1") else {
+            panic!()
+        };
         for line in ["-    let b = 2;", "+    let b = 5;", "     let a = 1;"] {
             assert!(patch.contains(line), "{patch}");
         }
@@ -1026,18 +1160,25 @@ mod tests {
         // The patch adds a test that the file already contains: the chosen
         // window already holds the added text, which the hunk makes visible.
         let file = "fn main() {\n    let a = 1;\n    check(a);\n    let b = 2;\n}\n";
-        let text = envelope("*** Update File: f\n@@\n fn main() {\n     let a = 1;\n+    check(a);\n     let b = 22;\n");
+        let text = envelope(
+            "*** Update File: f\n@@\n fn main() {\n     let a = 1;\n+    check(a);\n     let b = 22;\n",
+        );
         let originals = HashMap::from([("f".to_string(), file.to_string())]);
         let p = Picker::new(&text, Format::ApplyPatch, originals).expect("picker");
         let view = p.first_view();
         // The added line is followed by the identical line the file already has.
-        assert!(view.contains("    +    check(a);\n         check(a);\n"), "{view}");
+        assert!(
+            view.contains("    +    check(a);\n         check(a);\n"),
+            "{view}"
+        );
     }
 
     #[test]
     fn a_long_corrected_hunk_is_cut_on_screen_but_whole_in_the_bundle() {
         let file: String = (1..=40).map(|n| format!("    line_{n:02}();\n")).collect();
-        let mut body = String::from("*** Update File: f\n@@\n     line_01();\n     line_02();\n     line_03();\n");
+        let mut body = String::from(
+            "*** Update File: f\n@@\n     line_01();\n     line_02();\n     line_03();\n",
+        );
         for n in 0..30 {
             body.push_str(&format!("+    added_{n:02}();\n"));
         }
@@ -1054,17 +1195,29 @@ mod tests {
     #[test]
     fn a_loose_choice_is_warned_about_on_the_confirmation_screen() {
         // The line to remove is misquoted: the real line would be removed.
-        let text = envelope("*** Update File: f\n@@\n fn main() {\n     let a = 1;\n-    let b = 20;\n+    let b = 5;\n     let c = 3;\n");
+        let text = envelope(
+            "*** Update File: f\n@@\n fn main() {\n     let a = 1;\n-    let b = 20;\n+    let b = 5;\n     let c = 3;\n",
+        );
         let mut p = picker(&text);
         let first = p.first_view();
         assert!(first.contains("; a line to remove differs\n"), "{first}");
         assert!(!first.contains("dropped"), "{first}");
         let bundle = p.review_bundle();
-        assert!(bundle.contains("removal: 1 line(s) to remove differ; the real file line would be removed instead"), "{bundle}");
+        assert!(
+            bundle.contains(
+                "removal: 1 line(s) to remove differ; the real file line would be removed instead"
+            ),
+            "{bundle}"
+        );
         assert!(!bundle.contains("dropped"), "{bundle}");
-        let Step::Confirm { view, patch } = p.feed(b"1") else { panic!() };
+        let Step::Confirm { view, patch } = p.feed(b"1") else {
+            panic!()
+        };
         assert!(view.contains("WARNING"), "{view}");
-        assert!(view.contains("the real line in the file is the one that will be removed"), "{view}");
+        assert!(
+            view.contains("the real line in the file is the one that will be removed"),
+            "{view}"
+        );
         assert!(!view.contains("removal is dropped"), "{view}");
         assert!(patch.contains("-    let b = 2;"), "{patch}");
     }
@@ -1077,29 +1230,67 @@ mod tests {
     fn a_removed_line_that_is_not_in_the_file_is_warned_about_as_dropped() {
         let mut p = picker(&envelope(MISSING_REMOVED));
         let first = p.first_view();
-        assert!(first.contains("a line to remove is not in the file, so that removal is dropped"), "{first}");
-        assert!(first.contains("- not in file (removal dropped):     let zz = 9;"), "{first}");
+        assert!(
+            first.contains("a line to remove is not in the file, so that removal is dropped"),
+            "{first}"
+        );
+        assert!(
+            first.contains("- not in file (removal dropped):     let zz = 9;"),
+            "{first}"
+        );
         assert!(!first.contains("a line to remove differs"), "{first}");
         let bundle = p.review_bundle();
-        assert!(bundle.contains("removal: 1 line(s) to remove are not in the file; those removals would be dropped"), "{bundle}");
-        assert!(bundle.contains("- patch-only (removal dropped):     let zz = 9;"), "{bundle}");
+        assert!(
+            bundle.contains(
+                "removal: 1 line(s) to remove are not in the file; those removals would be dropped"
+            ),
+            "{bundle}"
+        );
+        assert!(
+            bundle.contains("- patch-only (removal dropped):     let zz = 9;"),
+            "{bundle}"
+        );
 
-        let Step::Confirm { view, patch } = p.feed(b"1") else { panic!() };
-        assert!(view.contains("that removal is dropped and nothing is deleted for it"), "{view}");
-        assert!(!view.contains("the real line in the file is the one that will be removed"), "{view}");
-        assert!(!patch.lines().any(|l| l.starts_with('-')), "no line is removed: {patch}");
-        assert!(patch.contains("+    let b = 5;\n     let b = 2;\n"), "{patch}");
+        let Step::Confirm { view, patch } = p.feed(b"1") else {
+            panic!()
+        };
+        assert!(
+            view.contains("that removal is dropped and nothing is deleted for it"),
+            "{view}"
+        );
+        assert!(
+            !view.contains("the real line in the file is the one that will be removed"),
+            "{view}"
+        );
+        assert!(
+            !patch.lines().any(|l| l.starts_with('-')),
+            "no line is removed: {patch}"
+        );
+        assert!(
+            patch.contains("+    let b = 5;\n     let b = 2;\n"),
+            "{patch}"
+        );
     }
 
     #[test]
     fn a_dropped_removal_in_a_diff_is_warned_about_the_same_way() {
         let diff = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,4 +1,4 @@\n fn main() {\n     let a = 1;\n-    let zz = 9;\n+    let b = 5;\n     let b = 2;\n";
         let mut p = Picker::new(diff, Format::GitDiff, originals()).unwrap();
-        let Step::Confirm { view, patch } = p.feed(b"1") else { panic!() };
-        assert!(view.contains("that removal is dropped and nothing is deleted for it"), "{view}");
-        assert!(!view.contains("the real line in the file is the one that will be removed"), "{view}");
+        let Step::Confirm { view, patch } = p.feed(b"1") else {
+            panic!()
+        };
         assert!(
-            !patch.lines().any(|l| l.starts_with('-') && !l.starts_with("---")),
+            view.contains("that removal is dropped and nothing is deleted for it"),
+            "{view}"
+        );
+        assert!(
+            !view.contains("the real line in the file is the one that will be removed"),
+            "{view}"
+        );
+        assert!(
+            !patch
+                .lines()
+                .any(|l| l.starts_with('-') && !l.starts_with("---")),
             "no line is removed: {patch}"
         );
         assert!(patch.contains("@@ -1,3 +1,4 @@"), "{patch}");
@@ -1110,31 +1301,45 @@ mod tests {
         // One hunk misquotes a removed line, the other asks to remove a line that is
         // not there: each gets its own warning.
         let file = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\no\n";
-        let text = envelope("*** Update File: f\n@@\n a\n-bb\n c\n d\n@@\n i\n j\n-zz\n+Z\n k\n l\n");
+        let text =
+            envelope("*** Update File: f\n@@\n a\n-bb\n c\n d\n@@\n i\n j\n-zz\n+Z\n k\n l\n");
         let originals = HashMap::from([("f".to_string(), file.to_string())]);
         let mut p = Picker::new(&text, Format::ApplyPatch, originals).unwrap();
         assert_eq!(p.hunk_count(), 2);
         let _ = p.feed(b"1");
-        let Step::Confirm { view, .. } = p.feed(b"1") else { panic!() };
-        assert!(view.contains("the real line in the file is the one that will be removed"), "{view}");
-        assert!(view.contains("that removal is dropped and nothing is deleted for it"), "{view}");
+        let Step::Confirm { view, .. } = p.feed(b"1") else {
+            panic!()
+        };
+        assert!(
+            view.contains("the real line in the file is the one that will be removed"),
+            "{view}"
+        );
+        assert!(
+            view.contains("that removal is dropped and nothing is deleted for it"),
+            "{view}"
+        );
 
         // A misquoted context line alone triggers neither warning.
         let text = envelope("*** Update File: f\n@@\n a\n bb\n-c\n d\n");
         let originals = HashMap::from([("f".to_string(), file.to_string())]);
         let mut p = Picker::new(&text, Format::ApplyPatch, originals).unwrap();
-        let Step::Confirm { view, .. } = p.feed(b"1") else { panic!() };
+        let Step::Confirm { view, .. } = p.feed(b"1") else {
+            panic!()
+        };
         assert!(!view.contains("WARNING"), "{view}");
     }
 
     #[test]
     fn a_diff_is_corrected_with_renumbered_headers() {
         let file = "one\ntwo\nthree\nfour\nfive\nsix\n";
-        let diff = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -9,3 +9,3 @@ ctx\n two\n-thre\n+3\n four\n";
+        let diff =
+            "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -9,3 +9,3 @@ ctx\n two\n-thre\n+3\n four\n";
         let originals = HashMap::from([("f".to_string(), file.to_string())]);
         let mut p = Picker::new(diff, Format::GitDiff, originals).unwrap();
         assert!(p.first_view().contains("(the patch says line 9)"));
-        let Step::Confirm { patch, .. } = p.feed(b"1") else { panic!() };
+        let Step::Confirm { patch, .. } = p.feed(b"1") else {
+            panic!()
+        };
         assert!(patch.contains("@@ -2,3 +2,3 @@ ctx"), "{patch}");
         assert!(patch.contains("-three"), "{patch}");
     }
@@ -1152,7 +1357,12 @@ mod tests {
     fn the_last_choice_with_trailing_input_keeps_the_input() {
         let mut p = picker(&one_hunk());
         // A stray key after the choice cancels and is handed on.
-        assert_eq!(p.feed(b"1x"), Step::Cancel { rest: b"x".to_vec() });
+        assert_eq!(
+            p.feed(b"1x"),
+            Step::Cancel {
+                rest: b"x".to_vec()
+            }
+        );
     }
 
     #[test]

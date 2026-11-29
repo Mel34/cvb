@@ -49,9 +49,7 @@ impl ProjectLock {
 
         #[cfg(unix)]
         {
-            let ret = unsafe {
-                libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
-            };
+            let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if ret != 0 {
                 let err = std::io::Error::last_os_error();
                 if err.raw_os_error() == Some(libc::EWOULDBLOCK)
@@ -94,10 +92,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn test_dir(label: &str) -> PathBuf {
-        let base = std::env::temp_dir().join(format!(
-            "cvb-lock-{label}-{}",
-            std::process::id()
-        ));
+        let base = std::env::temp_dir().join(format!("cvb-lock-{label}-{}", std::process::id()));
         if base.exists() {
             fs::remove_dir_all(&base).unwrap();
         }
@@ -192,7 +187,10 @@ mod tests {
 
         if let Ok(dir) = std::env::var(CHILD_DIR_ENV) {
             assert!(
-                matches!(ProjectLock::acquire(Path::new(&dir)), Err(LockError::Locked)),
+                matches!(
+                    ProjectLock::acquire(Path::new(&dir)),
+                    Err(LockError::Locked)
+                ),
                 "child process must be rejected while the parent holds project.lock"
             );
             return;

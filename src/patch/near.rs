@@ -95,7 +95,9 @@ fn similarity(a: &str, b: &str) -> f64 {
         row[0] = i + 1;
         for (j, cb) in b.iter().enumerate() {
             let above = row[j + 1];
-            row[j + 1] = (above + 1).min(row[j] + 1).min(diagonal + usize::from(ca != cb));
+            row[j + 1] = (above + 1)
+                .min(row[j] + 1)
+                .min(diagonal + usize::from(ca != cb));
             diagonal = above;
         }
     }
@@ -105,7 +107,11 @@ fn similarity(a: &str, b: &str) -> f64 {
 /// What a pair is worth when ranking windows: an exact line counts fully, a near
 /// miss half, so a window with more exact lines beats one with more near misses.
 fn value(similarity: f64) -> f64 {
-    if similarity >= 1.0 { 1.0 } else { similarity * 0.5 }
+    if similarity >= 1.0 {
+        1.0
+    } else {
+        similarity * 0.5
+    }
 }
 
 struct Sims<'a> {
@@ -137,9 +143,24 @@ fn best_at(start: usize, kinds: &[LineKind], sims: &mut Sims) -> Option<Candidat
     let mut c = vec![0.0; n + 1];
     for i in 0..n {
         let at = start + i;
-        a[i + 1] = a[i] + if at < file_len { value(sims.get(i, at)) } else { 0.0 };
-        b[i + 1] = b[i] + if at + 1 < file_len { value(sims.get(i, at + 1)) } else { 0.0 };
-        c[i + 1] = c[i] + if i >= 1 && at >= 1 && at - 1 < file_len { value(sims.get(i, at - 1)) } else { 0.0 };
+        a[i + 1] = a[i]
+            + if at < file_len {
+                value(sims.get(i, at))
+            } else {
+                0.0
+            };
+        b[i + 1] = b[i]
+            + if at + 1 < file_len {
+                value(sims.get(i, at + 1))
+            } else {
+                0.0
+            };
+        c[i + 1] = c[i]
+            + if i >= 1 && at >= 1 && at - 1 < file_len {
+                value(sims.get(i, at - 1))
+            } else {
+                0.0
+            };
     }
     // (total similarity, window length, shape): equal, extra at e, missing m.
     #[derive(Clone, Copy)]
@@ -175,25 +196,38 @@ fn best_at(start: usize, kinds: &[LineKind], sims: &mut Sims) -> Option<Candidat
     let mut pairs = Vec::with_capacity(n + 1);
     match shape {
         Shape::Equal => {
-            pairs.extend((0..n).map(|old| Pair::Both { old, line: start + old }));
+            pairs.extend((0..n).map(|old| Pair::Both {
+                old,
+                line: start + old,
+            }));
         }
         Shape::Extra(e) => {
             for old in 0..n {
                 if old == e {
                     pairs.push(Pair::Extra { line: start + e });
                 }
-                let line = if old < e { start + old } else { start + old + 1 };
+                let line = if old < e {
+                    start + old
+                } else {
+                    start + old + 1
+                };
                 pairs.push(Pair::Both { old, line });
             }
         }
         Shape::Missing(m) => {
             for old in 0..n {
                 if old < m {
-                    pairs.push(Pair::Both { old, line: start + old });
+                    pairs.push(Pair::Both {
+                        old,
+                        line: start + old,
+                    });
                 } else if old == m {
                     pairs.push(Pair::Missing { old });
                 } else {
-                    pairs.push(Pair::Both { old, line: start + old - 1 });
+                    pairs.push(Pair::Both {
+                        old,
+                        line: start + old - 1,
+                    });
                 }
             }
         }
@@ -229,7 +263,14 @@ fn best_at(start: usize, kinds: &[LineKind], sims: &mut Sims) -> Option<Candidat
     if exact == 0 || matched * 2 < n {
         return None;
     }
-    Some(Candidate { start, len, pairs, score, loose, changed })
+    Some(Candidate {
+        start,
+        len,
+        pairs,
+        score,
+        loose,
+        changed,
+    })
 }
 
 /// Up to [`MAX_CANDIDATES`] places in `file` where `hunk` could belong, best
@@ -291,7 +332,11 @@ pub(crate) fn candidates_counted(
     starts.sort_unstable_by(|a, b| support[b].cmp(&support[a]).then(a.cmp(b)));
     starts.truncate(MAX_STARTS);
 
-    let mut sims = Sims { old: &texts, file, cache: HashMap::new() };
+    let mut sims = Sims {
+        old: &texts,
+        file,
+        cache: HashMap::new(),
+    };
     let mut found: Vec<Candidate> = starts
         .into_iter()
         .filter_map(|start| best_at(start, &kinds, &mut sims))
@@ -301,17 +346,36 @@ pub(crate) fn candidates_counted(
     // Strict and loose candidates are kept apart *before* overlapping windows are
     // dropped: a loose window that scores higher must not remove an overlapping
     // strict one, or the strict place would never be offered.
-    let (strict, loose): (Vec<Candidate>, Vec<Candidate>) = found.into_iter().partition(|c| !c.loose);
+    let (strict, loose): (Vec<Candidate>, Vec<Candidate>) =
+        found.into_iter().partition(|c| !c.loose);
     let strict = without_overlaps(strict);
-    let loose_hidden = if strict.is_empty() { 0 } else { without_overlaps(loose.clone()).len() };
-    let mut result = if strict.is_empty() { without_overlaps(loose) } else { strict };
+    let loose_hidden = if strict.is_empty() {
+        0
+    } else {
+        without_overlaps(loose.clone()).len()
+    };
+    let mut result = if strict.is_empty() {
+        without_overlaps(loose)
+    } else {
+        strict
+    };
     if let Some(hint) = hunk.old_start {
         let distance = |c: &Candidate| (c.start + 1).abs_diff(hint);
-        result.sort_by(|x, y| y.score.total_cmp(&x.score).then(distance(x).cmp(&distance(y))));
+        result.sort_by(|x, y| {
+            y.score
+                .total_cmp(&x.score)
+                .then(distance(x).cmp(&distance(y)))
+        });
     }
     let capped = result.len().saturating_sub(MAX_CANDIDATES);
     result.truncate(MAX_CANDIDATES);
-    Ok((result, NotShown { capped, loose_hidden }))
+    Ok((
+        result,
+        NotShown {
+            capped,
+            loose_hidden,
+        },
+    ))
 }
 
 /// Best first (the input is already ordered); a window that shares a line with a
@@ -320,7 +384,10 @@ fn without_overlaps(sorted: Vec<Candidate>) -> Vec<Candidate> {
     let mut chosen: Vec<Candidate> = Vec::new();
     for candidate in sorted {
         let end = candidate.start + candidate.len;
-        if chosen.iter().all(|c| end <= c.start || c.start + c.len <= candidate.start) {
+        if chosen
+            .iter()
+            .all(|c| end <= c.start || c.start + c.len <= candidate.start)
+        {
             chosen.push(candidate);
         }
     }
@@ -342,7 +409,8 @@ mod tests {
         text.lines().collect()
     }
 
-    const FILE: &str = "fn main() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    run(a, b, c);\n}\n";
+    const FILE: &str =
+        "fn main() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    run(a, b, c);\n}\n";
 
     #[test]
     fn similarity_is_exact_ignoring_surrounding_white_space() {
@@ -355,7 +423,9 @@ mod tests {
 
     #[test]
     fn a_misquoted_context_line_gives_one_strict_candidate() {
-        let h = hunk(" fn main() {\n     let a = 1;\n-    let b = 22;\n+    let b = 5;\n     let c = 3;\n");
+        let h = hunk(
+            " fn main() {\n     let a = 1;\n-    let b = 22;\n+    let b = 5;\n     let c = 3;\n",
+        );
         // `let b = 22;` is quoted wrong, and it is a removed line: loose.
         let found = candidates(&h, &lines(FILE)).unwrap();
         assert_eq!(found.len(), 1);
@@ -364,21 +434,22 @@ mod tests {
         assert_eq!(found[0].len, 4);
         assert_eq!(found[0].changed, 1);
 
-        let h = hunk(" fn main() {\n     let a = 11;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n");
+        let h = hunk(
+            " fn main() {\n     let a = 11;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n",
+        );
         let found = candidates(&h, &lines(FILE)).unwrap();
         assert_eq!(found.len(), 1);
         assert!(!found[0].loose, "only a context line differs");
         assert_eq!(found[0].changed, 1);
-        assert_eq!(
-            found[0].pairs[1],
-            Pair::Both { old: 1, line: 1 }
-        );
+        assert_eq!(found[0].pairs[1], Pair::Both { old: 1, line: 1 });
     }
 
     #[test]
     fn a_context_line_the_hunk_left_out_is_an_extra_file_line() {
         // The file has `let b` between `let a` and `let c`; the hunk skips it.
-        let h = hunk(" fn main() {\n     let a = 1;\n-    let c = 3;\n+    let c = 4;\n     run(a, b, c);\n");
+        let h = hunk(
+            " fn main() {\n     let a = 1;\n-    let c = 3;\n+    let c = 4;\n     run(a, b, c);\n",
+        );
         let found = candidates(&h, &lines(FILE)).unwrap();
         assert_eq!(found.len(), 1, "{found:?}");
         let c = &found[0];
@@ -398,7 +469,9 @@ mod tests {
 
     #[test]
     fn a_context_line_that_is_not_in_the_file_is_missing() {
-        let h = hunk(" fn main() {\n     let a = 1;\n     let zz = 9;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n");
+        let h = hunk(
+            " fn main() {\n     let a = 1;\n     let zz = 9;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n",
+        );
         let found = candidates(&h, &lines(FILE)).unwrap();
         assert_eq!(found.len(), 1, "{found:?}");
         let c = &found[0];
@@ -418,7 +491,9 @@ mod tests {
 
     #[test]
     fn a_missing_removed_line_is_loose() {
-        let h = hunk(" fn main() {\n     let a = 1;\n-    let zz = 9;\n+    let b = 5;\n     let b = 2;\n");
+        let h = hunk(
+            " fn main() {\n     let a = 1;\n-    let zz = 9;\n+    let b = 5;\n     let b = 2;\n",
+        );
         let found = candidates(&h, &lines(FILE)).unwrap();
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].loose);
@@ -524,8 +599,14 @@ mod tests {
         for n in 0..=MAX_HUNK_LINES {
             body.push_str(&format!(" l{n}\n"));
         }
-        assert_eq!(candidates(&hunk(&body), &lines(FILE)), Err(Refusal::HunkTooLong));
-        assert_eq!(candidates(&hunk("-only\n"), &lines(FILE)), Err(Refusal::TooShort));
+        assert_eq!(
+            candidates(&hunk(&body), &lines(FILE)),
+            Err(Refusal::HunkTooLong)
+        );
+        assert_eq!(
+            candidates(&hunk("-only\n"), &lines(FILE)),
+            Err(Refusal::TooShort)
+        );
         assert!(Refusal::TooShort.describe().contains("too few"));
     }
 
@@ -541,7 +622,13 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(!found[0].loose, "{found:?}");
         assert_eq!(found[0].start, 3);
-        assert_eq!(not_shown, NotShown { capped: 0, loose_hidden: 1 });
+        assert_eq!(
+            not_shown,
+            NotShown {
+                capped: 0,
+                loose_hidden: 1
+            }
+        );
     }
 
     #[test]
@@ -551,13 +638,20 @@ mod tests {
         // than any of them (the exact `fn target() {`) and must be among those scored.
         let mut file = String::new();
         for i in 0..1500 {
-            file.push_str(&format!("fn f{i}() {{\n    let a = {i};\n    call(a);\n}}\n\n"));
+            file.push_str(&format!(
+                "fn f{i}() {{\n    let a = {i};\n    call(a);\n}}\n\n"
+            ));
         }
         let late = file.lines().count();
         file.push_str("fn target() {\n    let a = 7;\n    call(a);\n}\n\n");
         let h = hunk(" fn target() {\n     let a = 70;\n-    call(a);\n+    call(a + 1);\n }\n \n");
         let found = candidates(&h, &lines(&file)).unwrap();
-        assert_eq!(found[0].start, late, "{:?}", found.iter().map(|c| (c.start, c.score)).collect::<Vec<_>>());
+        assert_eq!(
+            found[0].start,
+            late,
+            "{:?}",
+            found.iter().map(|c| (c.start, c.score)).collect::<Vec<_>>()
+        );
         assert!(!found[0].loose);
     }
 

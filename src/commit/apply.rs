@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::commit::journal::{
-    check_replay_id, find_unfinished_journal, read_journal_ext, transition_journal_state,
-    write_journal_with_ext_atomic, EntryExt, Journal, JournalExt, JournalFileEntry, JournalState,
-    ProjectState,
+    EntryExt, Journal, JournalExt, JournalFileEntry, JournalState, ProjectState, check_replay_id,
+    find_unfinished_journal, read_journal_ext, transition_journal_state,
+    write_journal_with_ext_atomic,
 };
 use crate::commit::lock::{LockError, ProjectLock};
 use crate::commit::plan::validate_relative_path;
@@ -155,9 +155,9 @@ impl ApplyError {
             | ApplyError::Recover { .. }
             | ApplyError::Replay { .. }
             | ApplyError::Stale { .. } => ExitStatus::RejectedBeforeCommit,
-            ApplyError::Io { .. }
-            | ApplyError::CommitFailed(_)
-            | ApplyError::FaultInjected(_) => ExitStatus::CommitFailure,
+            ApplyError::Io { .. } | ApplyError::CommitFailed(_) | ApplyError::FaultInjected(_) => {
+                ExitStatus::CommitFailure
+            }
         }
     }
 }
@@ -273,7 +273,11 @@ fn plan_kinds(plan: &Plan) -> Result<Vec<ChangeKind>, ApplyError> {
 
 /// The directories an added file needs that do not exist yet, shallowest first.
 /// Every existing ancestor must be a plain directory (not a symlink, not a file).
-fn missing_parent_dirs(root: &Path, relative: &str, reported: &str) -> Result<Vec<String>, ApplyError> {
+fn missing_parent_dirs(
+    root: &Path,
+    relative: &str,
+    reported: &str,
+) -> Result<Vec<String>, ApplyError> {
     let segments: Vec<&str> = relative.split('/').collect();
     let mut missing: Vec<String> = Vec::new();
     let mut current = String::new();
@@ -345,7 +349,9 @@ fn build_ext(
                 }
             }
             ChangeKind::Add => {
-                for dir in missing_parent_dirs(&project_state.canonical_root, &file.path, &file.path)? {
+                for dir in
+                    missing_parent_dirs(&project_state.canonical_root, &file.path, &file.path)?
+                {
                     if claimed.insert(dir.clone()) {
                         entry.created_dirs.push(dir);
                     }
@@ -404,12 +410,12 @@ pub(crate) fn check_pipeline_preconditions(
     project_state: &ProjectState,
     plan: &Plan,
 ) -> Result<(), ApplyError> {
-    if let Some(unfinished) = find_unfinished_journal(&project_state.dir).map_err(|e| {
-        ApplyError::Io {
+    if let Some(unfinished) =
+        find_unfinished_journal(&project_state.dir).map_err(|e| ApplyError::Io {
             path: None,
             message: e.to_string(),
-        }
-    })? {
+        })?
+    {
         let journal_path = project_state.dir.join(format!("{}.journal", unfinished.id));
         return Err(ApplyError::Recover {
             journal_path,
@@ -435,10 +441,7 @@ pub(crate) fn check_pipeline_preconditions(
 }
 
 /// Applies a planned surgery transaction under the advisory project lock.
-pub(crate) fn apply_plan(
-    project_state: &ProjectState,
-    plan: &Plan,
-) -> Result<Journal, ApplyError> {
+pub(crate) fn apply_plan(project_state: &ProjectState, plan: &Plan) -> Result<Journal, ApplyError> {
     let _lock = ProjectLock::acquire(&project_state.dir).map_err(ApplyError::Lock)?;
     commit_plan(project_state, plan)
 }
@@ -623,9 +626,7 @@ where
             temp_file
                 .write_all(file.proposed.as_bytes())
                 .map_err(|e| io_err(&file.path, &e))?;
-            temp_file
-                .sync_all()
-                .map_err(|e| io_err(&file.path, &e))?;
+            temp_file.sync_all().map_err(|e| io_err(&file.path, &e))?;
             drop(temp_file);
             temp_paths.push(Some(temp_path));
             hook(CommitCrashPoint::TempWrite(i))?;
@@ -711,8 +712,7 @@ where
                 }
                 continue;
             }
-            let read_back =
-                fs::read_to_string(&target_path).map_err(|e| io_err(&file.path, &e))?;
+            let read_back = fs::read_to_string(&target_path).map_err(|e| io_err(&file.path, &e))?;
             if read_back != file.proposed {
                 return Err(ApplyError::Io {
                     path: Some(file.path.clone()),
@@ -810,11 +810,12 @@ where
     }
 
     // Step 5: Mark journal Committed
-    transition_journal_state(&project_state.dir, &mut journal, JournalState::Committed)
-        .map_err(|e| ApplyError::Io {
+    transition_journal_state(&project_state.dir, &mut journal, JournalState::Committed).map_err(
+        |e| ApplyError::Io {
             path: None,
             message: e.to_string(),
-        })?;
+        },
+    )?;
     hook(CommitCrashPoint::Committed)?;
 
     Ok(journal)
@@ -1155,9 +1156,7 @@ fn recreate_deleted_file(
     temp_file
         .write_all(&entry.original_bytes)
         .map_err(|e| io_err(&entry.path, &e))?;
-    temp_file
-        .sync_all()
-        .map_err(|e| io_err(&entry.path, &e))?;
+    temp_file.sync_all().map_err(|e| io_err(&entry.path, &e))?;
     drop(temp_file);
 
     let linked = fs::hard_link(&temp_path, &target_path);
@@ -1201,12 +1200,12 @@ fn remove_created_dirs(project_state: &ProjectState, ext: &JournalExt) {
 pub(crate) fn recover_project(
     project_state: &ProjectState,
 ) -> Result<Option<RecoveryOutcome>, ApplyError> {
-    if let Some(mut journal) = find_unfinished_journal(&project_state.dir).map_err(|e| {
-        ApplyError::Io {
+    if let Some(mut journal) =
+        find_unfinished_journal(&project_state.dir).map_err(|e| ApplyError::Io {
             path: None,
             message: e.to_string(),
-        }
-    })? {
+        })?
+    {
         let outcome = recover_journal(project_state, &mut journal)?;
         Ok(Some(outcome))
     } else {
@@ -1270,15 +1269,17 @@ mod tests {
         let plan = make_test_plan("happy-id", vec![("src/main.rs", contents, "new content")]);
 
         let res = check_pipeline_preconditions(&state, &plan);
-        assert!(res.is_ok(), "preconditions should pass on fresh matching state");
+        assert!(
+            res.is_ok(),
+            "preconditions should pass on fresh matching state"
+        );
 
         let _ = fs::remove_dir_all(base);
     }
 
     #[test]
     fn test_pipeline_preconditions_rejects_unfinished_prepared_journal() {
-        let base =
-            std::env::temp_dir().join(format!("cvb-precond-recover-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("cvb-precond-recover-{}", std::process::id()));
         let state_dir = base.join("state");
         let project_dir = base.join("project");
 
@@ -1425,8 +1426,7 @@ mod tests {
 
     #[test]
     fn test_pipeline_preconditions_rejects_missing_file() {
-        let base =
-            std::env::temp_dir().join(format!("cvb-precond-missing-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("cvb-precond-missing-{}", std::process::id()));
         let state_dir = base.join("state");
         let project_dir = base.join("project");
 
@@ -1634,7 +1634,11 @@ mod tests {
         let state = init_project_state(&state_dir, &project_dir).unwrap();
         let plan = make_test_plan(
             "script-commit",
-            vec![("run.sh", "#!/bin/sh\necho hello\n", "#!/bin/sh\necho world\n")],
+            vec![(
+                "run.sh",
+                "#!/bin/sh\necho hello\n",
+                "#!/bin/sh\necho world\n",
+            )],
         );
 
         commit_plan(&state, &plan).unwrap();
@@ -1739,7 +1743,10 @@ mod tests {
         fs::write(&file, "orig content\n").unwrap();
 
         let state = init_project_state(&state_dir, &project_dir).unwrap();
-        let plan = make_test_plan("recheck-commit", vec![("file.txt", "orig content\n", "new\n")]);
+        let plan = make_test_plan(
+            "recheck-commit",
+            vec![("file.txt", "orig content\n", "new\n")],
+        );
 
         let target_clone = file.clone();
         let res = commit_plan_with_hook(&state, &plan, move |point| {
@@ -1761,10 +1768,8 @@ mod tests {
 
     #[test]
     fn test_commit_plan_rechecks_all_targets_before_first_rename() {
-        let base = std::env::temp_dir().join(format!(
-            "cvb-commit-all-recheck-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("cvb-commit-all-recheck-{}", std::process::id()));
         let state_dir = base.join("state");
         let project_dir = base.join("project");
 
@@ -1784,10 +1789,7 @@ mod tests {
         let state = init_project_state(&state_dir, &project_dir).unwrap();
         let plan = make_test_plan(
             "all-target-recheck",
-            vec![
-                ("a.rs", orig_a, "new a\n"),
-                ("b.rs", orig_b, "new b\n"),
-            ],
+            vec![("a.rs", orig_a, "new a\n"), ("b.rs", orig_b, "new b\n")],
         );
 
         let target_b = file_b.clone();
@@ -1806,9 +1808,7 @@ mod tests {
                     report.message
                 );
             }
-            other => panic!(
-                "expected CommitFailed with stale-target error, got: {other:?}"
-            ),
+            other => panic!("expected CommitFailed with stale-target error, got: {other:?}"),
         }
 
         assert_eq!(
@@ -1874,7 +1874,9 @@ mod tests {
 
         let _ = commit_plan_with_hook(&state, &plan, |point| {
             if point == CommitCrashPoint::JournalPrepared {
-                return Err(ApplyError::FaultInjected("crash after prepared".to_string()));
+                return Err(ApplyError::FaultInjected(
+                    "crash after prepared".to_string(),
+                ));
             }
             Ok(())
         });
@@ -1911,7 +1913,9 @@ mod tests {
 
         let _ = commit_plan_with_hook(&state, &plan, |point| {
             if point == CommitCrashPoint::TempWrite(0) {
-                return Err(ApplyError::FaultInjected("crash after temp write".to_string()));
+                return Err(ApplyError::FaultInjected(
+                    "crash after temp write".to_string(),
+                ));
             }
             Ok(())
         });
@@ -1951,7 +1955,9 @@ mod tests {
 
         let _ = commit_plan_with_hook(&state, &plan, |point| {
             if point == CommitCrashPoint::Rename(0) {
-                return Err(ApplyError::FaultInjected("crash after first rename".to_string()));
+                return Err(ApplyError::FaultInjected(
+                    "crash after first rename".to_string(),
+                ));
             }
             Ok(())
         });
@@ -1999,7 +2005,9 @@ mod tests {
 
         let _ = commit_plan_with_hook(&state, &plan, |point| {
             if point == CommitCrashPoint::Rename(1) {
-                return Err(ApplyError::FaultInjected("crash after all renames".to_string()));
+                return Err(ApplyError::FaultInjected(
+                    "crash after all renames".to_string(),
+                ));
             }
             Ok(())
         });
@@ -2036,7 +2044,9 @@ mod tests {
 
         let _ = commit_plan_with_hook(&state, &plan, |point| {
             if point == CommitCrashPoint::ReadBack {
-                return Err(ApplyError::FaultInjected("crash after read back".to_string()));
+                return Err(ApplyError::FaultInjected(
+                    "crash after read back".to_string(),
+                ));
             }
             Ok(())
         });
@@ -2079,7 +2089,9 @@ mod tests {
 
         let res = commit_plan_with_hook(&state, &plan, |point| {
             if point == CommitCrashPoint::TempWrite(1) {
-                return Err(ApplyError::FaultInjected("crash after second temp write".to_string()));
+                return Err(ApplyError::FaultInjected(
+                    "crash after second temp write".to_string(),
+                ));
             }
             Ok(())
         });
@@ -2182,7 +2194,9 @@ mod tests {
         // Crash after both temp files are written
         let res = commit_plan_with_hook(&state, &plan, |point| {
             if point == CommitCrashPoint::TempWrite(1) {
-                return Err(ApplyError::FaultInjected("crash after temp writes".to_string()));
+                return Err(ApplyError::FaultInjected(
+                    "crash after temp writes".to_string(),
+                ));
             }
             Ok(())
         });
@@ -2247,12 +2261,17 @@ mod tests {
         let state = init_project_state(&state_dir, &project_dir).unwrap();
         let plan = make_test_plan(
             "crash-conflict",
-            vec![("a.rs", "orig a\n", "new a\n"), ("b.rs", "orig b\n", "new b\n")],
+            vec![
+                ("a.rs", "orig a\n", "new a\n"),
+                ("b.rs", "orig b\n", "new b\n"),
+            ],
         );
 
         let _ = commit_plan_with_hook(&state, &plan, |point| {
             if point == CommitCrashPoint::Rename(0) {
-                return Err(ApplyError::FaultInjected("crash after first rename".to_string()));
+                return Err(ApplyError::FaultInjected(
+                    "crash after first rename".to_string(),
+                ));
             }
             Ok(())
         });
@@ -2337,12 +2356,17 @@ mod tests {
         let state = init_project_state(&state_dir, &project_dir).unwrap();
         let plan = make_test_plan(
             "crash-conflict-restore-fail",
-            vec![("a.rs", "orig a\n", "new a\n"), ("b.rs", "orig b\n", "new b\n")],
+            vec![
+                ("a.rs", "orig a\n", "new a\n"),
+                ("b.rs", "orig b\n", "new b\n"),
+            ],
         );
 
         let _ = commit_plan_with_hook(&state, &plan, |point| {
             if point == CommitCrashPoint::Rename(0) {
-                return Err(ApplyError::FaultInjected("crash after first rename".to_string()));
+                return Err(ApplyError::FaultInjected(
+                    "crash after first rename".to_string(),
+                ));
             }
             Ok(())
         });
@@ -2351,10 +2375,7 @@ mod tests {
         fs::write(&file2, alien_content).unwrap();
 
         // Force restoration of a.rs to fail when opening its temporary file.
-        let restore_temp = project_dir.join(format!(
-            ".restore.a.rs.{}.tmp",
-            std::process::id()
-        ));
+        let restore_temp = project_dir.join(format!(".restore.a.rs.{}.tmp", std::process::id()));
         fs::create_dir(&restore_temp).unwrap();
 
         let fresh_state = init_project_state(&state_dir, &project_dir).unwrap();
@@ -2368,10 +2389,8 @@ mod tests {
         assert_eq!(fs::read_to_string(&file1).unwrap(), "new a\n");
         assert_eq!(fs::read_to_string(&file2).unwrap(), alien_content);
 
-        let journal = read_journal(
-            &fresh_state.dir.join("crash-conflict-restore-fail.journal")
-        )
-        .unwrap();
+        let journal =
+            read_journal(&fresh_state.dir.join("crash-conflict-restore-fail.journal")).unwrap();
         assert_eq!(journal.state, JournalState::Prepared);
 
         let _ = fs::remove_dir_all(base);
@@ -2423,10 +2442,8 @@ mod tests {
 
     #[test]
     fn test_ordinary_rename_failure_rolls_back_earlier_renames() {
-        let base = std::env::temp_dir().join(format!(
-            "cvb-ordinary-rename-fail-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("cvb-ordinary-rename-fail-{}", std::process::id()));
         let state_dir = base.join("state");
         let project_dir = base.join("project");
 
@@ -2445,10 +2462,7 @@ mod tests {
         let state = init_project_state(&state_dir, &project_dir).unwrap();
         let plan = make_test_plan(
             "ordinary-rename-fail",
-            vec![
-                ("a.rs", orig_a, "new a\n"),
-                ("b.rs", orig_b, "new b\n"),
-            ],
+            vec![("a.rs", orig_a, "new a\n"), ("b.rs", orig_b, "new b\n")],
         );
 
         let res = commit_plan_with_hook(&state, &plan, |point| {
@@ -2480,10 +2494,9 @@ mod tests {
         assert_eq!(fs::read_to_string(&file_a).unwrap(), orig_a);
         assert_eq!(fs::read_to_string(&file_b).unwrap(), orig_b);
 
-        let journal = crate::commit::journal::read_journal(
-            &state.dir.join("ordinary-rename-fail.journal"),
-        )
-        .unwrap();
+        let journal =
+            crate::commit::journal::read_journal(&state.dir.join("ordinary-rename-fail.journal"))
+                .unwrap();
         assert_eq!(journal.state, JournalState::RolledBack);
 
         let _ = fs::remove_dir_all(base);
@@ -2491,10 +2504,8 @@ mod tests {
 
     #[test]
     fn test_ordinary_rename_failure_reports_restore_failure() {
-        let base = std::env::temp_dir().join(format!(
-            "cvb-ordinary-restore-fail-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("cvb-ordinary-restore-fail-{}", std::process::id()));
         let state_dir = base.join("state");
         let project_dir = base.join("project");
 
@@ -2513,18 +2524,14 @@ mod tests {
         let state = init_project_state(&state_dir, &project_dir).unwrap();
         let plan = make_test_plan(
             "ordinary-restore-fail",
-            vec![
-                ("a.rs", orig_a, "new a\n"),
-                ("b.rs", orig_b, "new b\n"),
-            ],
+            vec![("a.rs", orig_a, "new a\n"), ("b.rs", orig_b, "new b\n")],
         );
 
         let res = commit_plan_with_hook(&state, &plan, |point| {
             if point == CommitCrashPoint::BeforeRename(1) {
-                fs::create_dir(project_dir.join(format!(
-                    ".restore.a.rs.{}.tmp",
-                    std::process::id()
-                )))
+                fs::create_dir(
+                    project_dir.join(format!(".restore.a.rs.{}.tmp", std::process::id())),
+                )
                 .unwrap();
                 return Err(ApplyError::Io {
                     path: Some("b.rs".to_string()),
@@ -2555,18 +2562,15 @@ mod tests {
                     );
                 }
             }
-            other => panic!(
-                "expected CommitFailed after restoration failure, got: {other:?}"
-            ),
+            other => panic!("expected CommitFailed after restoration failure, got: {other:?}"),
         }
 
         assert_eq!(fs::read_to_string(&file_a).unwrap(), "new a\n");
         assert_eq!(fs::read_to_string(&file_b).unwrap(), orig_b);
 
-        let journal = crate::commit::journal::read_journal(
-            &state.dir.join("ordinary-restore-fail.journal"),
-        )
-        .unwrap();
+        let journal =
+            crate::commit::journal::read_journal(&state.dir.join("ordinary-restore-fail.journal"))
+                .unwrap();
         assert_eq!(journal.state, JournalState::Prepared);
         assert_eq!(journal.files.len(), 2);
         assert_eq!(journal.files[0].original_bytes, orig_a.as_bytes());
@@ -2577,10 +2581,8 @@ mod tests {
 
     #[test]
     fn test_concurrency_file_modified_before_rename_rolls_back_earlier_renames() {
-        let base = std::env::temp_dir().join(format!(
-            "cvb-concurrency-rollback-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("cvb-concurrency-rollback-{}", std::process::id()));
         let state_dir = base.join("state");
         let project_dir = base.join("project");
 
@@ -2599,7 +2601,10 @@ mod tests {
         let state = init_project_state(&state_dir, &project_dir).unwrap();
         let plan = make_test_plan(
             "rollback-per-rename",
-            vec![("a.txt", orig1, "first new\n"), ("b.txt", orig2, "second new\n")],
+            vec![
+                ("a.txt", orig1, "first new\n"),
+                ("b.txt", orig2, "second new\n"),
+            ],
         );
 
         let f2_clone = file2.clone();
@@ -2859,37 +2864,25 @@ mod tests {
     #[test]
     fn test_apply_error_exit_status_mapping() {
         let lock_err = ApplyError::Lock(LockError::Locked);
-        assert_eq!(
-            lock_err.exit_status(),
-            ExitStatus::RejectedBeforeCommit
-        );
+        assert_eq!(lock_err.exit_status(), ExitStatus::RejectedBeforeCommit);
 
         let recover_err = ApplyError::Recover {
             journal_path: PathBuf::from("/tmp/x"),
             id: "tx-1".to_string(),
         };
-        assert_eq!(
-            recover_err.exit_status(),
-            ExitStatus::RejectedBeforeCommit
-        );
+        assert_eq!(recover_err.exit_status(), ExitStatus::RejectedBeforeCommit);
 
         let replay_err = ApplyError::Replay {
             id: "tx-2".to_string(),
         };
-        assert_eq!(
-            replay_err.exit_status(),
-            ExitStatus::RejectedBeforeCommit
-        );
+        assert_eq!(replay_err.exit_status(), ExitStatus::RejectedBeforeCommit);
 
         let stale_err = ApplyError::Stale {
             path: "f.rs".to_string(),
             expected_digest: "a".to_string(),
             actual_digest: "b".to_string(),
         };
-        assert_eq!(
-            stale_err.exit_status(),
-            ExitStatus::RejectedBeforeCommit
-        );
+        assert_eq!(stale_err.exit_status(), ExitStatus::RejectedBeforeCommit);
 
         let fail_err = ApplyError::CommitFailed(CommitFailureReport {
             message: "I/O error".to_string(),
@@ -3038,7 +3031,10 @@ mod tests {
         let plan = make_change_plan("add-deep", vec![("a/b/c.txt", None, Some("deep\n"))]);
         commit_plan(&state, &plan).unwrap();
 
-        assert_eq!(fs::read_to_string(project_dir.join("a/b/c.txt")).unwrap(), "deep\n");
+        assert_eq!(
+            fs::read_to_string(project_dir.join("a/b/c.txt")).unwrap(),
+            "deep\n"
+        );
         assert!(has_no_temp_files(&project_dir));
 
         let _ = fs::remove_dir_all(base);
@@ -3054,13 +3050,20 @@ mod tests {
         let err = commit_plan(&state, &plan).unwrap_err();
 
         match err {
-            ApplyError::Stale { path, expected_digest, .. } => {
+            ApplyError::Stale {
+                path,
+                expected_digest,
+                ..
+            } => {
                 assert_eq!(path, "x.txt");
                 assert_eq!(expected_digest, ABSENT_DIGEST);
             }
             other => panic!("expected Stale, got {other:?}"),
         }
-        assert_eq!(fs::read_to_string(project_dir.join("x.txt")).unwrap(), "mine\n");
+        assert_eq!(
+            fs::read_to_string(project_dir.join("x.txt")).unwrap(),
+            "mine\n"
+        );
         assert!(list_project_journals(&state.dir).unwrap().is_empty());
 
         let _ = fs::remove_dir_all(base);
@@ -3115,7 +3118,10 @@ mod tests {
         let err = commit_plan(&state, &plan).unwrap_err();
 
         assert!(err.to_string().contains("not a plain directory"), "{err}");
-        assert_eq!(fs::read_to_string(project_dir.join("a")).unwrap(), "plain file\n");
+        assert_eq!(
+            fs::read_to_string(project_dir.join("a")).unwrap(),
+            "plain file\n"
+        );
 
         let _ = fs::remove_dir_all(base);
     }
@@ -3191,7 +3197,10 @@ mod tests {
             0o750,
             "a deleted file must come back with its original mode"
         );
-        assert_eq!(fs::read_to_string(project_dir.join("keep.txt")).unwrap(), "a\n");
+        assert_eq!(
+            fs::read_to_string(project_dir.join("keep.txt")).unwrap(),
+            "a\n"
+        );
         assert!(has_no_temp_files(&project_dir));
 
         let _ = fs::remove_dir_all(base);
@@ -3230,7 +3239,10 @@ mod tests {
             fs::read_to_string(project_dir.join("new/sub/added.txt")).unwrap(),
             "added\n"
         );
-        assert_eq!(fs::read_to_string(project_dir.join("u.txt")).unwrap(), "u-new\n");
+        assert_eq!(
+            fs::read_to_string(project_dir.join("u.txt")).unwrap(),
+            "u-new\n"
+        );
         assert!(!project_dir.join("d.txt").exists());
         assert!(has_no_temp_files(&project_dir));
 
@@ -3254,9 +3266,18 @@ mod tests {
         });
 
         assert!(matches!(result, Err(ApplyError::CommitFailed(_))));
-        assert!(!project_dir.join("new").exists(), "created directories are removed");
-        assert_eq!(fs::read_to_string(project_dir.join("u.txt")).unwrap(), "u-old\n");
-        assert_eq!(fs::read_to_string(project_dir.join("d.txt")).unwrap(), "d-old\n");
+        assert!(
+            !project_dir.join("new").exists(),
+            "created directories are removed"
+        );
+        assert_eq!(
+            fs::read_to_string(project_dir.join("u.txt")).unwrap(),
+            "u-old\n"
+        );
+        assert_eq!(
+            fs::read_to_string(project_dir.join("d.txt")).unwrap(),
+            "d-old\n"
+        );
         assert!(has_no_temp_files(&project_dir));
 
         let _ = fs::remove_dir_all(base);
@@ -3286,7 +3307,10 @@ mod tests {
         });
 
         assert!(matches!(result, Err(ApplyError::CommitFailed(_))));
-        assert!(names_in(&project_dir).is_empty(), "the shared directory is gone too");
+        assert!(
+            names_in(&project_dir).is_empty(),
+            "the shared directory is gone too"
+        );
 
         // The same plan succeeds when nothing fails.
         let plan = make_change_plan(
@@ -3297,7 +3321,10 @@ mod tests {
             ],
         );
         commit_plan(&state, &plan).unwrap();
-        assert_eq!(names_in(&project_dir.join("shared")), vec!["a.txt", "b.txt"]);
+        assert_eq!(
+            names_in(&project_dir.join("shared")),
+            vec!["a.txt", "b.txt"]
+        );
 
         let _ = fs::remove_dir_all(base);
     }
@@ -3320,7 +3347,10 @@ mod tests {
         let _ = fs::remove_dir_all(base);
 
         assert!(points.contains(&CommitCrashPoint::DirectoriesCreated));
-        assert!(points.len() >= 10, "unexpectedly short step list: {points:?}");
+        assert!(
+            points.len() >= 10,
+            "unexpectedly short step list: {points:?}"
+        );
 
         for (crash_at, crash_point) in points.iter().enumerate() {
             let name = format!("matrix-{crash_at}");
@@ -3403,7 +3433,10 @@ mod tests {
             }
             other => panic!("expected a conflict, got {other:?}"),
         }
-        assert_eq!(fs::read_to_string(project_dir.join("x.txt")).unwrap(), "theirs\n");
+        assert_eq!(
+            fs::read_to_string(project_dir.join("x.txt")).unwrap(),
+            "theirs\n"
+        );
 
         let _ = fs::remove_dir_all(base);
     }
@@ -3456,7 +3489,10 @@ mod tests {
 
         let state = init_project_state(&state_dir, &project_dir).unwrap();
         let plan = make_change_plan("nothing", vec![("x.txt", None, None)]);
-        assert!(matches!(commit_plan(&state, &plan), Err(ApplyError::Io { .. })));
+        assert!(matches!(
+            commit_plan(&state, &plan),
+            Err(ApplyError::Io { .. })
+        ));
 
         let _ = fs::remove_dir_all(base);
     }
@@ -3477,7 +3513,10 @@ mod tests {
         let err = commit_plan(&state, &plan).unwrap_err();
 
         assert!(err.to_string().contains("more than once"), "{err}");
-        assert_eq!(fs::read_to_string(project_dir.join("same.txt")).unwrap(), "x\n");
+        assert_eq!(
+            fs::read_to_string(project_dir.join("same.txt")).unwrap(),
+            "x\n"
+        );
 
         let _ = fs::remove_dir_all(base);
     }
@@ -3485,7 +3524,11 @@ mod tests {
     /// Recovery classifies a file before it restores it; these two tests call the
     /// restore helpers directly to pin their own guard against the file changing
     /// in between.
-    fn journal_entry_for(path: &str, original: Option<&str>, planned: Option<&str>) -> JournalFileEntry {
+    fn journal_entry_for(
+        path: &str,
+        original: Option<&str>,
+        planned: Option<&str>,
+    ) -> JournalFileEntry {
         let digest = |text: Option<&str>| match text {
             Some(text) => sha256_hex(text.as_bytes()),
             None => ABSENT_DIGEST.to_string(),
@@ -3510,7 +3553,10 @@ mod tests {
             remove_added_file(&state, &entry),
             Err(ApplyError::Stale { .. })
         ));
-        assert_eq!(fs::read_to_string(project_dir.join("x.txt")).unwrap(), "theirs\n");
+        assert_eq!(
+            fs::read_to_string(project_dir.join("x.txt")).unwrap(),
+            "theirs\n"
+        );
 
         // Our content: removed. Already gone: fine.
         fs::write(project_dir.join("x.txt"), "ours\n").unwrap();
@@ -3526,7 +3572,10 @@ mod tests {
         let (base, state_dir, project_dir) = fresh_project("recreate-guard");
         let state = init_project_state(&state_dir, &project_dir).unwrap();
         let entry = journal_entry_for("gone.txt", Some("original\n"), None);
-        let ext = EntryExt { mode: 0o640, created_dirs: Vec::new() };
+        let ext = EntryExt {
+            mode: 0o640,
+            created_dirs: Vec::new(),
+        };
 
         // A different file took the name: untouched, reported as stale.
         fs::write(project_dir.join("gone.txt"), "someone else's\n").unwrap();
@@ -3546,7 +3595,10 @@ mod tests {
         // Truly missing: recreated with the original bytes and no temp file left.
         fs::remove_file(project_dir.join("gone.txt")).unwrap();
         recreate_deleted_file(&state, &entry, &ext).unwrap();
-        assert_eq!(fs::read_to_string(project_dir.join("gone.txt")).unwrap(), "original\n");
+        assert_eq!(
+            fs::read_to_string(project_dir.join("gone.txt")).unwrap(),
+            "original\n"
+        );
         assert!(has_no_temp_files(&project_dir));
 
         let _ = fs::remove_dir_all(base);
@@ -3561,7 +3613,10 @@ mod tests {
         let state = init_project_state(&state_dir, &project_dir).unwrap();
         let plan = make_change_plan(
             "add-modes",
-            vec![("tool.sh", None, Some("#!/bin/sh\n")), ("plain.txt", None, Some("x\n"))],
+            vec![
+                ("tool.sh", None, Some("#!/bin/sh\n")),
+                ("plain.txt", None, Some("x\n")),
+            ],
         );
         let mut modes = HashMap::new();
         modes.insert("tool.sh".to_string(), 0o775);
@@ -3569,7 +3624,11 @@ mod tests {
         apply_plan_with_modes(&state, &plan, &modes).unwrap();
 
         let mode = |name: &str| {
-            fs::metadata(project_dir.join(name)).unwrap().permissions().mode() & 0o777
+            fs::metadata(project_dir.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
         };
         assert_eq!(mode("tool.sh"), 0o775);
         // Not named: the default 0o666 filtered by the umask, never executable.

@@ -65,7 +65,10 @@ impl Hunk {
     }
 
     pub(crate) fn old_texts(&self) -> Vec<String> {
-        self.old_side().into_iter().map(|(_, t)| t.to_string()).collect()
+        self.old_side()
+            .into_iter()
+            .map(|(_, t)| t.to_string())
+            .collect()
     }
 }
 
@@ -100,7 +103,10 @@ fn read_envelope(lines: &[&str]) -> Vec<FilePatch> {
             continue;
         }
         if let Some(path) = line.strip_prefix(UPDATE) {
-            files.push(FilePatch { path: path.to_string(), hunks: Vec::new() });
+            files.push(FilePatch {
+                path: path.to_string(),
+                hunks: Vec::new(),
+            });
             open = true;
         } else if line.starts_with("*** ") && line != "*** End of File" {
             open = line.starts_with("*** Move to: ") && open;
@@ -145,7 +151,10 @@ fn read_envelope(lines: &[&str]) -> Vec<FilePatch> {
                 });
             }
             let hunk = hunks.last_mut().expect("a hunk is open");
-            hunk.lines.push(HunkLine { kind, text: text.to_string() });
+            hunk.lines.push(HunkLine {
+                kind,
+                text: text.to_string(),
+            });
             hunk.body.end = index + 1;
         }
     }
@@ -211,7 +220,10 @@ fn read_diff(lines: &[&str]) -> Vec<FilePatch> {
                 } else {
                     break;
                 };
-                hunk_lines.push(HunkLine { kind, text: text.to_string() });
+                hunk_lines.push(HunkLine {
+                    kind,
+                    text: text.to_string(),
+                });
                 index += 1;
             }
             let hunk = Hunk {
@@ -228,7 +240,10 @@ fn read_diff(lines: &[&str]) -> Vec<FilePatch> {
             if !meta {
                 match files.last_mut() {
                     Some(file) if file.path == path => file.hunks.push(hunk),
-                    _ => files.push(FilePatch { path, hunks: vec![hunk] }),
+                    _ => files.push(FilePatch {
+                        path,
+                        hunks: vec![hunk],
+                    }),
                 }
             }
             continue;
@@ -274,7 +289,13 @@ mod tests {
         assert_eq!(files[0].hunks[1].hint, None);
         assert_eq!(files[0].hunks[1].body, 7..9);
         assert_eq!(files[1].path, "c");
-        assert_eq!(files[1].hunks[0].lines, vec![HunkLine { kind: LineKind::Remove, text: "k".into() }]);
+        assert_eq!(
+            files[1].hunks[0].lines,
+            vec![HunkLine {
+                kind: LineKind::Remove,
+                text: "k".into()
+            }]
+        );
     }
 
     #[test]
@@ -289,7 +310,9 @@ mod tests {
 
     #[test]
     fn end_of_file_marker_keeps_the_next_section_out_of_the_hunk() {
-        let text = envelope("*** Update File: a\n@@\n x\n-y\n*** End of File\n*** Update File: b\n@@\n k\n-m\n");
+        let text = envelope(
+            "*** Update File: a\n@@\n x\n-y\n*** End of File\n*** Update File: b\n@@\n k\n-m\n",
+        );
         let files = read(&text, Format::ApplyPatch);
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].hunks[0].lines.len(), 2);
@@ -342,7 +365,11 @@ mod tests {
     #[test]
     fn a_diff_is_read_by_the_header_counts() {
         let files = read(DIFF, Format::GitDiff);
-        assert_eq!(files.len(), 1, "a new file has no old side to match: {files:?}");
+        assert_eq!(
+            files.len(),
+            1,
+            "a new file has no old side to match: {files:?}"
+        );
         assert_eq!(files[0].path, "f.txt");
         let hunks = &files[0].hunks;
         assert_eq!(hunks.len(), 2);
@@ -366,7 +393,11 @@ mod tests {
 
     #[test]
     fn matching_uses_the_tolerance_of_the_tools() {
-        let hunk = &read(&envelope("*** Update File: a\n@@\n x\n-y\n"), Format::ApplyPatch)[0].hunks[0];
+        let hunk = &read(
+            &envelope("*** Update File: a\n@@\n x\n-y\n"),
+            Format::ApplyPatch,
+        )[0]
+        .hunks[0];
         assert!(matches(hunk, &["p", "x", "y", "q"]));
         assert!(matches(hunk, &["p", "x  ", "  y", "q"]));
         assert!(!matches(hunk, &["p", "x", "yy", "q"]));
@@ -375,7 +406,11 @@ mod tests {
 
     #[test]
     fn old_side_leaves_out_added_lines() {
-        let hunk = &read(&envelope("*** Update File: a\n@@\n x\n+n\n-y\n"), Format::ApplyPatch)[0].hunks[0];
+        let hunk = &read(
+            &envelope("*** Update File: a\n@@\n x\n+n\n-y\n"),
+            Format::ApplyPatch,
+        )[0]
+        .hunks[0];
         assert_eq!(hunk.old_texts(), vec!["x".to_string(), "y".to_string()]);
         assert_eq!(
             hunk.old_side().iter().map(|(k, _)| *k).collect::<Vec<_>>(),

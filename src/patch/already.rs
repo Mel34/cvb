@@ -101,7 +101,9 @@ pub(crate) fn note(
     let mut lines = Vec::new();
     let (mut total, mut present) = (0usize, 0usize);
     for (path, hunks) in read_hunks(patch) {
-        let Some(text) = originals.get(&path) else { continue };
+        let Some(text) = originals.get(&path) else {
+            continue;
+        };
         let file: Vec<&str> = text.lines().collect();
         let here = hunks.iter().filter(|h| already_present(h, &file)).count();
         total += hunks.len();
@@ -132,7 +134,10 @@ mod tests {
     use super::*;
 
     fn files(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect()
+        pairs
+            .iter()
+            .map(|(p, t)| (p.to_string(), t.to_string()))
+            .collect()
     }
 
     fn patch(body: &str) -> String {
@@ -157,7 +162,10 @@ mod tests {
             )],
         )
         .expect("note");
-        assert!(text.starts_with("Note: every hunk of this patch appears to be already present"), "{text}");
+        assert!(
+            text.starts_with("Note: every hunk of this patch appears to be already present"),
+            "{text}"
+        );
         assert!(text.contains("  /r/ops.zig (1 of 1 hunks)"), "{text}");
         assert!(text.ends_with('\n'));
     }
@@ -180,7 +188,10 @@ mod tests {
 
     #[test]
     fn a_file_that_has_neither_side_gets_no_note() {
-        assert_eq!(note_for(REDIWM, &[("ops.zig", "something else entirely\n")]), None);
+        assert_eq!(
+            note_for(REDIWM, &[("ops.zig", "something else entirely\n")]),
+            None
+        );
     }
 
     #[test]
@@ -188,14 +199,18 @@ mod tests {
         let body = "*** Update File: a.txt\n@@\n ctx1\n+added one\n ctx2\n@@\n ctx3\n-gone\n+added two\n ctx4\n";
         let a = "ctx1\nadded one\nctx2\nctx3\ngone\nctx4\n";
         let text = note_for(body, &[("a.txt", a)]).expect("note");
-        assert!(text.starts_with("Note: some hunks of this patch appear to be already present"), "{text}");
+        assert!(
+            text.starts_with("Note: some hunks of this patch appear to be already present"),
+            "{text}"
+        );
         assert!(text.contains("  /r/a.txt: 1 of 2 hunks"), "{text}");
     }
 
     #[test]
     fn several_files_are_listed_and_unrelated_ones_left_out() {
         let body = "*** Update File: a.txt\n@@\n k\n+new a\n m\n*** Update File: b.txt\n@@\n k\n+new b\n m\n";
-        let text = note_for(body, &[("a.txt", "k\nnew a\nm\n"), ("b.txt", "k\nm\n")]).expect("note");
+        let text =
+            note_for(body, &[("a.txt", "k\nnew a\nm\n"), ("b.txt", "k\nm\n")]).expect("note");
         assert!(text.starts_with("Note: some hunks"), "{text}");
         assert!(text.contains("/r/a.txt (1 of 1 hunks)"), "{text}");
         assert!(!text.contains("b.txt"), "{text}");
@@ -225,7 +240,14 @@ mod tests {
     #[test]
     fn crlf_files_and_crlf_patches_match() {
         let body = "*** Update File: a.txt\r\n@@\r\n k\r\n+new\r\n m\r\n";
-        assert!(note(&patch(body), &files(&[("a.txt", "k\r\nnew\r\nm\r\n")]), Path::new("/r")).is_some());
+        assert!(
+            note(
+                &patch(body),
+                &files(&[("a.txt", "k\r\nnew\r\nm\r\n")]),
+                Path::new("/r")
+            )
+            .is_some()
+        );
     }
 
     #[test]
@@ -237,8 +259,15 @@ mod tests {
     #[test]
     fn add_and_delete_sections_are_ignored() {
         let body = "*** Add File: n.txt\n+k\n+new\n*** Delete File: d.txt\n*** Update File: a.txt\n@@\n k\n+new\n m\n";
-        let text = note_for(body, &[("a.txt", "k\nnew\nm\n"), ("n.txt", "k\nnew\n"), ("d.txt", "k\nnew\n")])
-            .expect("note");
+        let text = note_for(
+            body,
+            &[
+                ("a.txt", "k\nnew\nm\n"),
+                ("n.txt", "k\nnew\n"),
+                ("d.txt", "k\nnew\n"),
+            ],
+        )
+        .expect("note");
         assert!(!text.contains("n.txt") && !text.contains("d.txt"), "{text}");
     }
 

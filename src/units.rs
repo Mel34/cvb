@@ -34,11 +34,23 @@ pub(crate) struct Lang {
 }
 
 const fn unit(kind: &'static str, label: &'static str) -> Unit {
-    Unit { kind, label, needs_child: &[] }
+    Unit {
+        kind,
+        label,
+        needs_child: &[],
+    }
 }
 
-const fn unit_with(kind: &'static str, label: &'static str, needs_child: &'static [&'static str]) -> Unit {
-    Unit { kind, label, needs_child }
+const fn unit_with(
+    kind: &'static str,
+    label: &'static str,
+    needs_child: &'static [&'static str],
+) -> Unit {
+    Unit {
+        kind,
+        label,
+        needs_child,
+    }
 }
 
 const CALLS_FUNCTION: &[(&str, &str)] = &[("call_expression", "function")];
@@ -54,7 +66,12 @@ static ZIG: Lang = Lang {
         unit_with(
             "variable_declaration",
             "Zig type",
-            &["struct_declaration", "enum_declaration", "union_declaration", "opaque_declaration"],
+            &[
+                "struct_declaration",
+                "enum_declaration",
+                "union_declaration",
+                "opaque_declaration",
+            ],
         ),
     ],
     wrappers: &[],
@@ -110,10 +127,18 @@ static JAVASCRIPT: Lang = Lang {
         unit("function_declaration", "JavaScript function"),
         unit("generator_function_declaration", "JavaScript function"),
         unit("method_definition", "JavaScript function"),
-        unit_with("variable_declarator", "JavaScript function", FUNCTION_VALUES),
+        unit_with(
+            "variable_declarator",
+            "JavaScript function",
+            FUNCTION_VALUES,
+        ),
         unit("class_declaration", "JavaScript class"),
     ],
-    wrappers: &["export_statement", "lexical_declaration", "variable_declaration"],
+    wrappers: &[
+        "export_statement",
+        "lexical_declaration",
+        "variable_declaration",
+    ],
     calls: CALLS_FUNCTION,
 };
 
@@ -121,7 +146,11 @@ const TYPESCRIPT_UNITS: &[Unit] = &[
     unit("function_declaration", "TypeScript function"),
     unit("generator_function_declaration", "TypeScript function"),
     unit("method_definition", "TypeScript function"),
-    unit_with("variable_declarator", "TypeScript function", FUNCTION_VALUES),
+    unit_with(
+        "variable_declarator",
+        "TypeScript function",
+        FUNCTION_VALUES,
+    ),
     unit("class_declaration", "TypeScript class"),
     unit("abstract_class_declaration", "TypeScript class"),
     unit("interface_declaration", "TypeScript type"),
@@ -129,7 +158,11 @@ const TYPESCRIPT_UNITS: &[Unit] = &[
     unit("enum_declaration", "TypeScript type"),
 ];
 
-const TYPESCRIPT_WRAPPERS: &[&str] = &["export_statement", "lexical_declaration", "variable_declaration"];
+const TYPESCRIPT_WRAPPERS: &[&str] = &[
+    "export_statement",
+    "lexical_declaration",
+    "variable_declaration",
+];
 
 static TYPESCRIPT: Lang = Lang {
     extensions: &["ts", "mts", "cts"],
@@ -289,7 +322,10 @@ fn unit_name(node: Node, source: &[u8]) -> Option<String> {
         }
         match current.child_by_field_name("declarator") {
             Some(next)
-                if matches!(next.kind(), "identifier" | "field_identifier" | "qualified_identifier") =>
+                if matches!(
+                    next.kind(),
+                    "identifier" | "field_identifier" | "qualified_identifier"
+                ) =>
             {
                 return next.utf8_text(source).ok().map(str::to_string);
             }
@@ -308,8 +344,12 @@ fn callee_name<'s>(node: Node, source: &'s [u8]) -> Option<(&'s str, bool)> {
             let word = node.named_child(0).filter(|child| child.kind() == "word")?;
             Some((word.utf8_text(source).ok()?, false))
         }
-        "member_expression" | "attribute" | "selector_expression" | "field_expression"
-        | "dot_index_expression" | "method_index_expression" => {
+        "member_expression"
+        | "attribute"
+        | "selector_expression"
+        | "field_expression"
+        | "dot_index_expression"
+        | "method_index_expression" => {
             let field = ["property", "attribute", "field", "member", "method"]
                 .iter()
                 .find_map(|name| node.child_by_field_name(name))?;
@@ -366,7 +406,11 @@ pub(crate) fn outline(lang: &Lang, source: &str) -> Option<Outline> {
     parser.set_language(&(lang.language)()).ok()?;
     let tree = parser.parse(source, None)?;
     let root = tree.root_node();
-    let mut out = Outline { definitions: Vec::new(), calls: Vec::new(), has_errors: root.has_error() };
+    let mut out = Outline {
+        definitions: Vec::new(),
+        calls: Vec::new(),
+        has_errors: root.has_error(),
+    };
     outline_node(lang, root, source.as_bytes(), None, &mut out);
     Some(out)
 }
@@ -397,7 +441,12 @@ fn outline_node(
         {
             let outer = outer_node(lang, node);
             let range = (outer.start_position().row + 1, outer.end_position().row + 1);
-            out.definitions.push(Definition { name, label: spec.label, start: range.0, end: range.1 });
+            out.definitions.push(Definition {
+                name,
+                label: spec.label,
+                start: range.0,
+                end: range.1,
+            });
             inner = Some(range);
         }
         if let Some((_, field)) = lang.calls.iter().find(|(kind, _)| *kind == node.kind())
@@ -405,7 +454,11 @@ fn outline_node(
             && let Some((name, mut member)) = callee_name(callee, source)
         {
             member |= node.child_by_field_name("object").is_some();
-            let receiver = if member { receiver_of(node, callee, source) } else { None };
+            let receiver = if member {
+                receiver_of(node, callee, source)
+            } else {
+                None
+            };
             out.calls.push(CallEdge {
                 name: name.to_string(),
                 line: node.start_position().row + 1,
@@ -495,7 +548,9 @@ fn collect(
     // the child of a wrapper is always looked at; anything else is skipped when
     // it does not hold the line.
     let holds = start <= hit_line && hit_line <= end;
-    let under_wrapper = node.parent().is_some_and(|p| lang.wrappers.contains(&p.kind()));
+    let under_wrapper = node
+        .parent()
+        .is_some_and(|p| lang.wrappers.contains(&p.kind()));
     if !holds && !under_wrapper {
         return;
     }
@@ -572,7 +627,8 @@ mod tests {
         assert_eq!(range("a.zig", ZIG_SRC, 1), Ok(((1, 1), "Line")));
     }
 
-    const PY_SRC: &str = "@dec\ndef f(x):\n    return x\n\nclass A:\n    y = 1\n    def m(self):\n        pass\n";
+    const PY_SRC: &str =
+        "@dec\ndef f(x):\n    return x\n\nclass A:\n    y = 1\n    def m(self):\n        pass\n";
 
     #[test]
     fn python_decorators_belong_to_the_function_and_methods_to_themselves() {
@@ -615,16 +671,34 @@ mod tests {
     #[test]
     fn javascript_functions_arrows_classes_and_methods() {
         // `export` belongs to the function.
-        assert_eq!(range("a.js", JS_SRC, 2), Ok(((1, 3), "JavaScript function")));
-        assert_eq!(range("a.js", JS_SRC, 1), Ok(((1, 3), "JavaScript function")));
+        assert_eq!(
+            range("a.js", JS_SRC, 2),
+            Ok(((1, 3), "JavaScript function"))
+        );
+        assert_eq!(
+            range("a.js", JS_SRC, 1),
+            Ok(((1, 3), "JavaScript function"))
+        );
         // A named arrow function is a function, with its `const`.
-        assert_eq!(range("a.js", JS_SRC, 5), Ok(((4, 6), "JavaScript function")));
-        assert_eq!(range("a.mjs", JS_SRC, 7), Ok(((7, 7), "JavaScript function")));
+        assert_eq!(
+            range("a.js", JS_SRC, 5),
+            Ok(((4, 6), "JavaScript function"))
+        );
+        assert_eq!(
+            range("a.mjs", JS_SRC, 7),
+            Ok(((7, 7), "JavaScript function"))
+        );
         // A method is its own unit, a field belongs to the class.
-        assert_eq!(range("a.jsx", JS_SRC, 11), Ok(((10, 12), "JavaScript function")));
+        assert_eq!(
+            range("a.jsx", JS_SRC, 11),
+            Ok(((10, 12), "JavaScript function"))
+        );
         assert_eq!(range("a.cjs", JS_SRC, 9), Ok(((8, 13), "JavaScript class")));
         assert_eq!(range("a.js", JS_SRC, 14), Ok(((14, 14), "Line")));
-        assert_eq!(range("a.js", JS_SRC, 15), Ok(((15, 15), "JavaScript function")));
+        assert_eq!(
+            range("a.js", JS_SRC, 15),
+            Ok(((15, 15), "JavaScript function"))
+        );
     }
 
     const TS_SRC: &str = "export interface I {\n  a: number;\n}\ntype T = { b: string };\nenum E { A, B }\nexport abstract class C {\n  abstract f(): void;\n  g(): number {\n    return 1;\n  }\n}\nexport const h = (x: number): number => x;\nfunction k<T>(t: T): T { return t; }\n";
@@ -634,15 +708,25 @@ mod tests {
         assert_eq!(range("a.ts", TS_SRC, 2), Ok(((1, 3), "TypeScript type")));
         assert_eq!(range("a.ts", TS_SRC, 4), Ok(((4, 4), "TypeScript type")));
         assert_eq!(range("a.mts", TS_SRC, 5), Ok(((5, 5), "TypeScript type")));
-        assert_eq!(range("a.cts", TS_SRC, 9), Ok(((8, 10), "TypeScript function")));
+        assert_eq!(
+            range("a.cts", TS_SRC, 9),
+            Ok(((8, 10), "TypeScript function"))
+        );
         assert_eq!(range("a.ts", TS_SRC, 7), Ok(((6, 11), "TypeScript class")));
-        assert_eq!(range("a.ts", TS_SRC, 12), Ok(((12, 12), "TypeScript function")));
-        assert_eq!(range("a.ts", TS_SRC, 13), Ok(((13, 13), "TypeScript function")));
+        assert_eq!(
+            range("a.ts", TS_SRC, 12),
+            Ok(((12, 12), "TypeScript function"))
+        );
+        assert_eq!(
+            range("a.ts", TS_SRC, 13),
+            Ok(((13, 13), "TypeScript function"))
+        );
     }
 
     #[test]
     fn tsx_reads_elements_that_plain_typescript_would_not() {
-        let src = "export function App() {\n  return <div>{1}</div>;\n}\nconst B = () => <b>x</b>;\n";
+        let src =
+            "export function App() {\n  return <div>{1}</div>;\n}\nconst B = () => <b>x</b>;\n";
         assert_eq!(range("a.tsx", src, 2), Ok(((1, 3), "TypeScript function")));
         assert_eq!(range("a.tsx", src, 4), Ok(((4, 4), "TypeScript function")));
     }
@@ -676,7 +760,8 @@ mod tests {
         assert_eq!(range("A.java", JAVA_SRC, 1), Ok(((1, 1), "Line")));
     }
 
-    const LUA_SRC: &str = "local M = {}\n\nfunction M.f(x)\n  return x\nend\n\nlocal function g()\nend\n\nreturn M\n";
+    const LUA_SRC: &str =
+        "local M = {}\n\nfunction M.f(x)\n  return x\nend\n\nlocal function g()\nend\n\nreturn M\n";
 
     #[test]
     fn lua_function_declarations() {
@@ -726,21 +811,30 @@ mod tests {
         let js = "function f() {\n  run();\n  a?.run();\n  const g = () => run();\n}\nclass K {\n  m() { return run(); }\n}\n";
         assert_eq!(
             sites("a.js", js, "run"),
-            vec![at(2, "f", false), at(3, "f", true), at(4, "g", false), at(7, "m", false)]
+            vec![
+                at(2, "f", false),
+                at(3, "f", true),
+                at(4, "g", false),
+                at(7, "m", false)
+            ]
         );
     }
 
     #[test]
     fn typescript_generic_calls_and_tsx() {
         let ts = "function f() {\n  run<number>(1);\n  a.run();\n}\n";
-        assert_eq!(sites("a.ts", ts, "run"), vec![at(2, "f", false), at(3, "f", true)]);
+        assert_eq!(
+            sites("a.ts", ts, "run"),
+            vec![at(2, "f", false), at(3, "f", true)]
+        );
         let tsx = "export function App() {\n  return <div>{run()}</div>;\n}\n";
         assert_eq!(sites("a.tsx", tsx, "run"), vec![at(2, "App", false)]);
     }
 
     #[test]
     fn go_calls_and_methods() {
-        let src = "package p\n\nfunc f() {\n\trun()\n\tpkg.run(1)\n}\n\nfunc (s S) m() {\n\trun()\n}\n";
+        let src =
+            "package p\n\nfunc f() {\n\trun()\n\tpkg.run(1)\n}\n\nfunc (s S) m() {\n\trun()\n}\n";
         assert_eq!(
             sites("a.go", src, "run"),
             vec![at(4, "f", false), at(5, "f", true), at(9, "m", false)]
@@ -764,7 +858,10 @@ mod tests {
             vec![at(2, "f", false), at(3, "f", true), at(4, "f", true)]
         );
         let zig = "pub fn m() void {\n    run();\n    a.run(1);\n}\n";
-        assert_eq!(sites("a.zig", zig, "run"), vec![at(2, "m", false), at(3, "m", true)]);
+        assert_eq!(
+            sites("a.zig", zig, "run"),
+            vec![at(2, "m", false), at(3, "m", true)]
+        );
         let sh = "f() {\n  run a b\n  x=$(run c)\n  runner\n}\nrun\n";
         assert_eq!(
             sites("a.sh", sh, "run"),
@@ -783,7 +880,12 @@ mod tests {
         let cpp = "int C::h() {\n  run();\n  ns::run();\n  run<int>(1);\n  a.run();\n}\n";
         assert_eq!(
             sites("a.cpp", cpp, "run"),
-            vec![at(2, "C::h", false), at(3, "C::h", false), at(4, "C::h", false), at(5, "C::h", true)]
+            vec![
+                at(2, "C::h", false),
+                at(3, "C::h", false),
+                at(4, "C::h", false),
+                at(5, "C::h", true)
+            ]
         );
     }
 
@@ -799,7 +901,12 @@ mod tests {
         let lang = callers_language_for("a.py").unwrap();
         let (found, broken) = callers(lang, src, "run").unwrap();
         assert!(broken);
-        assert!(found.iter().any(|site| site.line == 2 && site.enclosing.as_deref() == Some("good")), "{found:?}");
+        assert!(
+            found
+                .iter()
+                .any(|site| site.line == 2 && site.enclosing.as_deref() == Some("good")),
+            "{found:?}"
+        );
         let (_, broken) = callers(lang, "def f():\n    run()\n", "run").unwrap();
         assert!(!broken);
     }
@@ -818,7 +925,15 @@ mod tests {
         let calls: Vec<(&str, usize, bool, Option<&str>, Option<(usize, usize)>)> = outline
             .calls
             .iter()
-            .map(|c| (c.name.as_str(), c.line, c.member, c.receiver.as_deref(), c.within))
+            .map(|c| {
+                (
+                    c.name.as_str(),
+                    c.line,
+                    c.member,
+                    c.receiver.as_deref(),
+                    c.within,
+                )
+            })
             .collect();
         assert_eq!(
             calls,
@@ -833,10 +948,18 @@ mod tests {
 
     #[test]
     fn definitions_know_the_name_a_call_uses() {
-        let cpp = outline(callers_language_for("a.cpp").unwrap(), "int C::h() { return 1; }\n").unwrap();
+        let cpp = outline(
+            callers_language_for("a.cpp").unwrap(),
+            "int C::h() { return 1; }\n",
+        )
+        .unwrap();
         assert_eq!(cpp.definitions[0].name, "C::h");
         assert_eq!(cpp.definitions[0].bare_name(), "h");
-        let lua = outline(callers_language_for("a.lua").unwrap(), "function M.f()\nend\nfunction M:g()\nend\n").unwrap();
+        let lua = outline(
+            callers_language_for("a.lua").unwrap(),
+            "function M.f()\nend\nfunction M:g()\nend\n",
+        )
+        .unwrap();
         let bare: Vec<&str> = lua.definitions.iter().map(Definition::bare_name).collect();
         assert_eq!(bare, vec!["f", "g"]);
     }
@@ -865,6 +988,9 @@ mod tests {
 
     #[test]
     fn a_line_outside_every_unit_of_a_clean_file_is_a_line() {
-        assert_eq!(range("a.py", "import os\n\nX = 1\n", 3), Ok(((3, 3), "Line")));
+        assert_eq!(
+            range("a.py", "import os\n\nX = 1\n", 3),
+            Ok(((3, 3), "Line"))
+        );
     }
 }

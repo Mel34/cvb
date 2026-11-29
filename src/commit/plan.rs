@@ -82,7 +82,6 @@ pub(crate) fn detect_newline(contents: &str) -> Result<Newline, NewlineError> {
     }
 }
 
-
 /// Validates relative paths: rejects empty, backslashes, absolute paths,
 /// non-normal components (`.` / `..`), and `.git` components (case-insensitive).
 pub(crate) fn validate_relative_path(path: &str) -> Result<(), InvalidPath> {

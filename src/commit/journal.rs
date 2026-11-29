@@ -147,8 +147,7 @@ fn write_project_meta(
     use std::io::Write;
     file.write_all(content.as_bytes())
         .map_err(|e| StateError::Io(e.to_string()))?;
-    file.sync_all()
-        .map_err(|e| StateError::Io(e.to_string()))?;
+    file.sync_all().map_err(|e| StateError::Io(e.to_string()))?;
     drop(file);
 
     fs::rename(&temp_path, meta_path).map_err(|e| StateError::Io(e.to_string()))?;
@@ -302,7 +301,10 @@ impl std::fmt::Display for JournalError {
                 write!(f, "CVB: invalid UTF-8 in journal field '{field}'")
             }
             JournalError::TamperedPath(path) => {
-                write!(f, "CVB: refused journal containing invalid or tampered relative path: '{path}'")
+                write!(
+                    f,
+                    "CVB: refused journal containing invalid or tampered relative path: '{path}'"
+                )
             }
             JournalError::IdentityMismatch {
                 journal_root,
@@ -425,16 +427,19 @@ pub(crate) fn decode_journal_with_ext(data: &[u8]) -> Result<(Journal, JournalEx
     }
 
     let mut cursor = EXT_MAGIC.len();
-    let take = |cursor: &mut usize, len: usize, desc: &'static str| -> Result<&[u8], JournalError> {
-        if *cursor + len > rest.len() {
-            return Err(JournalError::Truncated(desc.to_string()));
-        }
-        let slice = &rest[*cursor..*cursor + len];
-        *cursor += len;
-        Ok(slice)
-    };
+    let take =
+        |cursor: &mut usize, len: usize, desc: &'static str| -> Result<&[u8], JournalError> {
+            if *cursor + len > rest.len() {
+                return Err(JournalError::Truncated(desc.to_string()));
+            }
+            let slice = &rest[*cursor..*cursor + len];
+            *cursor += len;
+            Ok(slice)
+        };
     let read_u32 = |cursor: &mut usize, desc: &'static str| -> Result<u32, JournalError> {
-        Ok(u32::from_le_bytes(take(cursor, 4, desc)?.try_into().unwrap()))
+        Ok(u32::from_le_bytes(
+            take(cursor, 4, desc)?.try_into().unwrap(),
+        ))
     };
 
     let count = read_u32(&mut cursor, "extension entry count")? as usize;
@@ -469,14 +474,15 @@ pub(crate) fn decode_journal_with_ext(data: &[u8]) -> Result<(Journal, JournalEx
 fn decode_journal_prefix(data: &[u8]) -> Result<(Journal, usize), JournalError> {
     let mut cursor = 0;
 
-    let take = |cursor: &mut usize, len: usize, desc: &'static str| -> Result<&[u8], JournalError> {
-        if *cursor + len > data.len() {
-            return Err(JournalError::Truncated(desc.to_string()));
-        }
-        let slice = &data[*cursor..*cursor + len];
-        *cursor += len;
-        Ok(slice)
-    };
+    let take =
+        |cursor: &mut usize, len: usize, desc: &'static str| -> Result<&[u8], JournalError> {
+            if *cursor + len > data.len() {
+                return Err(JournalError::Truncated(desc.to_string()));
+            }
+            let slice = &data[*cursor..*cursor + len];
+            *cursor += len;
+            Ok(slice)
+        };
 
     let magic = take(&mut cursor, JOURNAL_MAGIC.len(), "magic bytes")?;
     if magic != JOURNAL_MAGIC {
@@ -486,7 +492,8 @@ fn decode_journal_prefix(data: &[u8]) -> Result<(Journal, usize), JournalError> 
     let state_byte = take(&mut cursor, 1, "state")?[0];
     let state = JournalState::try_from(state_byte)?;
 
-    let id_len = u32::from_le_bytes(take(&mut cursor, 4, "id length")?.try_into().unwrap()) as usize;
+    let id_len =
+        u32::from_le_bytes(take(&mut cursor, 4, "id length")?.try_into().unwrap()) as usize;
     let id_bytes = take(&mut cursor, id_len, "id")?;
     let id = String::from_utf8(id_bytes.to_vec())
         .map_err(|_| JournalError::InvalidUtf8("id".to_string()))?;
@@ -517,23 +524,29 @@ fn decode_journal_prefix(data: &[u8]) -> Result<(Journal, usize), JournalError> 
             return Err(JournalError::TamperedPath(path));
         }
 
-        let orig_dig_len =
-            u32::from_le_bytes(take(&mut cursor, 4, "orig digest length")?.try_into().unwrap())
-                as usize;
+        let orig_dig_len = u32::from_le_bytes(
+            take(&mut cursor, 4, "orig digest length")?
+                .try_into()
+                .unwrap(),
+        ) as usize;
         let orig_dig_bytes = take(&mut cursor, orig_dig_len, "orig digest")?;
         let original_digest = String::from_utf8(orig_dig_bytes.to_vec())
             .map_err(|_| JournalError::InvalidUtf8("original_digest".to_string()))?;
 
-        let plan_dig_len =
-            u32::from_le_bytes(take(&mut cursor, 4, "planned digest length")?.try_into().unwrap())
-                as usize;
+        let plan_dig_len = u32::from_le_bytes(
+            take(&mut cursor, 4, "planned digest length")?
+                .try_into()
+                .unwrap(),
+        ) as usize;
         let plan_dig_bytes = take(&mut cursor, plan_dig_len, "planned digest")?;
         let planned_digest = String::from_utf8(plan_dig_bytes.to_vec())
             .map_err(|_| JournalError::InvalidUtf8("planned_digest".to_string()))?;
 
-        let orig_bytes_len =
-            u64::from_le_bytes(take(&mut cursor, 8, "orig bytes length")?.try_into().unwrap())
-                as usize;
+        let orig_bytes_len = u64::from_le_bytes(
+            take(&mut cursor, 8, "orig bytes length")?
+                .try_into()
+                .unwrap(),
+        ) as usize;
         let original_bytes = take(&mut cursor, orig_bytes_len, "original bytes")?.to_vec();
 
         files.push(JournalFileEntry {
@@ -797,7 +810,10 @@ mod tests {
         let meta_file = state.dir.join("project.meta");
 
         // Tamper with recorded path
-        let tampered = format!("path=/tampered/nonexistent\ndev={}\nino={}\n", state.dev, state.ino);
+        let tampered = format!(
+            "path=/tampered/nonexistent\ndev={}\nino={}\n",
+            state.dev, state.ino
+        );
         fs::write(&meta_file, tampered).unwrap();
 
         match init_project_state(&state_dir, &project_dir) {
@@ -834,7 +850,11 @@ mod tests {
         fs::write(&meta_file, tampered).unwrap();
 
         match init_project_state(&state_dir, &project_dir) {
-            Err(StateError::IdentityMismatch { recorded_ino, current_ino, .. }) => {
+            Err(StateError::IdentityMismatch {
+                recorded_ino,
+                current_ino,
+                ..
+            }) => {
                 assert_eq!(recorded_ino, state.ino + 9999);
                 assert_eq!(current_ino, state.ino);
             }
@@ -844,7 +864,7 @@ mod tests {
         let _ = fs::remove_dir_all(base);
     }
 
-#[test]
+    #[test]
     fn test_journal_roundtrip_encode_decode() {
         let journal = Journal {
             state: JournalState::Prepared,
@@ -946,10 +966,8 @@ mod tests {
 
     #[test]
     fn test_journal_directory_sync_failure_propagates_after_rename() {
-        let base = std::env::temp_dir().join(format!(
-            "cvb-journal-sync-fail-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("cvb-journal-sync-fail-{}", std::process::id()));
         if base.exists() {
             let _ = fs::remove_dir_all(&base);
         }
@@ -967,9 +985,7 @@ mod tests {
         let j_path = write_journal_atomic(&base, &journal).unwrap();
         journal.state = JournalState::Committed;
         let result = write_journal_atomic_with_dir_sync(&base, &journal, |_path| {
-            Err(std::io::Error::other(
-                "injected directory sync failure",
-            ))
+            Err(std::io::Error::other("injected directory sync failure"))
         });
 
         assert!(matches!(
@@ -982,7 +998,6 @@ mod tests {
         );
         let _ = fs::remove_dir_all(base);
     }
-
 
     #[test]
     fn test_journal_atomic_state_transitions() {
@@ -1125,7 +1140,8 @@ mod tests {
 
     #[test]
     fn test_journal_find_unfinished() {
-        let base = std::env::temp_dir().join(format!("cvb-journal-unfinished-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("cvb-journal-unfinished-{}", std::process::id()));
         if base.exists() {
             let _ = fs::remove_dir_all(&base);
         }
@@ -1301,16 +1317,25 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
 
         // No journal at all: an empty extension, not an error.
-        assert_eq!(read_journal_ext(&base, "missing").unwrap(), JournalExt::default());
+        assert_eq!(
+            read_journal_ext(&base, "missing").unwrap(),
+            JournalExt::default()
+        );
 
         let journal = sample_journal_with_two_files();
         write_journal_with_ext_atomic(&base, &journal, &sample_ext()).unwrap();
         assert_eq!(read_journal_ext(&base, "ext-test").unwrap(), sample_ext());
-        assert_eq!(read_journal(&base.join("ext-test.journal")).unwrap(), journal);
+        assert_eq!(
+            read_journal(&base.join("ext-test.journal")).unwrap(),
+            journal
+        );
 
         // Rewriting without an extension (as a state transition does) drops it.
         write_journal_atomic(&base, &journal).unwrap();
-        assert_eq!(read_journal_ext(&base, "ext-test").unwrap(), JournalExt::default());
+        assert_eq!(
+            read_journal_ext(&base, "ext-test").unwrap(),
+            JournalExt::default()
+        );
 
         let _ = fs::remove_dir_all(base);
     }

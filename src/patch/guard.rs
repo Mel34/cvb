@@ -39,7 +39,10 @@ impl std::fmt::Display for GuardError {
                 write!(f, "target is not a regular file: {path}")
             }
             GuardError::Symlink { path } => {
-                write!(f, "path passes through a symlink, which is not allowed: {path}")
+                write!(
+                    f,
+                    "path passes through a symlink, which is not allowed: {path}"
+                )
             }
             GuardError::AddTargetExists { path } => {
                 write!(f, "Add File target already exists: {path}")
@@ -87,7 +90,9 @@ fn walk(root: &Path, relative: &str) -> Result<Walk, GuardError> {
         match fs::symlink_metadata(&current) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    return Err(GuardError::Symlink { path: relative.to_string() });
+                    return Err(GuardError::Symlink {
+                        path: relative.to_string(),
+                    });
                 }
                 if last {
                     return Ok(Walk::Exists(meta));
@@ -111,7 +116,7 @@ fn walk(root: &Path, relative: &str) -> Result<Walk, GuardError> {
                 return Err(GuardError::Inspect {
                     path: relative.to_string(),
                     message: error.to_string(),
-                })
+                });
             }
         }
     }
@@ -120,9 +125,14 @@ fn walk(root: &Path, relative: &str) -> Result<Walk, GuardError> {
 
 fn require_regular(root: &Path, path: &str, action: &'static str) -> Result<(), GuardError> {
     match walk(root, path)? {
-        Walk::Absent => Err(GuardError::Missing { path: path.to_string(), action }),
+        Walk::Absent => Err(GuardError::Missing {
+            path: path.to_string(),
+            action,
+        }),
         Walk::Exists(meta) if meta.is_file() => Ok(()),
-        Walk::Exists(_) => Err(GuardError::NotRegularFile { path: path.to_string() }),
+        Walk::Exists(_) => Err(GuardError::NotRegularFile {
+            path: path.to_string(),
+        }),
     }
 }
 
@@ -144,9 +154,7 @@ fn require_absent(
 /// without the path's first component (the patch names a folder that is not
 /// part of this tree). Nothing is guessed beyond that and nothing is applied.
 pub(crate) fn missing_hint(root: &Path, path: &str) -> Option<String> {
-    let is_file_at = |base: &Path, relative: &str| {
-        matches!(walk(base, relative), Ok(Walk::Exists(meta)) if meta.is_file())
-    };
+    let is_file_at = |base: &Path, relative: &str| matches!(walk(base, relative), Ok(Walk::Exists(meta)) if meta.is_file());
     for ancestor in root.ancestors().skip(1).take(8) {
         if is_file_at(ancestor, path) {
             return Some(format!(
@@ -183,15 +191,17 @@ pub(crate) fn check_tree(
             if let Some(state) = state_dir {
                 let full: PathBuf = root.join(path);
                 if full.starts_with(state) {
-                    return Err(GuardError::InsideStateDir { path: path.to_string() });
+                    return Err(GuardError::InsideStateDir {
+                        path: path.to_string(),
+                    });
                 }
             }
         }
 
         match &op.change {
-            Change::Add => require_absent(root, &op.path, |path| {
-                GuardError::AddTargetExists { path }
-            })?,
+            Change::Add => {
+                require_absent(root, &op.path, |path| GuardError::AddTargetExists { path })?
+            }
             Change::Update => require_regular(root, &op.path, "Update File")?,
             Change::Delete => require_regular(root, &op.path, "Delete File")?,
             Change::Move { to } => {
@@ -233,7 +243,11 @@ mod tests {
              *** Delete File: b.txt\n",
         )
         .unwrap();
-        check(&root, "*** Update File: src/a.rs\n*** Move to: src/moved/a.rs\n").unwrap();
+        check(
+            &root,
+            "*** Update File: src/a.rs\n*** Move to: src/moved/a.rs\n",
+        )
+        .unwrap();
         let _ = fs::remove_dir_all(root);
     }
 
@@ -242,7 +256,9 @@ mod tests {
         let root = tree("add-exists");
         assert_eq!(
             check(&root, "*** Add File: b.txt\n+x\n"),
-            Err(GuardError::AddTargetExists { path: "b.txt".into() })
+            Err(GuardError::AddTargetExists {
+                path: "b.txt".into()
+            })
         );
         // Also when it is a directory, or a dangling symlink.
         assert!(matches!(
@@ -286,11 +302,17 @@ mod tests {
         let root = tree("missing");
         assert_eq!(
             check(&root, "*** Update File: nope.txt\n@@\n-x\n"),
-            Err(GuardError::Missing { path: "nope.txt".into(), action: "Update File" })
+            Err(GuardError::Missing {
+                path: "nope.txt".into(),
+                action: "Update File"
+            })
         );
         assert_eq!(
             check(&root, "*** Delete File: no/such/dir/x\n"),
-            Err(GuardError::Missing { path: "no/such/dir/x".into(), action: "Delete File" })
+            Err(GuardError::Missing {
+                path: "no/such/dir/x".into(),
+                action: "Delete File"
+            })
         );
         assert_eq!(
             check(&root, "*** Delete File: src\n"),
@@ -304,11 +326,16 @@ mod tests {
         let root = tree("move");
         assert_eq!(
             check(&root, "*** Update File: src/a.rs\n*** Move to: b.txt\n"),
-            Err(GuardError::MoveTargetExists { path: "b.txt".into() })
+            Err(GuardError::MoveTargetExists {
+                path: "b.txt".into()
+            })
         );
         assert_eq!(
             check(&root, "*** Update File: nope\n*** Move to: free\n"),
-            Err(GuardError::Missing { path: "nope".into(), action: "Update File" })
+            Err(GuardError::Missing {
+                path: "nope".into(),
+                action: "Update File"
+            })
         );
         let _ = fs::remove_dir_all(root);
     }
@@ -359,13 +386,13 @@ mod tests {
         let state = root.join(".cvb-state");
         fs::create_dir_all(&state).unwrap();
         fs::write(state.join("x"), "x\n").unwrap();
-        let parsed = parse_patch(
-            "*** Begin Patch\n*** Delete File: .cvb-state/x\n*** End Patch\n",
-        )
-        .unwrap();
+        let parsed =
+            parse_patch("*** Begin Patch\n*** Delete File: .cvb-state/x\n*** End Patch\n").unwrap();
         assert_eq!(
             check_tree(&parsed, &root, Some(&state)),
-            Err(GuardError::InsideStateDir { path: ".cvb-state/x".into() })
+            Err(GuardError::InsideStateDir {
+                path: ".cvb-state/x".into()
+            })
         );
         // Without a state directory the same patch is fine.
         assert!(check_tree(&parsed, &root, None).is_ok());
@@ -374,8 +401,7 @@ mod tests {
         let inner = state.join("scratch");
         fs::create_dir_all(&inner).unwrap();
         fs::write(inner.join("f"), "f\n").unwrap();
-        let parsed =
-            parse_patch("*** Begin Patch\n*** Delete File: f\n*** End Patch\n").unwrap();
+        let parsed = parse_patch("*** Begin Patch\n*** Delete File: f\n*** End Patch\n").unwrap();
         assert!(matches!(
             check_tree(&parsed, &inner, Some(&state)),
             Err(GuardError::InsideStateDir { .. })
@@ -399,7 +425,10 @@ mod tests {
         );
         assert_eq!(
             result,
-            Err(GuardError::Missing { path: "missing".into(), action: "Update File" })
+            Err(GuardError::Missing {
+                path: "missing".into(),
+                action: "Update File"
+            })
         );
         assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), before);
         assert!(root.join("src/a.rs").exists());

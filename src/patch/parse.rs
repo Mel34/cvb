@@ -37,7 +37,9 @@ pub(crate) enum Change {
     Update,
     Delete,
     /// Update, then rename to `to`.
-    Move { to: String },
+    Move {
+        to: String,
+    },
 }
 
 /// One file section of a patch.
@@ -93,20 +95,50 @@ pub(crate) enum ParseError {
     MissingBegin,
     MissingEnd,
     NoFiles,
-    UnknownHeader { line: usize, text: String },
-    UnexpectedLine { line: usize, text: String },
-    MisplacedMove { line: usize },
-    EndOfFileOutsideUpdate { line: usize },
-    UnsafePath { line: usize, path: String },
-    DuplicatePath { line: usize, path: String },
-    MoveToSelf { line: usize, path: String },
-    EmptyUpdate { line: usize, path: String },
+    UnknownHeader {
+        line: usize,
+        text: String,
+    },
+    UnexpectedLine {
+        line: usize,
+        text: String,
+    },
+    MisplacedMove {
+        line: usize,
+    },
+    EndOfFileOutsideUpdate {
+        line: usize,
+    },
+    UnsafePath {
+        line: usize,
+        path: String,
+    },
+    DuplicatePath {
+        line: usize,
+        path: String,
+    },
+    MoveToSelf {
+        line: usize,
+        path: String,
+    },
+    EmptyUpdate {
+        line: usize,
+        path: String,
+    },
     /// A diff that stops inside a hunk (the clipboard probably cut it short).
-    Truncated { line: usize },
+    Truncated {
+        line: usize,
+    },
     /// Valid syntax that CVB does not apply (binary patches, mode changes, ...).
-    Unsupported { line: usize, what: String },
+    Unsupported {
+        line: usize,
+        what: String,
+    },
     /// A diff that is malformed in the way the message says.
-    BadDiff { line: usize, message: String },
+    BadDiff {
+        line: usize,
+        message: String,
+    },
 }
 
 impl std::fmt::Display for ParseError {
@@ -126,7 +158,10 @@ impl std::fmt::Display for ParseError {
                 "line {line}: '*** Move to:' must directly follow '*** Update File:'"
             ),
             ParseError::EndOfFileOutsideUpdate { line } => {
-                write!(f, "line {line}: '{END_OF_FILE}' is only valid inside an update")
+                write!(
+                    f,
+                    "line {line}: '{END_OF_FILE}' is only valid inside an update"
+                )
             }
             ParseError::UnsafePath { line, path } => {
                 write!(f, "line {line}: unsafe path: {}", show(path))
@@ -180,7 +215,11 @@ enum Open {
     None,
     Add,
     Delete,
-    Update { index: usize, body: bool, moved: bool },
+    Update {
+        index: usize,
+        body: bool,
+        moved: bool,
+    },
 }
 
 /// Parses a pasted patch in either syntax: `*** Begin Patch` selects the
@@ -223,21 +262,41 @@ pub(crate) fn parse_patch(text: &str) -> Result<ParsedPatch, ParseError> {
         if let Some(rest) = line.strip_prefix(UPDATE) {
             finish(&open, &ops)?;
             let path = checked_path(rest, number, &mut seen)?;
-            ops.push(FileOp { path, change: Change::Update, line: number });
-            open = Open::Update { index: ops.len() - 1, body: false, moved: false };
+            ops.push(FileOp {
+                path,
+                change: Change::Update,
+                line: number,
+            });
+            open = Open::Update {
+                index: ops.len() - 1,
+                body: false,
+                moved: false,
+            };
         } else if let Some(rest) = line.strip_prefix(ADD) {
             finish(&open, &ops)?;
             let path = checked_path(rest, number, &mut seen)?;
-            ops.push(FileOp { path, change: Change::Add, line: number });
+            ops.push(FileOp {
+                path,
+                change: Change::Add,
+                line: number,
+            });
             open = Open::Add;
         } else if let Some(rest) = line.strip_prefix(DELETE) {
             finish(&open, &ops)?;
             let path = checked_path(rest, number, &mut seen)?;
-            ops.push(FileOp { path, change: Change::Delete, line: number });
+            ops.push(FileOp {
+                path,
+                change: Change::Delete,
+                line: number,
+            });
             open = Open::Delete;
         } else if let Some(rest) = line.strip_prefix(MOVE_TO) {
             match &mut open {
-                Open::Update { index, body: false, moved } if !*moved => {
+                Open::Update {
+                    index,
+                    body: false,
+                    moved,
+                } if !*moved => {
                     if rest == ops[*index].path {
                         return Err(ParseError::MoveToSelf {
                             line: number,
@@ -256,7 +315,10 @@ pub(crate) fn parse_patch(text: &str) -> Result<ParsedPatch, ParseError> {
                 _ => return Err(ParseError::EndOfFileOutsideUpdate { line: number }),
             }
         } else if line.starts_with("***") {
-            return Err(ParseError::UnknownHeader { line: number, text: line.to_string() });
+            return Err(ParseError::UnknownHeader {
+                line: number,
+                text: line.to_string(),
+            });
         } else {
             match &mut open {
                 Open::None => {
@@ -297,14 +359,25 @@ pub(crate) fn parse_patch(text: &str) -> Result<ParsedPatch, ParseError> {
 }
 
 fn unexpected(line: usize, text: &str) -> ParseError {
-    ParseError::UnexpectedLine { line, text: text.to_string() }
+    ParseError::UnexpectedLine {
+        line,
+        text: text.to_string(),
+    }
 }
 
 /// Checks the section that is being closed.
 fn finish(open: &Open, ops: &[FileOp]) -> Result<(), ParseError> {
-    if let Open::Update { index, body: false, moved: false } = open {
+    if let Open::Update {
+        index,
+        body: false,
+        moved: false,
+    } = open
+    {
         let op = &ops[*index];
-        return Err(ParseError::EmptyUpdate { line: op.line, path: op.path.clone() });
+        return Err(ParseError::EmptyUpdate {
+            line: op.line,
+            path: op.path.clone(),
+        });
     }
     Ok(())
 }
@@ -315,7 +388,10 @@ pub(crate) fn checked_path(
     line: usize,
     seen: &mut HashSet<String>,
 ) -> Result<String, ParseError> {
-    let unsafe_path = || ParseError::UnsafePath { line, path: raw.to_string() };
+    let unsafe_path = || ParseError::UnsafePath {
+        line,
+        path: raw.to_string(),
+    };
     if raw.len() > MAX_PATH_BYTES
         || raw.trim() != raw
         || raw.chars().any(char::is_control)
@@ -324,7 +400,10 @@ pub(crate) fn checked_path(
         return Err(unsafe_path());
     }
     if !seen.insert(raw.to_string()) {
-        return Err(ParseError::DuplicatePath { line, path: raw.to_string() });
+        return Err(ParseError::DuplicatePath {
+            line,
+            path: raw.to_string(),
+        });
     }
     Ok(raw.to_string())
 }
@@ -346,7 +425,11 @@ mod tests {
     }
 
     fn op(path: &str, change: Change, line: usize) -> FileOp {
-        FileOp { path: path.to_string(), change, line }
+        FileOp {
+            path: path.to_string(),
+            change,
+            line,
+        }
     }
 
     #[test]
@@ -361,7 +444,13 @@ mod tests {
                 op("new/a.txt", Change::Add, 2),
                 op("src/b.rs", Change::Update, 5),
                 op("old.txt", Change::Delete, 10),
-                op("c.txt", Change::Move { to: "d/e.txt".into() }, 11),
+                op(
+                    "c.txt",
+                    Change::Move {
+                        to: "d/e.txt".into()
+                    },
+                    11
+                ),
             ]
         );
         assert_eq!(
@@ -412,7 +501,10 @@ mod tests {
             parse_patch("*** Begin Patch\n*** Delete File: a\n"),
             Err(ParseError::MissingEnd)
         );
-        assert_eq!(parse_patch("*** Begin Patch\n"), Err(ParseError::MissingEnd));
+        assert_eq!(
+            parse_patch("*** Begin Patch\n"),
+            Err(ParseError::MissingEnd)
+        );
         assert_eq!(
             parse_patch("*** Begin Patch\n*** End Patch\n"),
             Err(ParseError::NoFiles)
@@ -452,7 +544,10 @@ mod tests {
             err("*** Begin Patch\n*** Delete File: a\n"),
             ParseError::UnknownHeader { .. }
         ));
-        assert!(matches!(err("hello\n*** Delete File: a\n"), ParseError::UnexpectedLine { line: 2, .. }));
+        assert!(matches!(
+            err("hello\n*** Delete File: a\n"),
+            ParseError::UnexpectedLine { line: 2, .. }
+        ));
         assert!(matches!(
             err("*** Delete File: a\nstray\n"),
             ParseError::UnexpectedLine { line: 3, .. }

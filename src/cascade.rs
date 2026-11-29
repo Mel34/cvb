@@ -160,16 +160,16 @@ fn add_generic_files(index: &mut Index, files: &[String], dir: Option<&Path>) {
         let source = match std::fs::read_to_string(&full_path) {
             Ok(source) => source,
             Err(error) => {
-                index
-                    .parse_warnings
-                    .push(format!("skipping unreadable file {path}: {error}; index incomplete."));
+                index.parse_warnings.push(format!(
+                    "skipping unreadable file {path}: {error}; index incomplete."
+                ));
                 continue;
             }
         };
         let Some(outline) = units::outline(lang, &source) else {
-            index
-                .parse_warnings
-                .push(format!("skipping unparseable file {path}; index incomplete."));
+            index.parse_warnings.push(format!(
+                "skipping unparseable file {path}; index incomplete."
+            ));
             continue;
         };
         if outline.has_errors {
@@ -195,7 +195,10 @@ fn add_generic_files(index: &mut Index, files: &[String], dir: Option<&Path>) {
                 });
         }
         index.generic.defs.insert(path.clone(), outline.definitions);
-        index.generic.calls.insert(path.clone(), (id, outline.calls));
+        index
+            .generic
+            .calls
+            .insert(path.clone(), (id, outline.calls));
         index.generic.sources.insert(path.clone(), source);
     }
 
@@ -215,7 +218,11 @@ fn add_generic_files(index: &mut Index, files: &[String], dir: Option<&Path>) {
                 callers
                     .entry(defs[0].unit_key())
                     .or_default()
-                    .insert(UnitKey { path: path.clone(), start, end });
+                    .insert(UnitKey {
+                        path: path.clone(),
+                        start,
+                        end,
+                    });
             }
         }
     }
@@ -235,9 +242,10 @@ fn extract_type_name_from_type(ty: &syn::Type) -> Option<String> {
             let ident_str = last_seg.ident.to_string();
             if matches!(ident_str.as_str(), "Box" | "Arc" | "Rc")
                 && let syn::PathArguments::AngleBracketed(ab) = &last_seg.arguments
-                    && let Some(syn::GenericArgument::Type(inner)) = ab.args.first() {
-                        return extract_type_name_from_type(inner);
-                    }
+                && let Some(syn::GenericArgument::Type(inner)) = ab.args.first()
+            {
+                return extract_type_name_from_type(inner);
+            }
             Some(ident_str)
         }
         syn::Type::Reference(tr) => extract_type_name_from_type(&tr.elem),
@@ -281,11 +289,12 @@ fn extract_fn_params(sig: &syn::Signature) -> Vec<(String, String)> {
     let mut params = Vec::new();
     for input in &sig.inputs {
         if let syn::FnArg::Typed(pat_type) = input
-            && let syn::Pat::Ident(pat_ident) = pat_type.pat.as_ref() {
-                let name = pat_ident.ident.to_string();
-                let ty_name = extract_type_name_from_type(&pat_type.ty).unwrap_or_default();
-                params.push((name, ty_name));
-            }
+            && let syn::Pat::Ident(pat_ident) = pat_type.pat.as_ref()
+        {
+            let name = pat_ident.ident.to_string();
+            let ty_name = extract_type_name_from_type(&pat_type.ty).unwrap_or_default();
+            params.push((name, ty_name));
+        }
     }
     params
 }
@@ -575,14 +584,15 @@ pub fn build_index(dir: Option<&Path>) -> Index {
         fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
             if let syn::Expr::Path(p) = node.func.as_ref()
                 && let Some(ident) = p.path.segments.last().map(|s| s.ident.to_string())
-                    && let Some(defs) = self.free_fns.get(&ident)
-                        && defs.len() == 1
-                            && let Some(cur) = &self.current_unit {
-                                self.tally
-                                    .entry(defs[0].unit_key())
-                                    .or_default()
-                                    .insert(cur.clone());
-                            }
+                && let Some(defs) = self.free_fns.get(&ident)
+                && defs.len() == 1
+                && let Some(cur) = &self.current_unit
+            {
+                self.tally
+                    .entry(defs[0].unit_key())
+                    .or_default()
+                    .insert(cur.clone());
+            }
             visit::visit_expr_call(self, node);
         }
     }
@@ -664,19 +674,22 @@ impl<'ast> Visit<'ast> for UnitEdgeVisitor {
     fn visit_local(&mut self, node: &'ast syn::Local) {
         if let syn::Pat::Type(pat_type) = &node.pat {
             if let syn::Pat::Ident(pat_ident) = pat_type.pat.as_ref()
-                && let Some(t) = extract_type_name_from_type(&pat_type.ty) {
-                    self.local_vars.insert(pat_ident.ident.to_string(), t);
-                }
+                && let Some(t) = extract_type_name_from_type(&pat_type.ty)
+            {
+                self.local_vars.insert(pat_ident.ident.to_string(), t);
+            }
         } else if let Some(init) = &node.init
             && let syn::Expr::Call(call) = init.expr.as_ref()
-                && let syn::Expr::Path(p) = call.func.as_ref()
-                    && p.path.segments.len() >= 2 {
-                        let seg0 = p.path.segments[0].ident.to_string();
-                        if seg0.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-                            && let syn::Pat::Ident(pat_ident) = &node.pat {
-                                self.local_vars.insert(pat_ident.ident.to_string(), seg0);
-                            }
-                    }
+            && let syn::Expr::Path(p) = call.func.as_ref()
+            && p.path.segments.len() >= 2
+        {
+            let seg0 = p.path.segments[0].ident.to_string();
+            if seg0.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                && let syn::Pat::Ident(pat_ident) = &node.pat
+            {
+                self.local_vars.insert(pat_ident.ident.to_string(), seg0);
+            }
+        }
         visit::visit_local(self, node);
     }
 
@@ -719,13 +732,16 @@ impl<'ast> Visit<'ast> for UnitEdgeVisitor {
 
         for arg in &node.args {
             if let syn::Expr::Path(p) = arg
-                && p.path.segments.len() == 1 {
-                    let name = p.path.segments[0].ident.to_string();
-                    if !self.fn_params.contains_key(&name) && !self.local_vars.contains_key(&name)
-                        && name.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
-                            self.edges.push(EdgeKind::FnAsValue { name, line });
-                        }
+                && p.path.segments.len() == 1
+            {
+                let name = p.path.segments[0].ident.to_string();
+                if !self.fn_params.contains_key(&name)
+                    && !self.local_vars.contains_key(&name)
+                    && name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                {
+                    self.edges.push(EdgeKind::FnAsValue { name, line });
                 }
+            }
         }
 
         visit::visit_expr_call(self, node);
@@ -775,13 +791,16 @@ impl<'ast> Visit<'ast> for UnitEdgeVisitor {
 
         for arg in &node.args {
             if let syn::Expr::Path(p) = arg
-                && p.path.segments.len() == 1 {
-                    let name = p.path.segments[0].ident.to_string();
-                    if !self.fn_params.contains_key(&name) && !self.local_vars.contains_key(&name)
-                        && name.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
-                            self.edges.push(EdgeKind::FnAsValue { name, line });
-                        }
+                && p.path.segments.len() == 1
+            {
+                let name = p.path.segments[0].ident.to_string();
+                if !self.fn_params.contains_key(&name)
+                    && !self.local_vars.contains_key(&name)
+                    && name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                {
+                    self.edges.push(EdgeKind::FnAsValue { name, line });
                 }
+            }
         }
 
         visit::visit_expr_method_call(self, node);
@@ -1362,7 +1381,10 @@ fn generic_resolutions(unit: &UnitKey, index: &Index) -> Vec<(Resolution, Option
         .generic
         .defs
         .get(&unit.path)
-        .and_then(|defs| defs.iter().find(|d| d.start == unit.start && d.end == unit.end))
+        .and_then(|defs| {
+            defs.iter()
+                .find(|d| d.start == unit.start && d.end == unit.end)
+        })
         .map_or_else(|| "seed".to_string(), |d| d.bare_name().to_string());
     calls
         .iter()
@@ -1464,11 +1486,7 @@ pub fn render_unit_lines(source: &str, start: usize, end: usize) -> String {
 }
 
 #[cfg(test)]
-pub fn run(
-    matching_seeds: &[MatchingSeed],
-    dir: Option<&Path>,
-    max_depth: usize,
-) -> String {
+pub fn run(matching_seeds: &[MatchingSeed], dir: Option<&Path>, max_depth: usize) -> String {
     run_with_reserved_chars(matching_seeds, dir, max_depth, 0)
 }
 
@@ -1820,8 +1838,7 @@ pub fn run_with_reserved_chars(
         unresolved_callbacks.len() + unresolved_unknown_receivers.len() + ambiguous_items.len();
     if total_unresolved > 0 {
         let header = format!("Not followed, unresolved ({total_unresolved}):\n");
-        if out.chars().count() + header.chars().count() + mandatory_footer_reserve <= output_limit
-        {
+        if out.chars().count() + header.chars().count() + mandatory_footer_reserve <= output_limit {
             out.push_str(&header);
             let mut unres_shown = 0;
             let mut hit_reserve = false;
@@ -2447,17 +2464,35 @@ fn innocent_bystander_c() {}
         let dir = repo_with(
             "py",
             &[
-                ("app.py", "def main():\n    helper()\n    other.thing()\n    print(1)\n"),
-                ("lib.py", "def helper():\n    deep()\n\ndef deep():\n    return 1\n"),
+                (
+                    "app.py",
+                    "def main():\n    helper()\n    other.thing()\n    print(1)\n",
+                ),
+                (
+                    "lib.py",
+                    "def helper():\n    deep()\n\ndef deep():\n    return 1\n",
+                ),
             ],
         );
         let out = cascade_of(&dir, &["def main", "cascade:2"]);
         assert!(out.contains("== CASCADE depth 1 (1 unit) =="), "{out}");
         assert!(out.contains("Python function: lib.py:1-2"), "{out}");
-        assert!(out.contains("cascade: depth 1 | callee of main (call at :2) | resolved by unique name repo-wide"), "{out}");
-        assert!(out.contains("== CASCADE depth 2 (1 unit) ==") && out.contains("Python function: lib.py:4-5"), "{out}");
+        assert!(
+            out.contains(
+                "cascade: depth 1 | callee of main (call at :2) | resolved by unique name repo-wide"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("== CASCADE depth 2 (1 unit) ==")
+                && out.contains("Python function: lib.py:4-5"),
+            "{out}"
+        );
         // `other.thing()` and `print()` name nothing in the repository: external, not listed.
-        assert!(out.contains("Not followed, external or std: 2 distinct names"), "{out}");
+        assert!(
+            out.contains("Not followed, external or std: 2 distinct names"),
+            "{out}"
+        );
         assert!(!out.contains("unresolved"), "{out}");
         assert!(out.contains("Stopped: depth limit (2)."), "{out}");
     }
@@ -2467,12 +2502,18 @@ fn innocent_bystander_c() {}
         let dir = repo_with(
             "go",
             &[
-                ("a.go", "package p\n\nfunc Main() {\n\tlocal()\n\tshared()\n}\n\nfunc local() {}\n\nfunc shared() {}\n"),
+                (
+                    "a.go",
+                    "package p\n\nfunc Main() {\n\tlocal()\n\tshared()\n}\n\nfunc local() {}\n\nfunc shared() {}\n",
+                ),
                 ("b.go", "package p\n\nfunc shared() {}\n"),
             ],
         );
         let out = cascade_of(&dir, &["func Main", "cascade:1"]);
-        assert!(out.contains("Go function: a.go:8-8") && out.contains("resolved by name in same file"), "{out}");
+        assert!(
+            out.contains("Go function: a.go:8-8") && out.contains("resolved by name in same file"),
+            "{out}"
+        );
         // `shared` exists in both files, one of them next to the caller: same file wins.
         assert!(out.contains("Go function: a.go:10-10"), "{out}");
         assert!(!out.contains("b.go:3-3"), "{out}");
@@ -2490,7 +2531,10 @@ fn innocent_bystander_c() {}
         );
         let out = cascade_of(&dir, &["function start", "cascade:1"]);
         assert!(out.contains("Not followed, unresolved (1):"), "{out}");
-        assert!(out.contains("load") && out.contains("ambiguous (2 candidates"), "{out}");
+        assert!(
+            out.contains("load") && out.contains("ambiguous (2 candidates"),
+            "{out}"
+        );
         assert!(!out.contains("== CASCADE depth 1"), "{out}");
     }
 
@@ -2505,7 +2549,10 @@ fn innocent_bystander_c() {}
         );
         let out = cascade_of(&dir, &["def run", "cascade:1"]);
         assert!(out.contains("Python function: a.py:7-8"), "{out}");
-        assert!(out.contains("resolved by name on self/this in the same file"), "{out}");
+        assert!(
+            out.contains("resolved by name on self/this in the same file"),
+            "{out}"
+        );
         // `dep.known()` could be `A.known`, but the receiver is not `self`.
         assert!(!out.contains("a.py:10-11"), "{out}");
         assert!(out.contains("method call, receiver type unknown"), "{out}");
@@ -2515,7 +2562,10 @@ fn innocent_bystander_c() {}
     fn cascade_follows_bash_functions_and_java_methods() {
         let dir = repo_with(
             "bash",
-            &[("run.sh", "main() {\n  setup now\n  ls -l\n}\n\nsetup() {\n  echo hi\n}\n")],
+            &[(
+                "run.sh",
+                "main() {\n  setup now\n  ls -l\n}\n\nsetup() {\n  echo hi\n}\n",
+            )],
         );
         let out = cascade_of(&dir, &["main()", "cascade:1"]);
         assert!(out.contains("Bash function: run.sh:6-8"), "{out}");
@@ -2543,7 +2593,10 @@ fn innocent_bystander_c() {}
         );
         let out = cascade_of(&dir, &["def main", "cascade:1"]);
         assert!(!out.contains("== CASCADE depth 1"), "{out}");
-        assert!(out.contains("Not followed, external or std: 1 distinct names"), "{out}");
+        assert!(
+            out.contains("Not followed, external or std: 1 distinct names"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -2570,7 +2623,10 @@ fn innocent_bystander_c() {}
             "util",
             &[
                 ("a.py", &calls),
-                ("u.py", "def util():\n    inner()\n\ndef inner():\n    pass\n"),
+                (
+                    "u.py",
+                    "def util():\n    inner()\n\ndef inner():\n    pass\n",
+                ),
                 ("m.py", "def main():\n    util()\n"),
             ],
         );

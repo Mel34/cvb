@@ -49,9 +49,7 @@ fn is_space_separator(c: char) -> bool {
 
 pub(crate) fn is_control_char(c: char) -> bool {
     let code = c as u32;
-    (code < 32 && c != '\t' && c != '\n')
-        || code == 127
-        || (0x80..=0x9F).contains(&code)
+    (code < 32 && c != '\t' && c != '\n') || code == 127 || (0x80..=0x9F).contains(&code)
 }
 
 pub(crate) fn is_escape_char(c: char) -> bool {

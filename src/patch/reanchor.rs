@@ -82,7 +82,9 @@ pub(crate) fn corrected_hunk(
 }
 
 fn render(body: &Body) -> Vec<String> {
-    body.iter().map(|(kind, text)| format!("{}{text}", kind.prefix())).collect()
+    body.iter()
+        .map(|(kind, text)| format!("{}{text}", kind.prefix()))
+        .collect()
 }
 
 fn counts(body: &Body) -> (usize, usize) {
@@ -118,7 +120,11 @@ pub(crate) fn reanchor(
             let choice = mine.iter().find(|c| c.hunk == hunk_index);
             let body: Body = match choice {
                 Some(c) => rebuild(hunk, c.candidate, &file_lines),
-                None => hunk.lines.iter().map(|l| (l.kind, l.text.clone())).collect(),
+                None => hunk
+                    .lines
+                    .iter()
+                    .map(|l| (l.kind, l.text.clone()))
+                    .collect(),
             };
             let (old_count, new_count) = counts(&body);
             match format {
@@ -226,39 +232,57 @@ mod tests {
         }
         let choices: Vec<Choice> = found
             .iter()
-            .map(|(file, hunk, candidate)| Choice { file: *file, hunk: *hunk, candidate })
+            .map(|(file, hunk, candidate)| Choice {
+                file: *file,
+                hunk: *hunk,
+                candidate,
+            })
             .collect();
         reanchor(patch, format, &files, &choices, &originals)
     }
 
-    const FILE: &str = "fn main() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    run(a, b, c);\n}\n";
+    const FILE: &str =
+        "fn main() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    run(a, b, c);\n}\n";
 
     #[test]
     fn a_misquoted_context_line_is_replaced_by_the_real_one() {
-        let patch = envelope("*** Update File: f\n@@\n fn main() {\n     let a = 11;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n");
+        let patch = envelope(
+            "*** Update File: f\n@@\n fn main() {\n     let a = 11;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n",
+        );
         let fixed = fix(&patch, Format::ApplyPatch, "f", FILE);
         assert_eq!(
             fixed,
-            envelope("*** Update File: f\n@@\n fn main() {\n     let a = 1;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n")
+            envelope(
+                "*** Update File: f\n@@\n fn main() {\n     let a = 1;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n"
+            )
         );
     }
 
     #[test]
     fn a_misquoted_removed_line_becomes_the_real_line() {
-        let patch = envelope("*** Update File: f\n@@\n fn main() {\n     let a = 1;\n-    let b = 22;\n+    let b = 5;\n     let c = 3;\n");
+        let patch = envelope(
+            "*** Update File: f\n@@\n fn main() {\n     let a = 1;\n-    let b = 22;\n+    let b = 5;\n     let c = 3;\n",
+        );
         let fixed = fix(&patch, Format::ApplyPatch, "f", FILE);
-        assert!(fixed.contains("-    let b = 2;\n+    let b = 5;\n"), "{fixed}");
+        assert!(
+            fixed.contains("-    let b = 2;\n+    let b = 5;\n"),
+            "{fixed}"
+        );
     }
 
     #[test]
     fn a_missing_removed_line_is_dropped_not_replaced() {
         // `let zz = 9;` is not in the file: nothing is removed in its place, the
         // added line stays, and no real line is turned into a removal.
-        let patch = envelope("*** Update File: f\n@@\n fn main() {\n     let a = 1;\n-    let zz = 9;\n+    let b = 5;\n     let b = 2;\n");
+        let patch = envelope(
+            "*** Update File: f\n@@\n fn main() {\n     let a = 1;\n-    let zz = 9;\n+    let b = 5;\n     let b = 2;\n",
+        );
         let fixed = fix(&patch, Format::ApplyPatch, "f", FILE);
         assert_eq!(
             fixed,
-            envelope("*** Update File: f\n@@\n fn main() {\n     let a = 1;\n+    let b = 5;\n     let b = 2;\n")
+            envelope(
+                "*** Update File: f\n@@\n fn main() {\n     let a = 1;\n+    let b = 5;\n     let b = 2;\n"
+            )
         );
 
         // The same in a diff: the corrected diff applies with git and deletes nothing.
@@ -266,67 +290,94 @@ mod tests {
         let fixed = fix(diff, Format::GitDiff, "f", FILE);
         assert_eq!(
             git_applies(FILE, &fixed).as_deref(),
-            Some("fn main() {\n    let a = 1;\n    let b = 5;\n    let b = 2;\n    let c = 3;\n    run(a, b, c);\n}\n")
+            Some(
+                "fn main() {\n    let a = 1;\n    let b = 5;\n    let b = 2;\n    let c = 3;\n    run(a, b, c);\n}\n"
+            )
         );
     }
 
     #[test]
     fn a_left_out_context_line_is_added_and_an_invented_one_dropped() {
-        let patch = envelope("*** Update File: f\n@@\n fn main() {\n     let a = 1;\n-    let c = 3;\n+    let c = 4;\n     run(a, b, c);\n");
+        let patch = envelope(
+            "*** Update File: f\n@@\n fn main() {\n     let a = 1;\n-    let c = 3;\n+    let c = 4;\n     run(a, b, c);\n",
+        );
         let fixed = fix(&patch, Format::ApplyPatch, "f", FILE);
         assert_eq!(
             fixed,
-            envelope("*** Update File: f\n@@\n fn main() {\n     let a = 1;\n     let b = 2;\n-    let c = 3;\n+    let c = 4;\n     run(a, b, c);\n")
+            envelope(
+                "*** Update File: f\n@@\n fn main() {\n     let a = 1;\n     let b = 2;\n-    let c = 3;\n+    let c = 4;\n     run(a, b, c);\n"
+            )
         );
 
-        let patch = envelope("*** Update File: f\n@@\n fn main() {\n     let a = 1;\n     let zz = 9;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n");
+        let patch = envelope(
+            "*** Update File: f\n@@\n fn main() {\n     let a = 1;\n     let zz = 9;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n",
+        );
         let fixed = fix(&patch, Format::ApplyPatch, "f", FILE);
         assert_eq!(
             fixed,
-            envelope("*** Update File: f\n@@\n fn main() {\n     let a = 1;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n")
+            envelope(
+                "*** Update File: f\n@@\n fn main() {\n     let a = 1;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n"
+            )
         );
     }
 
     #[test]
     fn a_locator_the_file_lacks_is_dropped_and_one_it_has_is_kept() {
         let body = |hint: &str| {
-            envelope(&format!("*** Update File: f\n@@ {hint}\n fn main() {{\n     let a = 11;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n"))
+            envelope(&format!(
+                "*** Update File: f\n@@ {hint}\n fn main() {{\n     let a = 11;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n"
+            ))
         };
         let fixed = fix(&body("fn nowhere()"), Format::ApplyPatch, "f", FILE);
         assert!(fixed.contains("\n@@\n fn main() {\n"), "{fixed}");
         let fixed = fix(&body("fn main() {"), Format::ApplyPatch, "f", FILE);
-        assert!(fixed.contains("\n@@ fn main() {\n fn main() {\n"), "{fixed}");
+        assert!(
+            fixed.contains("\n@@ fn main() {\n fn main() {\n"),
+            "{fixed}"
+        );
     }
 
     #[test]
     fn a_hunk_without_a_header_line_keeps_none() {
-        let patch = envelope("*** Update File: f\n fn main() {\n     let a = 11;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n");
+        let patch = envelope(
+            "*** Update File: f\n fn main() {\n     let a = 11;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n",
+        );
         let fixed = fix(&patch, Format::ApplyPatch, "f", FILE);
         assert_eq!(
             fixed,
-            envelope("*** Update File: f\n fn main() {\n     let a = 1;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n")
+            envelope(
+                "*** Update File: f\n fn main() {\n     let a = 1;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n"
+            )
         );
     }
 
     #[test]
     fn only_the_chosen_hunks_change_and_other_files_are_untouched() {
         let file = "a\nb\nc\nd\ne\nf\ng\nh\n";
-        let patch = envelope("*** Update File: f\n@@\n a\n-b\n+B\n c\n@@\n e\n-f9\n+F\n g\n*** Add File: n\n+new\n*** Delete File: z\n");
+        let patch = envelope(
+            "*** Update File: f\n@@\n a\n-b\n+B\n c\n@@\n e\n-f9\n+F\n g\n*** Add File: n\n+new\n*** Delete File: z\n",
+        );
         let fixed = fix(&patch, Format::ApplyPatch, "f", file);
         assert_eq!(
             fixed,
-            envelope("*** Update File: f\n@@\n a\n-b\n+B\n c\n@@\n e\n-f\n+F\n g\n*** Add File: n\n+new\n*** Delete File: z\n")
+            envelope(
+                "*** Update File: f\n@@\n a\n-b\n+B\n c\n@@\n e\n-f\n+F\n g\n*** Add File: n\n+new\n*** Delete File: z\n"
+            )
         );
     }
 
     #[test]
     fn choosing_an_exact_window_changes_nothing() {
-        let patch = envelope("*** Update File: f\n@@ fn main() {\n     let a = 1;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n");
+        let patch = envelope(
+            "*** Update File: f\n@@ fn main() {\n     let a = 1;\n-    let b = 2;\n+    let b = 5;\n     let c = 3;\n",
+        );
         let files = read(&patch, Format::ApplyPatch);
         let candidate = Candidate {
             start: 1,
             len: 3,
-            pairs: (0..3).map(|old| Pair::Both { old, line: 1 + old }).collect(),
+            pairs: (0..3)
+                .map(|old| Pair::Both { old, line: 1 + old })
+                .collect(),
             score: 1.0,
             loose: false,
             changed: 0,
@@ -335,18 +386,32 @@ mod tests {
             &patch,
             Format::ApplyPatch,
             &files,
-            &[Choice { file: 0, hunk: 0, candidate: &candidate }],
+            &[Choice {
+                file: 0,
+                hunk: 0,
+                candidate: &candidate,
+            }],
             &originals("f", FILE),
         );
         assert_eq!(out, patch);
         // No choices: the text is returned as it came.
-        assert_eq!(reanchor(&patch, Format::ApplyPatch, &files, &[], &originals("f", FILE)), patch);
+        assert_eq!(
+            reanchor(
+                &patch,
+                Format::ApplyPatch,
+                &files,
+                &[],
+                &originals("f", FILE)
+            ),
+            patch
+        );
     }
 
     #[test]
     fn a_diff_hunk_gets_the_real_lines_and_a_renumbered_header() {
         let file = "one\ntwo\nthree\nfour\nfive\nsix\n";
-        let diff = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -9,3 +9,3 @@ ctx\n two\n-thre\n+3\n four\n";
+        let diff =
+            "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -9,3 +9,3 @@ ctx\n two\n-thre\n+3\n four\n";
         let fixed = fix(diff, Format::GitDiff, "f", file);
         assert_eq!(
             fixed,
@@ -379,7 +444,8 @@ mod tests {
         use std::process::Command;
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("cvb-reanchor-{}-{unique}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("cvb-reanchor-{}-{unique}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("f"), file).unwrap();
@@ -393,7 +459,12 @@ mod tests {
             .spawn()
             .ok()?;
         use std::io::Write;
-        child.stdin.take().unwrap().write_all(diff.as_bytes()).unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(diff.as_bytes())
+            .unwrap();
         let ok = child.wait().unwrap().success();
         let out = ok.then(|| std::fs::read_to_string(dir.join("f")).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
@@ -416,6 +487,9 @@ mod tests {
         let diff = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,4 +1,4 @@\n one\n-tw0\n+TWO\n three\n four\n";
         assert_eq!(git_applies(file, diff), None);
         let fixed = fix(diff, Format::GitDiff, "f", file);
-        assert_eq!(git_applies(file, &fixed).as_deref(), Some("one\nTWO\nthree\nfour\n"));
+        assert_eq!(
+            git_applies(file, &fixed).as_deref(),
+            Some("one\nTWO\nthree\nfour\n")
+        );
     }
 }

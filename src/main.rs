@@ -3,7 +3,6 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 pub(crate) mod cascade;
-mod units;
 mod cli;
 pub(crate) mod clipboard;
 mod context;
@@ -11,14 +10,15 @@ mod control;
 mod focus;
 mod keybind;
 mod keyboard;
+mod units;
 // Patch parsing, review and failed-hunk recovery used by the PTY proxy.
+mod commit;
 #[allow(dead_code)]
 mod patch;
 mod pty;
 mod pull;
 mod shell;
 mod sound;
-mod commit;
 
 const DEFAULT_IGNORE_LIST: &str = "\
 # This file contains directory names that CVB excludes from directory inventories.
@@ -494,15 +494,7 @@ fn append_directory_entries(
                 continue;
             }
 
-            append_inventory_entry(
-                output,
-                &relative_path,
-                &name,
-                "dir",
-                "-",
-                &metadata,
-                "-",
-            )?;
+            append_inventory_entry(output, &relative_path, &name, "dir", "-", &metadata, "-")?;
 
             append_directory_entries(root, &entry_path, output, ignore)?;
         } else if metadata.is_file() {
@@ -516,15 +508,7 @@ fn append_directory_entries(
                 "-",
             )?;
         } else {
-            append_inventory_entry(
-                output,
-                &relative_path,
-                &name,
-                "other",
-                "-",
-                &metadata,
-                "-",
-            )?;
+            append_inventory_entry(output, &relative_path, &name, "other", "-", &metadata, "-")?;
         }
     }
 

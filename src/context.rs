@@ -54,13 +54,10 @@ pub(crate) fn initialize() {
     }
 }
 
-
 fn prepare_context_with(
     bash_source: &Path,
     will_chunk: impl FnOnce(&ClipboardBuffer) -> bool,
-    process: impl FnOnce(
-        &ClipboardBuffer,
-    ) -> Result<clipboard::ChunkSequenceOutcome, String>,
+    process: impl FnOnce(&ClipboardBuffer) -> Result<clipboard::ChunkSequenceOutcome, String>,
 ) -> Result<Outcome, String> {
     let manual = load_manual_text(Some(bash_source))?;
     let context = assemble_context(&manual)?;
@@ -96,8 +93,12 @@ pub(crate) fn load_manual_text(bash_source: Option<&Path>) -> Result<String, Str
     if bash_source.is_none() {
         let test_manual = Path::new(env!("CARGO_MANIFEST_DIR")).join(MANUAL_FILE);
         if test_manual.is_file() {
-            let contents = fs::read_to_string(&test_manual)
-                .map_err(|error| format!("CVB: unable to read manual {}: {error}", test_manual.display()))?;
+            let contents = fs::read_to_string(&test_manual).map_err(|error| {
+                format!(
+                    "CVB: unable to read manual {}: {error}",
+                    test_manual.display()
+                )
+            })?;
             if contents.is_empty() {
                 return Err(format!("CVB: manual is empty: {}", test_manual.display()));
             }
@@ -211,10 +212,7 @@ mod tests {
         let dir = TempDir::new("beside");
         let bash = installed_layout(dir.path(), "manual");
 
-        assert_eq!(
-            locate_manual(&bash).unwrap(),
-            dir.path().join(MANUAL_FILE)
-        );
+        assert_eq!(locate_manual(&bash).unwrap(), dir.path().join(MANUAL_FILE));
     }
 
     #[test]
@@ -347,7 +345,7 @@ mod tests {
             let seen = RefCell::new(Vec::new());
             prepare_context_with(
                 &bash,
-                    |_| false,
+                |_| false,
                 |buffer| {
                     seen.borrow_mut().extend_from_slice(buffer.as_bytes());
                     Ok(clipboard::ChunkSequenceOutcome::Completed)
@@ -395,7 +393,12 @@ mod tests {
         let dir = TempDir::new("parts");
         let bash = installed_layout(dir.path(), "manual");
 
-        let outcome = prepare_context_with(&bash, |_| true, |_| Ok(clipboard::ChunkSequenceOutcome::Completed)).unwrap();
+        let outcome = prepare_context_with(
+            &bash,
+            |_| true,
+            |_| Ok(clipboard::ChunkSequenceOutcome::Completed),
+        )
+        .unwrap();
 
         assert_eq!(outcome, Outcome::SentInParts);
     }
@@ -410,7 +413,10 @@ mod tests {
     fn bash_wrapper_no_longer_initializes_context() {
         let wrapper = include_str!("../data/cvb.bash");
 
-        assert!(!wrapper.contains("manual"), "wrapper still references the manual");
+        assert!(
+            !wrapper.contains("manual"),
+            "wrapper still references the manual"
+        );
 
         for line in wrapper.lines().filter(|line| line.contains("command cvb")) {
             assert!(

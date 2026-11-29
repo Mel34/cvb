@@ -6,13 +6,13 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
+use crate::commit::journal::resolve_state_dir;
 use crate::patch::paste::RejectReason;
 use crate::patch::picker::Picker;
 use crate::patch::run::{
     DEFAULT_TIMEOUT, Env, Report, open_picker, preview_patch_expecting, run_patch,
     run_patch_expecting,
 };
-use crate::commit::journal::resolve_state_dir;
 use crate::patch::text::is_escape_char;
 
 /// A key sequence nobody types. `data/cvb-control.bash` binds it to readline's
@@ -70,7 +70,7 @@ fn with_env<T>(shell_pid: i32, work: impl FnOnce(&Env) -> T) -> Result<T, String
         Ok(base) => base,
         Err(error) => {
             return Err(
-                Report::Rejected(format!("cannot find CVB's state directory: {error}")).to_text()
+                Report::Rejected(format!("cannot find CVB's state directory: {error}")).to_text(),
             );
         }
     };
@@ -93,7 +93,9 @@ pub(crate) fn apply_for_shell(
     shell_pid: i32,
     expected: &HashMap<String, String>,
 ) -> String {
-    match with_env(shell_pid, |env| run_patch_expecting(text, env, expected).to_text()) {
+    match with_env(shell_pid, |env| {
+        run_patch_expecting(text, env, expected).to_text()
+    }) {
         Ok(text) | Err(text) => text,
     }
 }
@@ -122,10 +124,12 @@ pub(crate) fn preview_for_shell(
     shell_pid: i32,
     expected: &HashMap<String, String>,
 ) -> Result<String, String> {
-    match with_env(shell_pid, |env| preview_patch_expecting(text, env, expected)) {
-        Ok(Report::Applied { files, output }) => {
-            Ok(format!("CVB patch would apply to {files} file(s):\n{output}"))
-        }
+    match with_env(shell_pid, |env| {
+        preview_patch_expecting(text, env, expected)
+    }) {
+        Ok(Report::Applied { files, output }) => Ok(format!(
+            "CVB patch would apply to {files} file(s):\n{output}"
+        )),
         Ok(other) => Err(other.to_text()),
         Err(text) => Err(text),
     }
@@ -188,7 +192,10 @@ mod tests {
         let text = String::from_utf8(bytes).unwrap();
         assert!(!text.contains('\u{1b}') && !text.contains('\u{7}') && !text.contains('\u{9b}'));
         assert!(!text.contains('\u{202e}') && !text.contains('\0'));
-        assert!(text.contains("\\u{1b}") && text.contains("\\u{7}"), "{text}");
+        assert!(
+            text.contains("\\u{1b}") && text.contains("\\u{7}"),
+            "{text}"
+        );
     }
 
     /// The bytes also feed CVB's screen model (hotkey screenshots), so they must
@@ -197,7 +204,9 @@ mod tests {
     fn screen_text_makes_a_sane_screen() {
         let mut screen = vt100::Parser::new(8, 40, 0);
         screen.process(b"\x1b[31m\xe2\x97\x8f\x1b[0m user$ ");
-        screen.process(&screen_bytes("CVB patch APPLIED files=1\nSuccess.\nM /p/a\x1b[2J\n"));
+        screen.process(&screen_bytes(
+            "CVB patch APPLIED files=1\nSuccess.\nM /p/a\x1b[2J\n",
+        ));
         let contents = screen.screen().contents();
         let rows: Vec<&str> = contents.lines().collect();
         assert_eq!(
@@ -214,7 +223,10 @@ mod tests {
     #[test]
     fn rejection_texts_follow_the_contract_and_name_the_remedy() {
         let text = rejection_text(RejectReason::Incomplete);
-        assert!(text.starts_with("CVB patch REJECTED: incomplete paste"), "{text}");
+        assert!(
+            text.starts_with("CVB patch REJECTED: incomplete paste"),
+            "{text}"
+        );
         assert!(text.contains("4 MB") && text.contains("split"), "{text}");
         assert!(rejection_text(RejectReason::NotUtf8).contains("not valid UTF-8"));
     }
@@ -223,10 +235,16 @@ mod tests {
     fn review_text_for_a_good_patch_is_screen_only_and_for_a_bad_one_a_rejection() {
         let good = "*** Begin Patch\n*** Delete File: a\n*** End Patch";
         let shown = review_screen(good).unwrap();
-        assert!(shown.contains("CVB patch REVIEW (apply_patch, 3 lines, 1 file): delete a"), "{shown}");
+        assert!(
+            shown.contains("CVB patch REVIEW (apply_patch, 3 lines, 1 file): delete a"),
+            "{shown}"
+        );
         let bad = "*** Begin Patch\n*** Delete File: ../a\n*** End Patch";
         let report = review_screen(bad).unwrap_err();
-        assert!(report.starts_with("CVB patch REJECTED: line 2: unsafe path"), "{report}");
+        assert!(
+            report.starts_with("CVB patch REJECTED: line 2: unsafe path"),
+            "{report}"
+        );
     }
 
     #[test]

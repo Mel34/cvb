@@ -141,7 +141,11 @@ enum FenceSniff {
 /// The fence line is three backticks and an optional language word, nothing else.
 fn sniff_fence(rest: &[u8], ended: bool) -> FenceSniff {
     let Some(newline) = rest.iter().position(|b| *b == b'\n') else {
-        return if ended { FenceSniff::No } else { FenceSniff::More };
+        return if ended {
+            FenceSniff::No
+        } else {
+            FenceSniff::More
+        };
     };
     let line = trim_cr(&rest[..newline]);
     let mut word = &line[FENCE.len()..];
@@ -197,7 +201,13 @@ fn strip_fence(mut body: Vec<u8>, skip: usize) -> Vec<u8> {
 /// Does `rest` (the paste without leading blank space) start a unified diff?
 /// `ended` says no more bytes will come.
 fn sniff_diff(rest: &[u8], ended: bool) -> DiffSniff {
-    let decide_more = |more: bool| if more && !ended { DiffSniff::More } else { DiffSniff::No };
+    let decide_more = |more: bool| {
+        if more && !ended {
+            DiffSniff::More
+        } else {
+            DiffSniff::No
+        }
+    };
     if rest.starts_with(DIFF_GIT) {
         return DiffSniff::Yes;
     }
@@ -894,7 +904,11 @@ mod tests {
 
     #[test]
     fn a_begin_line_alone_is_rejected_as_incomplete() {
-        for body in ["*** Begin Patch", "*** Begin Patch\n", "\n*** Begin Patch\r\n"] {
+        for body in [
+            "*** Begin Patch",
+            "*** Begin Patch\n",
+            "\n*** Begin Patch\r\n",
+        ] {
             let (events, _) = run(&wrapped(body), &[2], true);
             assert_eq!(
                 events,
@@ -975,10 +989,7 @@ mod tests {
         assert_eq!(r.on_timeout(), vec![PasteEvent::Forward(b"\x1b".to_vec())]);
         assert_eq!(r.pending(), Pending::Nothing);
         // Normal service resumes.
-        assert_eq!(
-            r.feed(b"a", true),
-            vec![PasteEvent::Forward(b"a".to_vec())]
-        );
+        assert_eq!(r.feed(b"a", true), vec![PasteEvent::Forward(b"a".to_vec())]);
     }
 
     #[test]
@@ -1006,7 +1017,10 @@ mod tests {
                 b"@@\n*** End Patch\x1b[201~ls".to_vec()
             )]
         );
-        assert_eq!(r.feed(b"\n", true), vec![PasteEvent::Forward(b"\n".to_vec())]);
+        assert_eq!(
+            r.feed(b"\n", true),
+            vec![PasteEvent::Forward(b"\n".to_vec())]
+        );
     }
 
     #[test]
@@ -1072,7 +1086,9 @@ mod tests {
         for _ in 0..500 {
             let mut sizes = Vec::new();
             for _ in 0..8 {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 sizes.push(1 + (seed >> 33) as usize % 13);
             }
             let (events, r) = run(&input, &sizes, true);
@@ -1085,7 +1101,10 @@ mod tests {
     const PLAIN_DIFF: &str = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new";
 
     fn diff_events(text: &str) -> Vec<PasteEvent> {
-        vec![PasteEvent::Patch(format!("{}\n", text.trim_end_matches('\n')))]
+        vec![PasteEvent::Patch(format!(
+            "{}\n",
+            text.trim_end_matches('\n')
+        ))]
     }
 
     #[test]
@@ -1107,15 +1126,23 @@ mod tests {
         // A final context line that is a single space survives.
         let with_blank_context = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-a\n+b\n ";
         let (events, _) = run(&wrapped(with_blank_context), &[usize::MAX], true);
-        assert_eq!(events, vec![PasteEvent::Patch(format!("{with_blank_context}\n"))]);
+        assert_eq!(
+            events,
+            vec![PasteEvent::Patch(format!("{with_blank_context}\n"))]
+        );
     }
 
     #[test]
     fn a_diff_with_crlf_lines_is_kept_as_pasted() {
         let crlf = DIFF.replace('\n', "\r\n");
         let (events, _) = run(&wrapped(&crlf), &[usize::MAX], true);
-        let [PasteEvent::Patch(text)] = events.as_slice() else { panic!("{events:?}") };
-        assert!(text.starts_with("diff --git a/a.txt b/a.txt\r\n") && text.ends_with("+new\n"), "{text:?}");
+        let [PasteEvent::Patch(text)] = events.as_slice() else {
+            panic!("{events:?}")
+        };
+        assert!(
+            text.starts_with("diff --git a/a.txt b/a.txt\r\n") && text.ends_with("+new\n"),
+            "{text:?}"
+        );
     }
 
     #[test]
@@ -1130,13 +1157,13 @@ mod tests {
     #[test]
     fn pastes_that_only_resemble_a_diff_reach_the_shell_as_plain_input() {
         let cases = [
-            "---\ntitle: notes\n---\n",         // YAML front matter
-            "--- some markdown rule\n",           // not an a/ path
-            "--- a/x\nnot a plus line\n",         // no +++ after ---
-            "--- notes\n+++ more notes\n",        // a ---/+++ pair, but not a/ paths
-            "--- a/x",                             // cut right there
-            "diff -u old new\n",                  // classic diff command line
-            "diff --gi",                           // cut inside the marker
+            "---\ntitle: notes\n---\n",    // YAML front matter
+            "--- some markdown rule\n",    // not an a/ path
+            "--- a/x\nnot a plus line\n",  // no +++ after ---
+            "--- notes\n+++ more notes\n", // a ---/+++ pair, but not a/ paths
+            "--- a/x",                     // cut right there
+            "diff -u old new\n",           // classic diff command line
+            "diff --gi",                   // cut inside the marker
             "difference between the two\n",
             "- item\n- item\n",
             "+++ b/x\n",
@@ -1183,7 +1210,8 @@ mod tests {
         assert_eq!(r.pending(), Pending::Nothing);
     }
 
-    const DIFF_BODY: &str = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n";
+    const DIFF_BODY: &str =
+        "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n";
 
     #[test]
     fn a_patch_in_a_markdown_fence_is_recognised_without_the_fence() {
@@ -1225,7 +1253,10 @@ mod tests {
         ] {
             let (events, _) = run(&wrapped(body), &[3], true);
             assert_eq!(forwarded(&events), body.as_bytes(), "{body:?}");
-            assert!(!events.iter().any(|e| matches!(e, PasteEvent::Patch(_))), "{body:?}");
+            assert!(
+                !events.iter().any(|e| matches!(e, PasteEvent::Patch(_))),
+                "{body:?}"
+            );
         }
     }
 
@@ -1233,7 +1264,10 @@ mod tests {
     fn explanation_text_after_a_fenced_patch_keeps_the_paste_from_being_applied() {
         let body = format!("```\n{PATCH}\n```\nThis changes a.txt.\n");
         let (events, _) = run(&wrapped(&body), &[4096], true);
-        assert!(!events.iter().any(|e| matches!(e, PasteEvent::Patch(_))), "{events:?}");
+        assert!(
+            !events.iter().any(|e| matches!(e, PasteEvent::Patch(_))),
+            "{events:?}"
+        );
     }
 
     #[test]
