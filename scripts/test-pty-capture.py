@@ -881,6 +881,29 @@ fi""",
                 bracketed_payload,
             )
 
+            # A command paste may arrive in separate bursts. The ordinary
+            # command buffer must not inherit the shorter patch-recognition
+            # timeout while waiting for its closing bracketed-paste marker.
+            delayed_before = len(clipboard_files(clipboard_dir))
+            delayed_body = b"printf 'PTY_DELAYED_BRACKETED_PASTE\\n'\\n"
+            os.write(master, b"\\x1b[200~" + delayed_body)
+            time.sleep(2.1)
+            os.write(master, b"\\x1b[201~")
+            delayed_payloads = wait_for_payload(
+                clipboard_dir, delayed_before + 1
+            )
+            delayed_payload = delayed_payloads[delayed_before]
+            check(
+                "delayed bracketed paste produces one complete command-block report",
+                len(clipboard_files(clipboard_dir)) == delayed_before + 1
+                and all(item in delayed_payload for item in (
+                    b"Command 1/1: printf 'PTY_DELAYED_BRACKETED_PASTE",
+                    b"PTY_DELAYED_BRACKETED_PASTE",
+                    b"Command block: 1 passed, 0 failed, 0 incomplete.",
+                )),
+                delayed_payload,
+            )
+
             # Commands that span lines are grouped by the shell, not by CVB:
             # compound commands, comments, blank lines, heredocs, quoted
             # strings and backslash continuations each count once.
