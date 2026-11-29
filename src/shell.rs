@@ -277,6 +277,64 @@ mod cwd_sync_tests {
     }
 
     #[test]
+    fn cvb_wrapper_returns_parent_shell_to_child_directory() {
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = test_directory("wrapper");
+        let parent = root.join("parent");
+        let final_dir = root.join("child final with 'quotes'\nand newline");
+        let runtime = root.join("runtime");
+        let fake_bin = root.join("bin");
+        fs::create_dir_all(&parent).unwrap();
+        fs::create_dir_all(&final_dir).unwrap();
+        fs::create_dir_all(&runtime).unwrap();
+        fs::create_dir_all(&fake_bin).unwrap();
+
+        let fake_cvb = fake_bin.join("cvb");
+        fs::write(
+            &fake_cvb,
+            "#!/usr/bin/env bash\nprintf 'CVB_FINAL_PWD=%q\\n' \"$CVB_TEST_FINAL\" > \"$CVB_CWD_FILE\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_cvb, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut path = OsString::from(&fake_bin);
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+
+        let script = format!(
+            "set -o history\nsource {}\ncd -- \"$CVB_TEST_PARENT\"\ncvb\nprintf 'BEGIN%sEND:%s:%s' \"$PWD\" \"${CVB_CWD_FILE-unset}\" \"${CVB_ACTIVE-unset}\"",
+            bash_quote(&wrapper_script())
+        );
+        let output = Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", &script])
+            .env("PATH", path)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("CVB_TEST_PARENT", &parent)
+            .env("CVB_TEST_FINAL", &final_dir)
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "bash failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            output.stdout,
+            format!("BEGIN{}END:unset:unset", final_dir.display()).as_bytes()
+        );
+        assert_eq!(
+            fs::read_dir(runtime.join("cvb")).unwrap().count(),
+            0,
+            "the wrapper must clean up all handoff and shell-state files"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn parent_restore_uses_reported_path_and_falls_back_when_it_disappears() {
         let root = test_directory("restore");
         let parent = root.join("parent");
