@@ -270,7 +270,7 @@ mod cwd_sync_tests {
         assert!(exit_marker.exists(), "the user's EXIT trap must still run");
 
         let readback = format!(
-            "source {}; printf '%s' \"$CVB_FINAL_PWD\"",
+            "base64 -d < {}",
             bash_quote(&cwd_file)
         );
         let output = Command::new("bash")
@@ -301,7 +301,7 @@ mod cwd_sync_tests {
         let fake_cvb = fake_bin.join("cvb");
         fs::write(
             &fake_cvb,
-            "#!/usr/bin/env bash\nprintf 'CVB_FINAL_PWD=%q\\n' \"$CVB_TEST_FINAL\" > \"$CVB_CWD_FILE\"\nexit 7\n",
+            "#!/usr/bin/env bash\nprintf '%s' \"$CVB_TEST_FINAL\" | base64 -w 0 > \"$CVB_CWD_FILE\"\nprintf '\\n' >> \"$CVB_CWD_FILE\"\nexit 7\n",
         )
         .unwrap();
         fs::set_permissions(&fake_cvb, fs::Permissions::from_mode(0o755)).unwrap();
@@ -356,7 +356,7 @@ mod cwd_sync_tests {
         fs::create_dir_all(&parent).unwrap();
         fs::create_dir_all(&final_dir).unwrap();
 
-        let write_state = "printf 'CVB_FINAL_PWD=%q' \"$CVB_TEST_FINAL\" > \"$CVB_CWD_FILE\"";
+        let write_state = "printf '%s' \"$CVB_TEST_FINAL\" | base64 -w 0 > \"$CVB_CWD_FILE\"; printf '\\n' >> \"$CVB_CWD_FILE\"";
         let output = run_bash(
             &write_state,
             &[("CVB_TEST_FINAL", &final_dir), ("CVB_CWD_FILE", &cwd_file)],
@@ -408,7 +408,7 @@ mod cwd_sync_tests {
         fs::create_dir_all(&final_dir).unwrap();
         fs::create_dir_all(&home).unwrap();
 
-        let write_state = "printf 'CVB_FINAL_PWD=%q' \"$CVB_TEST_FINAL\" > \"$CVB_CWD_FILE\"";
+        let write_state = "printf '%s' \"$CVB_TEST_FINAL\" | base64 -w 0 > \"$CVB_CWD_FILE\"; printf '\\n' >> \"$CVB_CWD_FILE\"";
         let output = run_bash(
             write_state,
             &[("CVB_TEST_FINAL", &final_dir), ("CVB_CWD_FILE", &cwd_file)],
