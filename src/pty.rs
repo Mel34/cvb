@@ -5,7 +5,7 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nix::ioctl_read_bad;
 use nix::ioctl_write_ptr_bad;
@@ -24,6 +24,7 @@ ioctl_read_bad!(tiocgwinsz, libc::TIOCGWINSZ, Winsize);
 ioctl_write_ptr_bad!(tiocswinsz, libc::TIOCSWINSZ, Winsize);
 
 const CONTROL_FD: i32 = 3;
+const COMMAND_BLOCK_NOTIFICATION_THRESHOLD: Duration = Duration::from_secs(30);
 
 const DEFAULT_SKIP_LIST: &str = "\
 # Commands listed here (one name per line) do not replace the clipboard when
@@ -106,6 +107,10 @@ struct CommandBlockCapture {
     /// Lines of the command the shell is still reading.
     open: Vec<String>,
     results: Vec<BlockResult>,
+    /// When the first command in the pasted block actually started.
+    started_at: Option<Instant>,
+    /// At least one command in this block was actually executed.
+    executed_any: bool,
 }
 
 fn is_command_line(line: &str) -> bool {
@@ -145,7 +150,14 @@ impl CommandBlockCapture {
             consumed: 0,
             open: Vec::new(),
             results: Vec::new(),
+            started_at: None,
+            executed_any: false,
         }
+    }
+
+    /// Start timing once, when the shell begins executing this pasted block.
+    fn command_started(&mut self) {
+        self.started_at.get_or_insert_with(Instant::now);
     }
 
     /// The shell read the next line and wants more input for the command.
@@ -167,11 +179,14 @@ impl CommandBlockCapture {
         }
 
         match executed {
-            Some((status, rendered)) => self.results.push(BlockResult {
-                source,
-                status,
-                rendered,
-            }),
+            Some((status, rendered)) => {
+                self.executed_any = true;
+                self.results.push(BlockResult {
+                    source,
+                    status,
+                    rendered,
+                });
+            }
             None if source.iter().any(|line| is_command_line(line)) => {
                 // A syntax error, for example. Blank lines and comments leave
                 // the status of the previous command, so only real input counts.
@@ -192,6 +207,91 @@ impl CommandBlockCapture {
     /// paste ended inside a compound command.
     fn finished(&self) -> bool {
         self.consumed >= self.lines.len()
+    }
+}
+
+fn should_notify_command_block_completion(elapsed: Duration, terminal_unfocused: bool) -> bool {
+    terminal_unfocused && elapsed > COMMAND_BLOCK_NOTIFICATION_THRESHOLD
+}
+
+/// Notify once, when a pasted block containing executed commands is complete.
+/// Unknown focus state is deliberately treated as focused: never make noise
+/// unless CVB has positively observed that this terminal lost focus.
+fn notify_command_block_completion(
+    block: &CommandBlockCapture,
+    terminal_unfocused: bool,
+    sound: Option<&SoundPlayer>,
+) {
+    if !block.executed_any {
+        return;
+    }
+
+    let Some(started_at) = block.started_at else {
+        return;
+    };
+    let elapsed = started_at.elapsed();
+    if !should_notify_command_block_completion(elapsed, terminal_unfocused) {
+        return;
+    }
+
+    debug_log(
+        "command_block_completion_notification",
+        &format!(
+            "elapsed_ms={} terminal_unfocused=true sound_available={}",
+            elapsed.as_millis(),
+            sound.is_some()
+        ),
+    );
+
+    if let Some(sound) = sound {
+        sound.play("complete");
+    }
+}
+
+#[cfg(test)]
+mod command_block_notification_tests {
+    use super::{
+        COMMAND_BLOCK_NOTIFICATION_THRESHOLD, CommandBlockCapture,
+        should_notify_command_block_completion,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn completion_at_thirty_seconds_does_not_notify() {
+        assert!(!should_notify_command_block_completion(
+            COMMAND_BLOCK_NOTIFICATION_THRESHOLD,
+            true
+        ));
+    }
+
+    #[test]
+    fn completion_after_thirty_seconds_notifies_only_when_unfocused() {
+        let elapsed = COMMAND_BLOCK_NOTIFICATION_THRESHOLD + Duration::from_millis(1);
+        assert!(should_notify_command_block_completion(elapsed, true));
+        assert!(!should_notify_command_block_completion(elapsed, false));
+    }
+
+    #[test]
+    fn only_blocks_that_executed_a_command_are_notification_candidates() {
+        let mut block = CommandBlockCapture::new(b"true\n");
+        assert!(!block.executed_any);
+        assert!(block.started_at.is_none());
+
+        block.command_started();
+        let first_start = block.started_at;
+        block.command_started();
+        assert_eq!(block.started_at, first_start);
+
+        block.line_completes(Some((0, Vec::new())), 0);
+        assert!(block.executed_any);
+    }
+
+    #[test]
+    fn short_command_blocks_never_notify() {
+        assert!(!should_notify_command_block_completion(
+            Duration::from_secs(2),
+            true
+        ));
     }
 }
 
@@ -2254,6 +2354,9 @@ fn proxy(
                     }
 
                     MarkerEvent::Start => {
+                        if let Some(block) = command_block.as_mut() {
+                            block.command_started();
+                        }
                         let capturing_before = capture.capturing;
                         skip_requested = false;
                         capture.start();
@@ -2287,6 +2390,11 @@ fn proxy(
                             if let Some(block) = command_block.as_mut() {
                                 block.line_completes(None, status);
                                 if block.finished() {
+                                    notify_command_block_completion(
+                                        block,
+                                        focus.as_ref().is_some_and(|focus| !focus.is_focused()),
+                                        sound,
+                                    );
                                     let rendered = render_command_block_report(block);
                                     let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
                                     retain_or_dispatch_capture(
@@ -2333,6 +2441,11 @@ fn proxy(
                             );
 
                             if block.finished() {
+                                notify_command_block_completion(
+                                    block,
+                                    focus.as_ref().is_some_and(|focus| !focus.is_focused()),
+                                    sound,
+                                );
                                 let rendered = render_command_block_report(block);
                                 let captured_bytes = rendered.len();
                                 let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
