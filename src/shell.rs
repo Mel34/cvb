@@ -282,7 +282,6 @@ mod cwd_sync_tests {
 
     #[test]
     fn cvb_wrapper_returns_parent_shell_to_child_directory() {
-        use std::ffi::OsString;
         use std::os::unix::fs::PermissionsExt;
 
         let root = test_directory("wrapper");
@@ -308,7 +307,7 @@ mod cwd_sync_tests {
         path.push(std::env::var_os("PATH").unwrap_or_default());
 
         let script = format!(
-            "set -o history\nsource {}\ncd -- \"$CVB_TEST_PARENT\"\nif cvb; then status=0; else status=$?; fi\nprintf 'BEGIN%sEND:%s:%s:%s' \"$PWD\" \"$status\" \"${CVB_CWD_FILE-unset}\" \"${CVB_ACTIVE-unset}\"",
+            "set -o history\nsource {}\ncd -- \"$CVB_TEST_PARENT\"\nif cvb; then status=0; else status=$?; fi\nprintf 'BEGIN%sEND:%s:%s:%s:%s' \"$PWD\" \"$status\" \"${CVB_CWD_FILE-unset}\" \"${CVB_ACTIVE-unset}\" \"${CVB_PARENT_HISTORY_FILE-unset}\"",
             bash_quote(&wrapper_script())
         );
         let output = Command::new("bash")
@@ -317,6 +316,7 @@ mod cwd_sync_tests {
             .env("XDG_RUNTIME_DIR", &runtime)
             .env("CVB_TEST_PARENT", &parent)
             .env("CVB_TEST_FINAL", &final_dir)
+            .env("CVB_PARENT_HISTORY_FILE", "previous-parent-history")
             .env_remove("CVB_ACTIVE")
             .env_remove("CVB_CWD_FILE")
             .env_remove("CVB_HISTORY_FILE")
@@ -333,7 +333,11 @@ mod cwd_sync_tests {
         );
         assert_eq!(
             output.stdout.as_slice(),
-            format!("BEGIN{}END:7:unset:unset", final_dir.display()).as_bytes()
+            format!(
+                "BEGIN{}END:7:unset:unset:previous-parent-history",
+                final_dir.display()
+            )
+            .as_bytes()
         );
         assert_eq!(
             fs::read_dir(runtime.join("cvb")).unwrap().count(),
