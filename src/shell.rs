@@ -248,7 +248,7 @@ mod cwd_sync_tests {
              cd -- \"$CVB_TEST_FIRST\"\n\
              cvb_control_prompt >/dev/null\n\
              cd -- \"$CVB_TEST_FINAL\"\n\
-             exit 0",
+             exit 23",
             bash_quote(&control_script())
         );
         let output = run_bash(
@@ -262,9 +262,10 @@ mod cwd_sync_tests {
                 ("HISTFILE", &history_file),
             ],
         );
-        assert!(
-            output.status.success(),
-            "bash failed: {}",
+        assert_eq!(
+            output.status.code(),
+            Some(23),
+            "the user's EXIT trap must not replace the original exit status: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(exit_marker.exists(), "the user's EXIT trap must still run");
@@ -317,8 +318,8 @@ mod cwd_sync_tests {
             .env("CVB_TEST_PARENT", &parent)
             .env("CVB_TEST_FINAL", &final_dir)
             .env("CVB_PARENT_HISTORY_FILE", "previous-parent-history")
+            .env("CVB_CWD_FILE", "previous-cwd-file")
             .env_remove("CVB_ACTIVE")
-            .env_remove("CVB_CWD_FILE")
             .env_remove("CVB_HISTORY_FILE")
             .env_remove("CVB_INIT_FILE")
             .env_remove("HISTFILE")
@@ -333,7 +334,7 @@ mod cwd_sync_tests {
         assert_eq!(
             output.stdout.as_slice(),
             format!(
-                "BEGIN{}END:7:unset:unset:previous-parent-history",
+                "BEGIN{}END:7:previous-cwd-file:unset:previous-parent-history",
                 final_dir.display()
             )
             .as_bytes()
