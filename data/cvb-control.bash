@@ -47,7 +47,7 @@ cvb_control_exit() {
     cvb_control_save_directory
 
     if [[ -n $CVB_SAVED_EXIT_COMMAND ]]; then
-        if cvb_control_restore_status "$status"; then
+        if (exit "$status"); then
             eval "$CVB_SAVED_EXIT_COMMAND" || :
         else
             eval "$CVB_SAVED_EXIT_COMMAND" || :
