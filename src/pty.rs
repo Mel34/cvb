@@ -2084,25 +2084,9 @@ fn proxy(
                 Err(error) => return Err(format!("CVB: PTY poll failed: {error}")),
             }
 
-            // An incomplete focus-report prefix may actually be an Escape key or
-            // another terminal sequence. Release it after the short ambiguity window.
-            let now = Instant::now();
-            let focus_prefix = focus_reports.flush_if_due(now);
-            if !focus_prefix.is_empty() {
-                let events = patch_input.feed(&focus_prefix, !capture.capturing, now);
-                dispatch_paste_events(
-                    events,
-                    master,
-                    child,
-                    &stdout,
-                    &mut screen_terminal,
-                    &mut patch_state,
-                    &mut command_block,
-                )?;
-            }
-
             // A held partial marker (an Escape key) or a stalled patch paste goes to
             // the shell once its deadline has passed.
+            let now = Instant::now();
             let due = patch_input.flush_if_due(now);
             if !due.is_empty() {
                 dispatch_paste_events(
@@ -2306,6 +2290,24 @@ fn proxy(
                 .intersects(nix::poll::PollFlags::POLLHUP | nix::poll::PollFlags::POLLERR)
             {
                 break;
+            }
+
+            // Process readable stdin before expiring an ambiguous focus-report
+            // prefix. The final report byte may already be waiting even when
+            // poll() returns after the prefix deadline.
+            let now = Instant::now();
+            let focus_prefix = focus_reports.flush_if_due(now);
+            if !focus_prefix.is_empty() {
+                let events = patch_input.feed(&focus_prefix, !capture.capturing, now);
+                dispatch_paste_events(
+                    events,
+                    master,
+                    child,
+                    &stdout,
+                    &mut screen_terminal,
+                    &mut patch_state,
+                    &mut command_block,
+                )?;
             }
 
             if master_events.intersects(

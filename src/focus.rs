@@ -454,6 +454,26 @@ mod tests {
     }
 
     #[test]
+    fn completing_report_wins_over_expired_timeout() {
+        let mut parser = ReportParser::default();
+        let start = Instant::now();
+
+        let (bytes, events) = parser.feed(b"\x1b[", start);
+        assert!(bytes.is_empty());
+        assert!(events.is_empty());
+
+        // Simulate stdin becoming readable just as the deadline expires.
+        let deadline = start + PARTIAL_REPORT_WAIT;
+        let (bytes, events) = parser.feed(b"I", deadline);
+
+        assert!(bytes.is_empty());
+        assert_eq!(events, vec![FocusEvent::In]);
+
+        // The consumed prefix must not subsequently be released as input.
+        assert!(parser.flush_if_due(deadline).is_empty());
+    }
+
+    #[test]
     fn notices_the_mode_number_even_across_reads() {
         let mut watcher = ModeWatcher::default();
         assert!(!watcher.mentions_mode(b"hello \x1b[?25h"));
