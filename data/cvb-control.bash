@@ -18,7 +18,7 @@ cvb_control_save_directory() {
 
     [[ -n ${CVB_CWD_FILE-} ]] || return 0
 
-    if [[ -z $directory || ! $directory -ef . ]]; then
+    if [[ -z $directory || $directory != /* || ! $directory -ef . ]]; then
         # NUL-delimited reading preserves trailing newlines in physical paths.
         IFS= read -r -d '' directory < <(pwd -P 2>/dev/null; printf '\0') || return 0
         [[ -n $directory ]] || return 0
