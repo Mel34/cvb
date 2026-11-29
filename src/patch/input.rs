@@ -173,6 +173,29 @@ mod tests {
     }
 
     #[test]
+    fn an_unclassified_paste_survives_the_patch_stall_window() {
+        let mut input = PatchInput::new(true);
+        let start = Instant::now();
+
+        assert!(input.feed(b"\\x1b[200~", true, start).is_empty());
+        assert_eq!(input.poll_timeout_ms(start), Some(30_000));
+        assert!(input
+            .flush_if_due(start + PASTE_STALL_WAIT)
+            .is_empty());
+
+        let body = b"printf 'arrived after a pause'\\n";
+        assert!(input
+            .feed(body, true, start + Duration::from_secs(3))
+            .is_empty());
+        assert_eq!(
+            input.feed(b"\\x1b[201~", true, start + Duration::from_secs(3)),
+            vec![PasteEvent::CommandBlock {
+                body: body.to_vec(),
+            }]
+        );
+    }
+
+    #[test]
     fn a_complete_patch_leaves_no_deadline() {
         let mut input = PatchInput::new(true);
         let now = Instant::now();
