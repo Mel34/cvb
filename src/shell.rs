@@ -313,6 +313,12 @@ mod cwd_sync_tests {
             .env("XDG_RUNTIME_DIR", &runtime)
             .env("CVB_TEST_PARENT", &parent)
             .env("CVB_TEST_FINAL", &final_dir)
+            .env_remove("CVB_ACTIVE")
+            .env_remove("CVB_CWD_FILE")
+            .env_remove("CVB_HISTORY_FILE")
+            .env_remove("CVB_PARENT_HISTORY_FILE")
+            .env_remove("CVB_INIT_FILE")
+            .env_remove("HISTFILE")
             .output()
             .unwrap();
 
