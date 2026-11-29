@@ -53,6 +53,8 @@ cvb() {
         local previous_cvb_active=${CVB_ACTIVE+x}
         local previous_cvb_active_value=${CVB_ACTIVE-}
         local previous_cvb_history_file=${CVB_HISTORY_FILE-}
+        local previous_cvb_parent_history_file=${CVB_PARENT_HISTORY_FILE-}
+        local previous_cvb_parent_history_file_set=${CVB_PARENT_HISTORY_FILE+x}
         local previous_cvb_cwd_file=${CVB_CWD_FILE-}
         local previous_cvb_cwd_file_set=${CVB_CWD_FILE+x}
 
@@ -157,6 +159,12 @@ cvb() {
             export CVB_HISTORY_FILE="$previous_cvb_history_file"
         else
             unset CVB_HISTORY_FILE
+        fi
+
+        if [[ -n $previous_cvb_parent_history_file_set ]]; then
+            export CVB_PARENT_HISTORY_FILE="$previous_cvb_parent_history_file"
+        else
+            unset CVB_PARENT_HISTORY_FILE
         fi
 
         if [[ -n $previous_cvb_cwd_file_set ]]; then
