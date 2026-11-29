@@ -3,8 +3,9 @@
 //! [`PasteRecognizer`](crate::patch::paste::PasteRecognizer) is pure and never
 //! looks at a clock. The proxy has to flush what the recognizer holds when the
 //! terminal goes quiet: a few bytes that might start a paste marker (an Escape
-//! key press) after a moment, a patch paste that stopped arriving after a few
-//! seconds. This wrapper turns that into one deadline the poll loop can sleep on.
+//! key press) after a moment, a patch paste after a short stall, or an ordinary
+//! command paste after a longer stall. This wrapper turns that into one deadline
+//! the poll loop can sleep on.
 
 use std::time::{Duration, Instant};
 
