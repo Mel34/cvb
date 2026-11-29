@@ -269,10 +269,7 @@ mod cwd_sync_tests {
         );
         assert!(exit_marker.exists(), "the user's EXIT trap must still run");
 
-        let readback = format!(
-            "base64 -d < {}",
-            bash_quote(&cwd_file)
-        );
+        let readback = format!("base64 -d < {}", bash_quote(&cwd_file));
         let output = Command::new("bash")
             .args(["--noprofile", "--norc", "-c", &readback])
             .output()
