@@ -3,8 +3,9 @@
 //! [`PasteRecognizer`](crate::patch::paste::PasteRecognizer) is pure and never
 //! looks at a clock. The proxy has to flush what the recognizer holds when the
 //! terminal goes quiet: a few bytes that might start a paste marker (an Escape
-//! key press) after a moment, a patch paste that stopped arriving after a few
-//! seconds. This wrapper turns that into one deadline the poll loop can sleep on.
+//! key press) after a moment, a patch paste after a short stall, or an ordinary
+//! command paste after a longer stall. This wrapper turns that into one deadline
+//! the poll loop can sleep on.
 
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,9 @@ use crate::patch::paste::{PasteEvent, PasteRecognizer, Pending};
 /// How long a lone Escape (or other partial marker) is held.
 pub(crate) const PARTIAL_MARKER_WAIT: Duration = Duration::from_millis(30);
 /// How long a possible patch may stay silent before it is passed through.
-pub(crate) const PASTE_STALL_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const PATCH_STALL_WAIT: Duration = Duration::from_secs(2);
+/// Ordinary command pastes get time to complete even when clipboard delivery pauses.
+pub(crate) const COMMAND_PASTE_STALL_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub(crate) struct PatchInput {
@@ -67,7 +70,8 @@ impl PatchInput {
         self.deadline = match self.recognizer.pending() {
             Pending::Nothing => None,
             Pending::PartialMarker => Some(now + PARTIAL_MARKER_WAIT),
-            Pending::Paste => Some(now + PASTE_STALL_WAIT),
+            Pending::Paste => Some(now + PATCH_STALL_WAIT),
+            Pending::CommandPaste => Some(now + COMMAND_PASTE_STALL_WAIT),
         };
     }
 }
@@ -134,11 +138,63 @@ mod tests {
                 .flush_if_due(t0 + Duration::from_millis(2100))
                 .is_empty()
         );
-        let events = input.flush_if_due(t1 + PASTE_STALL_WAIT);
+        let events = input.flush_if_due(t1 + PATCH_STALL_WAIT);
         let mut expected = head.to_vec();
         expected.extend_from_slice(b"@@\n");
         assert_eq!(forwarded(&events), expected);
-        assert_eq!(input.poll_timeout_ms(t1 + PASTE_STALL_WAIT), None);
+        assert_eq!(input.poll_timeout_ms(t1 + PATCH_STALL_WAIT), None);
+    }
+
+    #[test]
+    fn ordinary_command_paste_survives_the_patch_stall_window() {
+        let mut input = PatchInput::new(true);
+        let start = Instant::now();
+        let body = b"printf 'delayed command paste'\n";
+
+        assert!(
+            input
+                .feed(b"\x1b[200~printf 'delayed command paste'\n", true, start)
+                .is_empty()
+        );
+        assert_eq!(input.poll_timeout_ms(start), Some(30_000));
+
+        // A command paste is not abandoned by the shorter patch timeout.
+        assert!(input.flush_if_due(start + PATCH_STALL_WAIT).is_empty());
+
+        // Even if the closing marker arrives exactly at the command deadline,
+        // readable input is consumed before the deadline is expired.
+        let deadline = start + COMMAND_PASTE_STALL_WAIT;
+        assert_eq!(
+            input.feed(b"\x1b[201~", true, deadline),
+            vec![PasteEvent::CommandBlock {
+                body: body.to_vec(),
+            }]
+        );
+        assert!(input.flush_if_due(deadline).is_empty());
+        assert_eq!(input.poll_timeout_ms(deadline), None);
+    }
+
+    #[test]
+    fn an_unclassified_paste_survives_the_patch_stall_window() {
+        let mut input = PatchInput::new(true);
+        let start = Instant::now();
+
+        assert!(input.feed(b"\x1b[200~", true, start).is_empty());
+        assert_eq!(input.poll_timeout_ms(start), Some(30_000));
+        assert!(input.flush_if_due(start + PATCH_STALL_WAIT).is_empty());
+
+        let body = b"printf 'arrived after a pause'\n";
+        assert!(
+            input
+                .feed(body, true, start + Duration::from_secs(3))
+                .is_empty()
+        );
+        assert_eq!(
+            input.feed(b"\x1b[201~", true, start + Duration::from_secs(3)),
+            vec![PasteEvent::CommandBlock {
+                body: body.to_vec(),
+            }]
+        );
     }
 
     #[test]

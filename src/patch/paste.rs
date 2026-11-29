@@ -28,8 +28,10 @@
 pub(crate) const PASTE_START: &[u8] = b"\x1b[200~";
 /// End of a bracketed paste.
 pub(crate) const PASTE_END: &[u8] = b"\x1b[201~";
-/// Largest paste that is held back (below the 4 MB Mutter clipboard truncation).
+/// Largest patch paste held for recognition (below Mutter's 4 MB clipboard limit).
 pub(crate) const MAX_PATCH_BYTES: usize = 3 * 1024 * 1024;
+/// Ordinary command pastes are independent of patch size and may be substantially larger.
+pub(crate) const MAX_COMMAND_PASTE_BYTES: usize = 16 * 1024 * 1024;
 
 const BEGIN: &[u8] = b"*** Begin Patch";
 const DIFF_GIT: &[u8] = b"diff --git ";
@@ -69,8 +71,10 @@ pub(crate) enum Pending {
     /// A few bytes that might be the start of a paste marker (for example a lone
     /// Escape key). Flush after a very short wait.
     PartialMarker,
-    /// A paste that may still be a patch. Flush after a longer wait.
+    /// A paste that may still be a patch. Flush after the patch wait.
     Paste,
+    /// An unclassified or ordinary command paste waiting for its closing marker.
+    CommandPaste,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,7 +259,8 @@ impl PasteRecognizer {
     /// Reports what is held back.
     pub(crate) fn pending(&self) -> Pending {
         match self.state {
-            State::Sniff | State::CommandBuffer | State::Buffer => Pending::Paste,
+            State::Sniff | State::CommandBuffer => Pending::CommandPaste,
+            State::Buffer => Pending::Paste,
             State::Normal | State::Foreign if !self.buf.is_empty() => Pending::PartialMarker,
             _ => Pending::Nothing,
         }
@@ -354,10 +359,6 @@ impl PasteRecognizer {
 
     /// Sniff: decide whether the paste can still be a patch.
     fn step_sniff(&mut self, events: &mut Vec<PasteEvent>) -> bool {
-        if self.buf.len() > MAX_PATCH_BYTES {
-            self.give_up(events);
-            return true;
-        }
         let end = self.find_end();
         let content_len = end.unwrap_or(self.buf.len());
         let content = &self.buf[self.fence_skip.min(content_len)..content_len];
@@ -374,7 +375,7 @@ impl PasteRecognizer {
             && rest.len() < FENCE.len()
             && FENCE.starts_with(rest)
         {
-            return false; // the start of a fence may be split across reads
+            return self.wait_for_patch_or_give_up(events); // fence may be split across reads
         }
         if self.fence_skip == 0 && rest.starts_with(FENCE) {
             match sniff_fence(rest, end.is_some()) {
@@ -382,7 +383,7 @@ impl PasteRecognizer {
                     self.fence_skip = skip + inner;
                     return true;
                 }
-                FenceSniff::More => return false,
+                FenceSniff::More => return self.wait_for_patch_or_give_up(events),
                 FenceSniff::No => {}
             }
         }
@@ -399,7 +400,7 @@ impl PasteRecognizer {
                     self.not_a_patch(end, events);
                     true
                 }
-                DiffSniff::More => false,
+                DiffSniff::More => self.wait_for_patch_or_give_up(events),
             };
         }
         self.kind = Kind::Envelope;
@@ -410,7 +411,7 @@ impl PasteRecognizer {
                 self.not_a_patch(end, events);
                 return true;
             }
-            return false; // need more bytes
+            return self.wait_for_patch_or_give_up(events); // need more bytes
         }
         if &rest[..BEGIN.len()] != BEGIN {
             self.not_a_patch(end, events);
@@ -427,13 +428,26 @@ impl PasteRecognizer {
                 self.state = State::Buffer;
                 true
             }
-            None => false,
+            None => self.wait_for_patch_or_give_up(events),
             // The start of the end marker may be split across reads.
-            Some(_) if PASTE_END.starts_with(&rest[BEGIN.len()..]) => false,
+            Some(_) if PASTE_END.starts_with(&rest[BEGIN.len()..]) => {
+                self.wait_for_patch_or_give_up(events)
+            }
             Some(_) => {
                 self.not_a_patch(end, events);
                 true
             }
+        }
+    }
+
+    /// Keep an ambiguous patch prefix only while it remains within the patch cap.
+    /// Ordinary command pastes are classified before their separate, larger cap.
+    fn wait_for_patch_or_give_up(&mut self, events: &mut Vec<PasteEvent>) -> bool {
+        if self.buf.len() > MAX_PATCH_BYTES {
+            self.give_up(events);
+            true
+        } else {
+            false
         }
     }
 
@@ -465,7 +479,7 @@ impl PasteRecognizer {
 
     /// Ordinary command paste: wait for the closing marker before forwarding.
     fn step_command_buffer(&mut self, events: &mut Vec<PasteEvent>) -> bool {
-        if self.buf.len() > MAX_PATCH_BYTES {
+        if self.buf.len() > MAX_COMMAND_PASTE_BYTES {
             self.give_up(events);
             return true;
         }
@@ -841,10 +855,23 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_command_paste_can_exceed_the_patch_size_limit() {
+        let body = vec![b'x'; MAX_PATCH_BYTES + 1];
+        let mut input = PASTE_START.to_vec();
+        input.extend_from_slice(&body);
+        input.extend_from_slice(PASTE_END);
+
+        let (events, recognizer) = run(&input, &[usize::MAX], true);
+
+        assert_eq!(events, vec![PasteEvent::CommandBlock { body }],);
+        assert_eq!(recognizer.pending(), Pending::Nothing);
+    }
+
+    #[test]
     fn an_ordinary_paste_is_not_forwarded_until_its_end_marker() {
         let mut r = PasteRecognizer::new();
         assert!(r.feed(b"\x1b[200~echo one\n", true).is_empty());
-        assert_eq!(r.pending(), Pending::Paste);
+        assert_eq!(r.pending(), Pending::CommandPaste);
         assert_eq!(
             r.feed(b"echo two\n\x1b[201~", true),
             vec![PasteEvent::CommandBlock {
@@ -1027,7 +1054,7 @@ mod tests {
     fn a_stalled_sniff_is_flushed_unchanged() {
         let mut r = PasteRecognizer::new();
         assert!(r.feed(b"\x1b[200~*** Beg", true).is_empty());
-        assert_eq!(r.pending(), Pending::Paste);
+        assert_eq!(r.pending(), Pending::CommandPaste);
         assert_eq!(
             r.on_timeout(),
             vec![PasteEvent::Forward(b"\x1b[200~*** Beg".to_vec())]

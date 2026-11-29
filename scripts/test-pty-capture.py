@@ -144,17 +144,31 @@ def wait_for_payload(directory, count, timeout=10):
     raise TimeoutError(f"timed out waiting for clipboard payload {count}")
 
 
-def run_command(name, command, clipboard_dir, expected, forbidden=()):
+def run_command(
+    name,
+    command,
+    clipboard_dir,
+    expected,
+    forbidden=(),
+    focus_after=False,
+    terminal_expected=(),
+):
     before = len(clipboard_files(clipboard_dir))
     os.write(master, command.encode("utf-8") + b"\n")
+    # Wait for the shell command to finish before waiting for clipboard
+    # publication. Capture may be deferred while the terminal is unfocused.
+    terminal_output = read_until_end_marker()
+    if focus_after:
+        os.write(master, b"\x1b[I")
     payloads = wait_for_payload(clipboard_dir, before + 1)
     payload = payloads[before]
 
     check(
         name,
         all(item in payload for item in expected)
-        and all(item not in payload for item in forbidden),
-        payload,
+        and all(item not in payload for item in forbidden)
+        and all(item in terminal_output for item in terminal_expected),
+        (payload, terminal_output),
     )
     return payload
 
@@ -344,8 +358,8 @@ number = len(files) + 1
                 "printf 'PTY_FOCUS_%s\\n' \x1b[Oab\x1b[Ic\x1b[O",
                 clipboard_dir,
                 (b"PTY_FOCUS_abc",),
+                focus_after=True,
             )
-            os.write(master, b"\x1b[I")
 
             del buffer[:]
             run_command(
@@ -353,12 +367,7 @@ number = len(files) + 1
                 "printf '\\033[?1004l'",
                 clipboard_dir,
                 (b"completed successfully",),
-            )
-            drain_terminal()
-            check(
-                "focus reports are switched back on",
-                b"\x1b[?1004h" in bytes(buffer),
-                bytes(buffer)[-200:],
+                terminal_expected=(b"\x1b[?1004h",),
             )
 
             run_command(
@@ -879,6 +888,29 @@ fi""",
                 len(clipboard_files(clipboard_dir)) == bracketed_before + 1
                 and all(item in bracketed_payload for item in bracketed_expected),
                 bracketed_payload,
+            )
+
+            # A command paste may arrive in separate bursts. The ordinary
+            # command buffer must not inherit the shorter patch-recognition
+            # timeout while waiting for its closing bracketed-paste marker.
+            delayed_before = len(clipboard_files(clipboard_dir))
+            delayed_body = b"printf 'PTY_DELAYED_BRACKETED_PASTE\\n'\n"
+            os.write(master, b"\x1b[200~" + delayed_body)
+            time.sleep(2.5)
+            os.write(master, b"\x1b[201~")
+            delayed_payloads = wait_for_payload(
+                clipboard_dir, delayed_before + 1
+            )
+            delayed_payload = delayed_payloads[delayed_before]
+            check(
+                "delayed bracketed paste produces one complete command-block report",
+                len(clipboard_files(clipboard_dir)) == delayed_before + 1
+                and all(item in delayed_payload for item in (
+                    b"Command 1/1: printf 'PTY_DELAYED_BRACKETED_PASTE\\n'",
+                    b"PTY_DELAYED_BRACKETED_PASTE",
+                    b"Command block: 1 passed, 0 failed, 0 incomplete.",
+                )),
+                delayed_payload,
             )
 
             # Commands that span lines are grouped by the shell, not by CVB:
