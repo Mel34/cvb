@@ -57,6 +57,8 @@ The active CVB session is indicated by a red dot in the prompt.
 
 Commands entered inside the session are captured when they complete. The combined terminal output of each command is copied to the Wayland clipboard.
 
+Automatic command output is copied only when the terminal has keyboard focus at the time the command completes. CVB uses terminal focus reporting for this check; focus notifications are consumed by CVB and are not passed to the child shell.
+
 To end the session:
 
 ```
