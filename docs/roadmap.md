@@ -10,10 +10,11 @@
 - Add regression coverage for multiple directory changes, explicit exit after `cd`, and deletion of the original working directory while CVB is running.
 
 ### Long-running command completion notifications
-- Detect command blocks that run long enough to warrant a completion notification.
-- Play a configurable or appropriately integrated completion sound when such a command block finishes.
-- Investigate updating the terminal title to indicate that a job has completed, without permanently overwriting the user's existing title or interfering with applications that manage it.
-- Define sensible behavior for foreground commands, compound command blocks, failures, and commands that finish while the terminal is not focused.
+- Treat a command block as notification-worthy only when its total execution time exceeds 30 seconds.
+- Play the completion sound only if that CVB terminal is not focused when the command block finishes. Never ding for short commands or while the user is already looking at that terminal.
+- Apply the threshold to the whole command block, including multi-line and compound command blocks, rather than individual lines.
+- Investigate updating the terminal title to indicate that a long-running job has completed, without permanently overwriting the user's existing title or interfering with applications that manage it.
+- Define sensible behavior for failures, compound command blocks, and focus changes immediately around completion.
 
 ### Intermittent pasted-code-block capture failure
 - Investigate intermittent cases where CVB does not reliably accept a pasted code block or subsequently capture its command output into the clipboard.
