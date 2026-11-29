@@ -122,7 +122,7 @@ Source the wrapper into the parent Bash shell, then run
 with no arguments. The session ends with
 .BR exit .
 .PP
-The wrapper creates a temporary shell-state file and starts a child Bash session. Useful parent-shell state is transferred to the child, including aliases, functions, shell options, shopt settings, and inherited environment variables.
+The wrapper creates temporary shell-state and working-directory handoff files and starts a child Bash session. Useful parent-shell state is transferred to the child, including aliases, functions, shell options, shopt settings, and inherited environment variables.
 .PP
 CVB owns the capture-related prompt and shell hooks while the session is active. When the child exits, the wrapper returns the parent shell to the last valid working directory used inside CVB, including when the session ends with an explicit
 .B exit .
