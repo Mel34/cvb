@@ -37,34 +37,67 @@ pub enum FocusEvent {
     Out,
 }
 
-/// Removes complete focus reports (`ESC [ I`, `ESC [ O`) from terminal input.
-/// Returns the remaining bytes and the reports in order.
-pub fn strip_focus_reports(input: &[u8]) -> (Vec<u8>, Vec<FocusEvent>) {
-    let mut kept = Vec::with_capacity(input.len());
-    let mut events = Vec::new();
-    let mut index = 0;
+/// Incrementally removes focus reports (`ESC [ I`, `ESC [ O`) from
+/// terminal input. A possible report prefix at the end of a read is held until
+/// the next read, so terminal read boundaries cannot turn a focus event into
+/// ordinary keyboard input.
+#[derive(Default)]
+pub struct ReportParser {
+    pending: Vec<u8>,
+}
 
-    while index < input.len() {
-        if input[index] == 0x1b && index + 2 < input.len() && input[index + 1] == b'[' {
-            match input[index + 2] {
+impl ReportParser {
+    pub fn feed(&mut self, input: &[u8]) -> (Vec<u8>, Vec<FocusEvent>) {
+        let mut bytes = std::mem::take(&mut self.pending);
+        bytes.extend_from_slice(input);
+
+        let mut kept = Vec::with_capacity(bytes.len());
+        let mut events = Vec::new();
+        let mut index = 0;
+
+        while index < bytes.len() {
+            if bytes[index] != 0x1b {
+                kept.push(bytes[index]);
+                index += 1;
+                continue;
+            }
+
+            let remaining = bytes.len() - index;
+            if remaining == 1 {
+                self.pending.extend_from_slice(&bytes[index..]);
+                break;
+            }
+
+            if bytes[index + 1] != b'[' {
+                kept.push(bytes[index]);
+                index += 1;
+                continue;
+            }
+
+            if remaining == 2 {
+                self.pending.extend_from_slice(&bytes[index..]);
+                break;
+            }
+
+            match bytes[index + 2] {
                 b'I' => {
                     events.push(FocusEvent::In);
                     index += 3;
-                    continue;
                 }
                 b'O' => {
                     events.push(FocusEvent::Out);
                     index += 3;
-                    continue;
                 }
-                _ => {}
+                _ => {
+                    // It is another escape sequence; preserve it byte-for-byte.
+                    kept.push(bytes[index]);
+                    index += 1;
+                }
             }
         }
-        kept.push(input[index]);
-        index += 1;
-    }
 
-    (kept, events)
+        (kept, events)
+    }
 }
 
 /// Notices when output from the shell or a program changes the focus-report
@@ -298,23 +331,62 @@ mod tests {
 
     #[test]
     fn strips_focus_reports_and_keeps_everything_else() {
-        let (kept, events) = strip_focus_reports(b"ab\x1b[Ocd\x1b[Ief");
+        let mut parser = ReportParser::default();
+        let (kept, events) = parser.feed(b"ab\\x1b[Ocd\\x1b[Ief");
         assert_eq!(kept, b"abcdef");
         assert_eq!(events, vec![FocusEvent::Out, FocusEvent::In]);
 
-        // Other escape sequences and a lone Escape pass through.
-        let (kept, events) = strip_focus_reports(b"\x1b[A\x1b\x1b[1;5C\x1b");
-        assert_eq!(kept, b"\x1b[A\x1b\x1b[1;5C\x1b");
+        // Other escape sequences and a lone Escape pass through unchanged.
+        let (kept, events) = parser.feed(b"\\x1b[A\\x1b\\x1b[1;5C");
+        assert_eq!(kept, b"\\x1b[A\\x1b\\x1b[1;5C");
         assert!(events.is_empty());
 
-        let (kept, events) = strip_focus_reports(b"\x1b[I");
+        let (kept, events) = parser.feed(b"\\x1b[I");
         assert!(kept.is_empty());
         assert_eq!(events, vec![FocusEvent::In]);
+    }
 
-        // A report cut in two reads is not recognized and passes through.
-        let (kept, events) = strip_focus_reports(b"\x1b[");
-        assert_eq!(kept, b"\x1b[");
-        assert!(events.is_empty());
+    #[test]
+    fn recognizes_focus_reports_split_at_every_byte_boundary() {
+        for report in [b"\\x1b[I".as_slice(), b"\\x1b[O".as_slice()] {
+            for split in 1..report.len() {
+                let mut parser = ReportParser::default();
+                let (first_bytes, first_events) = parser.feed(&report[..split]);
+                assert!(first_bytes.is_empty());
+                assert!(first_events.is_empty());
+
+                let (second_bytes, second_events) = parser.feed(&report[split..]);
+                assert!(second_bytes.is_empty());
+                assert_eq!(
+                    second_events,
+                    vec![if report[2] == b'I' { FocusEvent::In } else { FocusEvent::Out }]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn preserves_non_focus_escape_sequences_split_across_reads() {
+        let mut parser = ReportParser::default();
+        let (first, first_events) = parser.feed(b"before\\x1b[");
+        assert_eq!(first, b"before");
+        assert!(first_events.is_empty());
+
+        let (second, second_events) = parser.feed(b"Aafter");
+        assert_eq!(second, b"\\x1b[Aafter");
+        assert!(second_events.is_empty());
+    }
+
+    #[test]
+    fn handles_multiple_split_reports_and_surrounding_input() {
+        let mut parser = ReportParser::default();
+        let (first, first_events) = parser.feed(b"x\\x1b[O\\x1b");
+        assert_eq!(first, b"x");
+        assert_eq!(first_events, vec![FocusEvent::Out]);
+
+        let (second, second_events) = parser.feed(b"[Iy");
+        assert_eq!(second, b"y");
+        assert_eq!(second_events, vec![FocusEvent::In]);
     }
 
     #[test]
