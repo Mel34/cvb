@@ -2280,7 +2280,12 @@ fn proxy(
                     )?
                 };
                 if !incoming.is_empty() {
-                    let events = patch_input.feed(&incoming, idle, Instant::now());
+                    let (guarded, suppressed) = report_paste.feed(&incoming, Instant::now());
+                    if suppressed {
+                        show_note("CVB: Own report detected. Restoring previous command block.", master, &stdout, &mut screen_terminal)?;
+                    }
+                    if !guarded.is_empty() {
+                        let events = patch_input.feed(&guarded, idle, Instant::now());
                     dispatch_paste_events(
                         events,
                         master,
@@ -2289,7 +2294,8 @@ fn proxy(
                         &mut screen_terminal,
                         &mut patch_state,
                         &mut command_block,
-                    )?;
+                        )?;
+                    }
                 }
             } else if stdin_events
                 .intersects(nix::poll::PollFlags::POLLHUP | nix::poll::PollFlags::POLLERR)
