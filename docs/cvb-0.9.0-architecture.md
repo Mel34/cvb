@@ -11,7 +11,7 @@ CVB is commonly used in several terminal sessions at once. Each resident client 
 
 CVB 0.9.0 must not move those responsibilities into a central process or reimplement them. The purpose of the master is narrower: provide the shared infrastructure that individual clients cannot safely own independently.
 
-**Architecture decision:** introduce one CVB Master process, supervised by `systemd --user`, that owns the native Wayland clipboard connection and provides session registration, identity, and serialized clipboard IPC to multiple CVB clients.
+**Architecture decision:** introduce one CVB background service, supervised by `systemd --user` as `cvb.service`. Its user-facing executable is `cvb-service`. It owns shared session coordination and, when available, the native Wayland clipboard connection. It provides session registration, identity, and serialized clipboard IPC to multiple CVB clients.
 
 Clients remain intelligent, independent terminal processes. The master coordinates shared resources; clients continue to execute and make client-local behavioral decisions.
 
@@ -49,27 +49,39 @@ No transcript registry, global focus arbiter, global hotkey listener, cross-sess
 
 ## 4. Process model and lifecycle
 
-### 4.1 One systemd user service
+### 4.1 One desktop-independent systemd user service
 
-The master runs as a user service, without root privileges:
+The service runs as a user service, without root privileges:
 
-- Unit name: `cvb-master.service`.
+- Unit name: `cvb.service`.
+- Executable: `cvb-service`.
 - Supervision: `systemd --user`.
-- Runtime state and IPC socket: beneath `$XDG_RUNTIME_DIR/cvb/`.
-- One master per graphical Wayland session / compositor endpoint.
-- The service must receive the correct `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, and related user-session environment before connecting to Wayland.
+- Activation target: `default.target`.
+- Installation and enablement are explicitly user-controlled:
+  `systemctl --user enable --now cvb.service`.
+- The service is independent of RediWM, GNOME, KDE Plasma, or any other desktop environment.
+- The service starts with the systemd user manager and remains alive independently of terminal clients and graphical-session transitions.
+- Exiting the last CVB client does not stop the service or discard a clipboard selection.
+- systemd restarts the service after an unexpected failure.
+- An explicit administrative stop or user-manager shutdown releases service-owned resources and clipboard ownership.
 
-The exact systemd target and environment-import mechanism must be validated against the actual RediWM graphical-session startup before finalizing the unit. Do not assume that `default.target` has the Wayland environment, or hard-code a target without testing it.
+The service must not require a graphical session to start. It must start successfully in a TTY, SSH session, or headless environment. Wayland clipboard connectivity is an optional, dynamically available subsystem, not a prerequisite for service startup.
 
-The service starts with the graphical session and remains alive independently of CVB terminals. Exiting the last client does not implicitly stop the master or discard a clipboard selection. systemd restarts the service after an unexpected failure. An explicit administrative stop or graphical-session teardown releases its Wayland objects and clipboard ownership.
+When a supported Wayland session becomes available, the service may establish its clipboard connection. When that compositor disappears, the clipboard subsystem reports disconnection and releases invalid state without terminating the service. Reconnection must be supported without restarting CVB clients or requiring a desktop-specific lifecycle hook.
 
-The master does not spawn one clipboard daemon per client. Clients connect to the already supervised service; if it is unavailable, they report/retry according to a bounded policy rather than creating competing Wayland owners.
+The service does not start, stop, or depend on `graphical-session.target`. It does not require RediWM changes or desktop-specific autostart integration.
+
+There is one service process per systemd user manager. The initial clipboard implementation supports one active Wayland clipboard endpoint at a time. Multiple simultaneous compositor endpoints under one user manager require an explicit future design rather than implicit selection of an arbitrary display.
 
 ### 4.2 Runtime files and single-instance guarantee
 
-Use a private CVB runtime directory under `$XDG_RUNTIME_DIR`, normally mode `0700`, and a Unix socket normally mode `0600`. Never place clipboard contents, session tokens, or persistent session state on disk.
+Use a private service runtime directory at `$XDG_RUNTIME_DIR/cvb/service/`, normally mode `0700`, and a Unix socket normally mode `0600`. The systemd unit owns this directory through `RuntimeDirectory=cvb/service`.
 
-There must be exactly one master for a given compositor endpoint. Startup and stale-socket handling must be race-safe. Do not unlink a socket while a live master owns it. If multiple Wayland displays are supported in one user session, derive a safe endpoint-specific runtime identity rather than using untrusted environment text directly as a path.
+This path is deliberately separate from `$XDG_RUNTIME_DIR/cvb/focus/`, which is already used by existing CVB clients. Service startup, shutdown, and systemd runtime-directory cleanup must never remove or interfere with the existing focus registry.
+
+Never place clipboard contents, session tokens, or persistent session state on disk.
+
+There must be exactly one service instance per user manager. Startup and stale-socket handling must be race-safe. Do not unlink a socket while a live service owns it. If multiple Wayland displays are supported in a future version, derive safe endpoint identities rather than using untrusted environment text directly as paths.
 
 ## 5. Master responsibilities
 
@@ -78,7 +90,7 @@ The master has only these initial responsibilities:
 1. **Session authority:** accept client registrations, issue session identities, track live IPC connections, and invalidate disconnected sessions.
 2. **Clipboard authority:** own the single Wayland connection, data-control device, selection state, source objects, and transfer lifecycle.
 3. **Clipboard request coordination:** validate that a request belongs to a registered session, apply bounded admission, serialize writes, and correlate replies.
-4. **Health and diagnostics:** expose service/protocol state and structured errors without exposing clipboard contents.
+4. **Health and diagnostics:** expose service/protocol state and structured errors without exposing clipboard contents. Lack of a graphical session is a valid service state, not a fatal error.
 
 The master should be internally modular. Session management, IPC framing, clipboard arbitration, and the Wayland engine should be separately testable components. This is not a requirement to split them into multiple processes.
 
@@ -201,12 +213,15 @@ Do not allow a client fallback to start its own competing native clipboard owner
 
 ## 11. Implementation phases
 
-### Phase 1 — master process and systemd lifecycle
+### Phase 1 — service process and systemd lifecycle
 
-- Add the `cvb-master` executable.
+- Add the `cvb-service` executable.
 - Implement startup, shutdown, signal handling, structured logging, and health status.
-- Validate Wayland environment propagation under the actual RediWM graphical session.
-- Add and test the `systemd --user` unit and installation/upgrade behavior.
+- Add and test the `cvb.service` systemd user unit.
+- Enable activation through `default.target`.
+- Verify operation without Wayland, including TTY, SSH, and headless startup.
+- Establish the private `$XDG_RUNTIME_DIR/cvb/service/` directory without disturbing the existing focus registry.
+- Verify service persistence across graphical-session transitions.
 - No clipboard integration changes to existing clients yet.
 
 ### Phase 2 — session registry and tokens
@@ -253,7 +268,7 @@ Test at least four simultaneous clients:
 
 CVB 0.9.0's shared-master foundation is complete when:
 
-1. `cvb-master` runs as a supervised `systemd --user` service in the graphical session.
+1. `cvb-service` runs as a supervised `systemd --user` service through `default.target`, independently of graphical-session state.
 2. Four or more CVB clients can register concurrently and receive distinct ephemeral tokens.
 3. Client disconnect invalidates only that client's identity and pending work.
 4. A client can exit after publishing without destroying the clipboard selection.
@@ -268,7 +283,7 @@ CVB 0.9.0's shared-master foundation is complete when:
 
 ## 13. Summary of decisions
 
-- **One master:** supervised by `systemd --user`, independent of terminal lifetimes.
+- **One service:** `cvb.service`, supervised by `systemd --user`, independent of desktop environments, graphical-session lifetimes, and terminal lifetimes.
 - **Many clients:** each CVB terminal retains its PTY, shell, capture, focus, and clipboard policy.
 - **Session tokens:** issued by the master, ephemeral, connection-bound, and revoked on disconnect.
 - **One clipboard authority:** only the master talks to Wayland; clients submit attributed requests.

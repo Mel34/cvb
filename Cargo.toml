@@ -17,6 +17,10 @@ name = "clipboard_probe"
 path = "src/bin/clipboard_probe.rs"
 required-features = ["native-clipboard"]
 
+[[bin]]
+name = "cvb-service"
+path = "src/bin/cvb-service.rs"
+
 [dependencies]
 wayland-client = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", features = ["client", "staging"], optional = true }

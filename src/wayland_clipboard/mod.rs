@@ -24,11 +24,20 @@ pub fn run() -> Result<(), String> {
 
     if !matches!(
         command.as_deref(),
-        Some("info" | "types" | "read" | "write" | "service" | "service-read" | "service-write")
+        Some(
+            "info"
+                | "types"
+                | "read"
+                | "write"
+                | "service"
+                | "service-read"
+                | "service-write"
+                | "service-serve"
+        )
     ) || args.next().is_some()
     {
         return Err(
-            "usage: clipboard_probe [--protocol auto|ext|wlr] info|types|read|write|service|service-read|service-write".into(),
+            "usage: clipboard_probe [--protocol auto|ext|wlr] info|types|read|write|service|service-read|service-write|service-serve".into(),
         );
     }
 
@@ -59,6 +68,17 @@ pub fn run() -> Result<(), String> {
         let service = service::Service::start(requested)?;
         service.write_text(bytes)?;
         return service.shutdown();
+    }
+
+    if command.as_deref() == Some("service-serve") {
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .lock()
+            .take(16 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("clipboard stdin read failed: {error}"))?;
+
+        return service::serve(requested, bytes);
     }
 
     if command.as_deref() == Some("write") {

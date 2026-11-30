@@ -765,6 +765,59 @@ pub(super) fn lifecycle_check(preference: Preference) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn serve(preference: Preference, bytes: Vec<u8>) -> Result<(), String> {
+    let mut signal_set = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+
+    if unsafe { libc::sigemptyset(&mut signal_set) } != 0
+        || unsafe { libc::sigaddset(&mut signal_set, libc::SIGINT) } != 0
+    {
+        return Err(format!(
+            "clipboard signal configuration failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+
+    let mut previous_set = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+    let mask_result =
+        unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &signal_set, &mut previous_set) };
+    if mask_result != 0 {
+        return Err(format!(
+            "clipboard SIGINT blocking failed: {}",
+            io::Error::from_raw_os_error(mask_result)
+        ));
+    }
+
+    let result = (|| {
+        let service = Service::start(preference)?;
+        service.write_text(bytes)?;
+
+        eprintln!("CVB native clipboard serving selection; press Ctrl+C to stop");
+
+        let mut received_signal = 0;
+        let wait_result = unsafe { libc::sigwait(&signal_set, &mut received_signal) };
+        if wait_result != 0 {
+            return Err(format!(
+                "clipboard signal wait failed: {}",
+                io::Error::from_raw_os_error(wait_result)
+            ));
+        }
+
+        service.shutdown()
+    })();
+
+    let restore_result =
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &previous_set, std::ptr::null_mut()) };
+
+    if restore_result != 0 {
+        return Err(format!(
+            "clipboard signal mask restoration failed: {}",
+            io::Error::from_raw_os_error(restore_result)
+        ));
+    }
+
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

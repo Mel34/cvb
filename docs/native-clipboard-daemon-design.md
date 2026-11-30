@@ -5,6 +5,8 @@
 **Implementation branch:** `feat/native-wayland-clipboard`  
 **Scope:** Replace per-session `wl-copy` / `wl-paste` subprocess use with one shared native Wayland clipboard owner serving multiple CVB sessions.
 
+> **Process ownership clarification:** This document describes the native clipboard subsystem, not a separate daemon process. The subsystem runs inside `cvb-service`, whose lifecycle is defined by [CVB 0.9.0 Shared Master Architecture](cvb-0.9.0-architecture.md). There is no per-client daemon, on-demand daemon launcher, or separate clipboard systemd unit. The service is enabled through `default.target` and remains available without a graphical session. Wayland connectivity is optional and dynamically managed.
+
 ## 1. Context and problem
 
 CVB is commonly used in several terminal sessions at once (typically three or four). A clipboard service embedded independently in every CVB process would create multiple Wayland connections and competing data-control sources. Since the Wayland clipboard selection is shared compositor state, each new publication can replace the previous selection. The lifetime of an individual terminal must not determine the lifetime of a clipboard publication.
@@ -13,11 +15,11 @@ The native Wayland engine already has working EXT and WLR data-control discovery
 
 ## 2. Architecture decision
 
-**Use one per-Wayland-compositor daemon, shared by all CVB terminal sessions.**
+**Use one service-owned native Wayland clipboard engine, shared by all CVB terminal sessions.**
 
 CVB sessions are IPC clients. They do not create their own data-control devices, own Wayland sources, or directly manage clipboard transfer workers.
 
-The daemon owns:
+The service's clipboard subsystem owns:
 
 - One Wayland connection and event queue.
 - One selected data-control protocol (prefer EXT, fall back to WLR).
@@ -45,32 +47,27 @@ Conceptual topology:
 
 There is one daemon per compositor session, not one daemon per terminal and not one global daemon across unrelated graphical logins/displays.
 
-## 3. Process discovery, startup, and lifetime
+## 3. Runtime discovery, connection, and lifetime
 
 ### Runtime location
 
-Use `$XDG_RUNTIME_DIR` for the socket and lock because it is user-scoped, normally private, and cleared with the user session. Create a CVB-owned subdirectory with restrictive permissions (normally `0700`) and a socket with restrictive permissions (normally `0600`).
+The IPC socket is owned by `cvb-service` and lives beneath `$XDG_RUNTIME_DIR/cvb/service/`. This is distinct from the existing `$XDG_RUNTIME_DIR/cvb/focus/` registry used by CVB clients. The systemd unit creates and manages the service runtime directory.
 
-The daemon identity must distinguish separate Wayland displays within one user session. Do not put an untrusted raw `WAYLAND_DISPLAY` string directly into a path. Derive a stable, filesystem-safe identifier from the compositor endpoint/environment needed to select the connection.
+Never use untrusted raw `WAYLAND_DISPLAY` text directly as a filesystem path.
 
-### Race-free on-demand startup
+### Service startup
 
-Client connection sequence:
+The service starts independently of Wayland. A missing `WAYLAND_DISPLAY`, unavailable compositor socket, or absent seat must not prevent service startup or session IPC from becoming available.
 
-1. Try to connect to the expected daemon socket.
-2. If unavailable, acquire the per-compositor startup lock.
-3. Recheck the socket after acquiring the lock.
-4. If still unavailable, start the daemon with the correct Wayland environment.
-5. Release the startup lock and retry connection until a bounded startup deadline.
-6. If startup fails, return a useful error; do not silently fall back to a competing per-client native owner.
+The service discovers and establishes a Wayland connection when a supported graphical endpoint becomes available. It monitors connection loss and supports reconnection without restarting the service or its CVB clients. Only the service creates Wayland data-control devices and sources.
 
-The daemon must verify that it is the sole owner for its endpoint. A stale socket may be removed only after verifying that no live daemon owns it. Do not unlink an active daemon's socket.
+There is one service process per user manager. The initial implementation supports one active Wayland clipboard endpoint at a time. Multiple simultaneous endpoints require a separate design.
 
 ### Lifetime
 
-The daemon must outlive every individual CVB session and any clipboard publication it owns. The initial implementation should keep the daemon alive for the compositor session (or until an explicit administrative shutdown), rather than exiting when the last client disconnects. An idle timeout can be considered later only if it cannot discard a live CVB selection.
+The service outlives every individual CVB session and any clipboard publication it owns. It remains alive across graphical-session transitions and does not exit when the last client disconnects.
 
-A daemon shutdown releases its Wayland objects and therefore relinquishes a CVB-owned selection. This is expected and must be explicit; the daemon must not claim clipboard persistence across its own death.
+Service shutdown releases its Wayland objects and therefore relinquishes a CVB-owned selection. This is expected and must be explicit; the service must not claim clipboard persistence across its own death.
 
 ## 4. IPC transport and protocol
 
