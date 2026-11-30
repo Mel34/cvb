@@ -1,0 +1,838 @@
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+const MAGIC: &[u8; 4] = b"CVBI";
+const VERSION: u16 = 1;
+const HEADER_SIZE: usize = 20;
+const MAX_FRAME_SIZE: usize = 64 * 1024;
+const MAX_CONNECTIONS: usize = 64;
+const READ_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+const REGISTER: u16 = 1;
+const UNREGISTER: u16 = 2;
+const PING: u16 = 3;
+const RESPONSE_BIT: u16 = 0x8000;
+
+const STATUS_OK: u16 = 0;
+const STATUS_BAD_REQUEST: u16 = 1;
+const STATUS_NOT_REGISTERED: u16 = 2;
+const STATUS_INVALID_TOKEN: u16 = 3;
+const STATUS_UNSUPPORTED: u16 = 4;
+
+const TOKEN_SIZE: usize = 32;
+const REGISTER_RESPONSE_SIZE: usize = 44;
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+
+struct Session {
+    id: u64,
+    token: [u8; TOKEN_SIZE],
+    peer_uid: u32,
+    peer_pid: i32,
+}
+
+#[derive(Default)]
+struct RegistryState {
+    sessions: HashMap<u64, Session>,
+    connections: HashMap<u64, u64>,
+}
+
+#[derive(Default)]
+struct SessionRegistry {
+    state: Mutex<RegistryState>,
+}
+
+enum Authentication {
+    Authenticated,
+    NotRegistered,
+    InvalidToken,
+}
+
+impl SessionRegistry {
+    fn register(
+        &self,
+        connection_id: u64,
+        peer_uid: u32,
+        peer_pid: i32,
+    ) -> Result<(u64, [u8; TOKEN_SIZE]), String> {
+        let token = random_token()?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "session registry lock poisoned".to_string())?;
+
+        if state.connections.contains_key(&connection_id) {
+            return Err("connection already registered".into());
+        }
+
+        let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        if id == u64::MAX {
+            return Err("session identity space exhausted".into());
+        }
+
+        state.sessions.insert(
+            id,
+            Session {
+                id,
+                token,
+                peer_uid,
+                peer_pid,
+            },
+        );
+        state.connections.insert(connection_id, id);
+
+        Ok((id, token))
+    }
+
+    fn authenticate(
+        &self,
+        connection_id: u64,
+        peer_uid: u32,
+        peer_pid: i32,
+        supplied: &[u8],
+    ) -> Result<Authentication, String> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "session registry lock poisoned".to_string())?;
+
+        let Some(id) = state.connections.get(&connection_id) else {
+            return Ok(Authentication::NotRegistered);
+        };
+
+        let session = state
+            .sessions
+            .get(id)
+            .ok_or_else(|| "session registry indexes are inconsistent".to_string())?;
+
+        if session.peer_uid != peer_uid
+            || session.peer_pid != peer_pid
+            || !token_matches(&session.token, supplied)
+        {
+            return Ok(Authentication::InvalidToken);
+        }
+
+        Ok(Authentication::Authenticated)
+    }
+
+    fn has_connection(&self, connection_id: u64) -> Result<bool, String> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "session registry lock poisoned".to_string())?;
+        Ok(state.connections.contains_key(&connection_id))
+    }
+
+    fn revoke(&self, connection_id: u64) -> Result<Option<u64>, String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "session registry lock poisoned".to_string())?;
+
+        let Some(id) = state.connections.remove(&connection_id) else {
+            return Ok(None);
+        };
+
+        let session = state
+            .sessions
+            .remove(&id)
+            .ok_or_else(|| "session registry indexes are inconsistent".to_string())?;
+
+        Ok(Some(session.id))
+    }
+
+    #[cfg(test)]
+    fn session_count(&self) -> usize {
+        self.state.lock().unwrap().sessions.len()
+    }
+}
+
+struct Frame {
+    operation: u16,
+    request_id: u64,
+    payload: Vec<u8>,
+}
+
+fn socket_path() -> Result<PathBuf, String> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .ok_or_else(|| "XDG_RUNTIME_DIR is not set".to_string())?;
+    let runtime = PathBuf::from(runtime);
+
+    if !runtime.is_absolute() {
+        return Err("XDG_RUNTIME_DIR must be an absolute path".into());
+    }
+
+    let metadata = fs::metadata(&runtime)
+        .map_err(|error| format!("cannot inspect runtime directory: {error}"))?;
+
+    if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
+        return Err("runtime directory has invalid ownership or type".into());
+    }
+
+    let directory = runtime.join("cvb").join("service");
+    fs::create_dir_all(&directory)
+        .map_err(|error| format!("cannot create service runtime directory: {error}"))?;
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("cannot secure service runtime directory: {error}"))?;
+
+    let metadata = fs::symlink_metadata(&directory)
+        .map_err(|error| format!("cannot inspect service runtime directory: {error}"))?;
+
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err("service runtime directory is not private".into());
+    }
+
+    Ok(directory.join("cvb.sock"))
+}
+
+fn acquire_instance_lock(path: &Path) -> Result<File, String> {
+    let lock_path = path.with_extension("lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|error| format!("cannot open service instance lock: {error}"))?;
+
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect service instance lock: {error}"))?;
+
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err("service instance lock has unsafe permissions".into());
+    }
+
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+
+    if result != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::WouldBlock {
+            return Err("another CVB service instance is already running".into());
+        }
+        return Err(format!("cannot acquire service instance lock: {error}"));
+    }
+
+    Ok(file)
+}
+
+fn remove_stale_socket(path: &Path) -> Result<(), String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("cannot inspect existing service socket: {error}")),
+    };
+
+    if !metadata.file_type().is_socket() || metadata.uid() != unsafe { libc::geteuid() } {
+        return Err("refusing to remove an unexpected service socket path".into());
+    }
+
+    fs::remove_file(path).map_err(|error| format!("cannot remove stale service socket: {error}"))
+}
+
+fn socket_identity(path: &Path) -> Result<(u64, u64), String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| format!("cannot inspect bound service socket: {error}"))?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+pub(super) struct Server {
+    shutdown: Arc<AtomicBool>,
+    thread: Option<JoinHandle<Result<(), String>>>,
+    socket_path: PathBuf,
+    socket_identity: (u64, u64),
+    _lock: File,
+}
+
+impl Server {
+    pub(super) fn start() -> Result<Self, String> {
+        let path = socket_path()?;
+        let lock = acquire_instance_lock(&path)?;
+
+        remove_stale_socket(&path)?;
+
+        let listener = UnixListener::bind(&path)
+            .map_err(|error| format!("cannot bind CVB service socket: {error}"))?;
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("cannot secure CVB service socket: {error}"))?;
+
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| format!("cannot configure CVB service socket: {error}"))?;
+
+        let identity = socket_identity(&path)?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let thread_shutdown = Arc::clone(&shutdown);
+
+        let thread = match thread::Builder::new()
+            .name("cvb-ipc-listener".into())
+            .spawn(move || run_listener(listener, thread_shutdown))
+        {
+            Ok(thread) => thread,
+            Err(error) => {
+                let _ = fs::remove_file(&path);
+                return Err(format!("cannot start IPC listener: {error}"));
+            }
+        };
+
+        super::logging::event("ipc_ready", "transport=unix version=1");
+
+        Ok(Self {
+            shutdown,
+            thread: Some(thread),
+            socket_path: path,
+            socket_identity: identity,
+            _lock: lock,
+        })
+    }
+
+    pub(super) fn shutdown(mut self) -> Result<(), String> {
+        self.stop()
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        self.shutdown.store(true, Ordering::Release);
+
+        if let Some(thread) = self.thread.take() {
+            thread
+                .join()
+                .map_err(|_| "IPC listener thread panicked".to_string())??;
+        }
+
+        if socket_identity(&self.socket_path).ok() == Some(self.socket_identity) {
+            fs::remove_file(&self.socket_path)
+                .map_err(|error| format!("cannot remove CVB service socket: {error}"))?;
+        }
+
+        Ok(())
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Err(error) = self.stop() {
+            super::logging::event("ipc_shutdown_error", &error);
+        }
+    }
+}
+
+fn reserve_connection(active: &AtomicUsize) -> bool {
+    let mut current = active.load(Ordering::Acquire);
+
+    loop {
+        if current >= MAX_CONNECTIONS {
+            return false;
+        }
+
+        match active.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+fn run_listener(listener: UnixListener, shutdown: Arc<AtomicBool>) -> Result<(), String> {
+    let active = Arc::new(AtomicUsize::new(0));
+    let registry = Arc::new(SessionRegistry::default());
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+
+    while !shutdown.load(Ordering::Acquire) {
+        workers.retain(|worker| {
+            if worker.is_finished() {
+                let _ = worker.thread().id();
+                false
+            } else {
+                true
+            }
+        });
+
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if !reserve_connection(&active) {
+                    drop(stream);
+                    continue;
+                }
+
+                let worker_active = Arc::clone(&active);
+                let worker_shutdown = Arc::clone(&shutdown);
+                let worker_registry = Arc::clone(&registry);
+                let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
+
+                match thread::Builder::new()
+                    .name("cvb-ipc-client".into())
+                    .spawn(move || {
+                        let _permit = ConnectionPermit(worker_active);
+                        if let Err(error) =
+                            handle_client(stream, worker_shutdown, worker_registry, connection_id)
+                        {
+                            super::logging::event("ipc_client_closed", &error);
+                        }
+                    }) {
+                    Ok(worker) => workers.push(worker),
+                    Err(_) => {
+                        active.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(format!("IPC accept failed: {error}")),
+        }
+    }
+
+    for worker in workers {
+        let _ = worker.join();
+    }
+
+    Ok(())
+}
+
+struct ConnectionPermit(Arc<AtomicUsize>);
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn peer_credentials(stream: &UnixStream) -> Result<(u32, i32), String> {
+    let mut credentials = unsafe { std::mem::zeroed::<libc::ucred>() };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut credentials as *mut libc::ucred).cast(),
+            &mut length,
+        )
+    };
+
+    if result != 0 || length as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(format!(
+            "cannot verify IPC peer credentials: {}",
+            io::Error::last_os_error()
+        ));
+    }
+
+    Ok((credentials.uid, credentials.pid))
+}
+
+fn read_exact_interruptible(
+    stream: &mut UnixStream,
+    bytes: &mut [u8],
+    shutdown: &AtomicBool,
+    allow_clean_eof: bool,
+) -> Result<bool, String> {
+    let mut offset = 0;
+
+    while offset < bytes.len() {
+        if shutdown.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+
+        match stream.read(&mut bytes[offset..]) {
+            Ok(0) if offset == 0 && allow_clean_eof => return Ok(false),
+            Ok(0) => return Err("truncated IPC frame".into()),
+            Ok(count) => offset += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.kind() == io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(error) => return Err(format!("IPC read failed: {error}")),
+        }
+    }
+
+    Ok(true)
+}
+
+fn read_frame(stream: &mut UnixStream, shutdown: &AtomicBool) -> Result<Option<Frame>, String> {
+    let mut header = [0u8; HEADER_SIZE];
+
+    if !read_exact_interruptible(stream, &mut header, shutdown, true)? {
+        return Ok(None);
+    }
+
+    if &header[0..4] != MAGIC {
+        return Err("invalid IPC frame magic".into());
+    }
+
+    let version = u16::from_be_bytes([header[4], header[5]]);
+    if version != VERSION {
+        return Err("unsupported IPC protocol version".into());
+    }
+
+    let operation = u16::from_be_bytes([header[6], header[7]]);
+    let request_id = u64::from_be_bytes(header[8..16].try_into().unwrap());
+    let length = u32::from_be_bytes(header[16..20].try_into().unwrap()) as usize;
+
+    if length > MAX_FRAME_SIZE {
+        return Err("IPC frame exceeds maximum size".into());
+    }
+
+    let mut payload = vec![0u8; length];
+    if length > 0 && !read_exact_interruptible(stream, &mut payload, shutdown, false)? {
+        return Ok(None);
+    }
+
+    Ok(Some(Frame {
+        operation,
+        request_id,
+        payload,
+    }))
+}
+
+fn write_frame(
+    stream: &mut UnixStream,
+    operation: u16,
+    request_id: u64,
+    payload: &[u8],
+) -> Result<(), String> {
+    if payload.len() > MAX_FRAME_SIZE {
+        return Err("IPC response exceeds maximum size".into());
+    }
+
+    let mut header = [0u8; HEADER_SIZE];
+    header[0..4].copy_from_slice(MAGIC);
+    header[4..6].copy_from_slice(&VERSION.to_be_bytes());
+    header[6..8].copy_from_slice(&operation.to_be_bytes());
+    header[8..16].copy_from_slice(&request_id.to_be_bytes());
+    header[16..20].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+
+    stream
+        .write_all(&header)
+        .and_then(|_| stream.write_all(payload))
+        .map_err(|error| format!("IPC response write failed: {error}"))
+}
+
+fn random_token() -> Result<[u8; TOKEN_SIZE], String> {
+    let mut token = [0u8; TOKEN_SIZE];
+    let mut offset = 0;
+
+    while offset < token.len() {
+        let result = unsafe {
+            libc::getrandom(token[offset..].as_mut_ptr().cast(), token.len() - offset, 0)
+        };
+
+        if result > 0 {
+            offset += result as usize;
+            continue;
+        }
+
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("operating system token generation failed: {error}"));
+        }
+
+        return Err("operating system returned an empty random read".into());
+    }
+
+    Ok(token)
+}
+
+fn token_matches(expected: &[u8; TOKEN_SIZE], supplied: &[u8]) -> bool {
+    if supplied.len() != TOKEN_SIZE {
+        return false;
+    }
+
+    expected
+        .iter()
+        .zip(supplied)
+        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+        == 0
+}
+
+fn send_status(
+    stream: &mut UnixStream,
+    operation: u16,
+    request_id: u64,
+    status: u16,
+) -> Result<(), String> {
+    write_frame(
+        stream,
+        operation | RESPONSE_BIT,
+        request_id,
+        &status.to_be_bytes(),
+    )
+}
+
+fn handle_client(
+    mut stream: UnixStream,
+    shutdown: Arc<AtomicBool>,
+    registry: Arc<SessionRegistry>,
+    connection_id: u64,
+) -> Result<(), String> {
+    stream
+        .set_read_timeout(Some(READ_POLL_INTERVAL))
+        .map_err(|error| format!("cannot configure IPC read timeout: {error}"))?;
+    stream
+        .set_write_timeout(Some(WRITE_TIMEOUT))
+        .map_err(|error| format!("cannot configure IPC write timeout: {error}"))?;
+
+    let (uid, pid) = peer_credentials(&stream)?;
+    if uid != unsafe { libc::geteuid() } {
+        return Err("IPC peer UID does not match service UID".into());
+    }
+
+    let result = (|| -> Result<(), String> {
+        while !shutdown.load(Ordering::Acquire) {
+            let Some(frame) = read_frame(&mut stream, &shutdown)? else {
+                break;
+            };
+
+            match frame.operation {
+                REGISTER => {
+                    if !frame.payload.is_empty() {
+                        send_status(
+                            &mut stream,
+                            frame.operation,
+                            frame.request_id,
+                            STATUS_BAD_REQUEST,
+                        )?;
+                        continue;
+                    }
+
+                    let (id, token) = match registry.register(connection_id, uid, pid) {
+                        Ok(credentials) => credentials,
+                        Err(_) => {
+                            send_status(
+                                &mut stream,
+                                frame.operation,
+                                frame.request_id,
+                                STATUS_BAD_REQUEST,
+                            )?;
+                            continue;
+                        }
+                    };
+
+                    let mut response = [0u8; REGISTER_RESPONSE_SIZE];
+                    response[0..2].copy_from_slice(&STATUS_OK.to_be_bytes());
+                    response[2..4].copy_from_slice(&VERSION.to_be_bytes());
+                    response[4..12].copy_from_slice(&id.to_be_bytes());
+                    response[12..44].copy_from_slice(&token);
+
+                    write_frame(
+                        &mut stream,
+                        REGISTER | RESPONSE_BIT,
+                        frame.request_id,
+                        &response,
+                    )?;
+
+                    super::logging::event(
+                        "session_registered",
+                        &format!("session_id={id} peer_pid={pid}"),
+                    );
+                }
+                UNREGISTER | PING => {
+                    match registry.authenticate(connection_id, uid, pid, &frame.payload)? {
+                        Authentication::Authenticated => {}
+                        Authentication::NotRegistered => {
+                            send_status(
+                                &mut stream,
+                                frame.operation,
+                                frame.request_id,
+                                STATUS_NOT_REGISTERED,
+                            )?;
+                            continue;
+                        }
+                        Authentication::InvalidToken => {
+                            send_status(
+                                &mut stream,
+                                frame.operation,
+                                frame.request_id,
+                                STATUS_INVALID_TOKEN,
+                            )?;
+                            continue;
+                        }
+                    }
+
+                    send_status(&mut stream, frame.operation, frame.request_id, STATUS_OK)?;
+
+                    if frame.operation == UNREGISTER {
+                        break;
+                    }
+                }
+                _ => {
+                    send_status(
+                        &mut stream,
+                        frame.operation,
+                        frame.request_id,
+                        if registry.has_connection(connection_id)? {
+                            STATUS_UNSUPPORTED
+                        } else {
+                            STATUS_NOT_REGISTERED
+                        },
+                    )?;
+                }
+            }
+        }
+
+        Ok(())
+    })();
+
+    if let Some(id) = registry.revoke(connection_id)? {
+        super::logging::event("session_revoked", &format!("session_id={id}"));
+    }
+
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_comparison_requires_exact_length_and_contents() {
+        let token = [0x5au8; TOKEN_SIZE];
+        assert!(token_matches(&token, &token));
+        assert!(!token_matches(&token, &[0x5a; TOKEN_SIZE - 1]));
+
+        let mut different = token;
+        different[TOKEN_SIZE - 1] ^= 1;
+        assert!(!token_matches(&token, &different));
+    }
+
+    #[test]
+    fn generated_tokens_are_distinct() {
+        let first = random_token().unwrap();
+        let second = random_token().unwrap();
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn connection_admission_is_bounded() {
+        let active = AtomicUsize::new(MAX_CONNECTIONS - 1);
+        assert!(reserve_connection(&active));
+        assert!(!reserve_connection(&active));
+        assert_eq!(active.load(Ordering::Acquire), MAX_CONNECTIONS);
+    }
+
+    #[test]
+    fn frame_header_uses_network_byte_order() {
+        let mut stream = UnixStream::pair().unwrap();
+        write_frame(&mut stream.0, REGISTER, 0x0102030405060708, &[1, 2, 3]).unwrap();
+
+        let mut header = [0u8; HEADER_SIZE];
+        stream.1.read_exact(&mut header).unwrap();
+
+        assert_eq!(&header[0..4], MAGIC);
+        assert_eq!(&header[4..6], &VERSION.to_be_bytes());
+        assert_eq!(&header[6..8], &REGISTER.to_be_bytes());
+        assert_eq!(&header[8..16], &0x0102030405060708u64.to_be_bytes());
+        assert_eq!(&header[16..20], &3u32.to_be_bytes());
+    }
+
+    #[test]
+    fn registry_binds_sessions_to_connections_and_peer_credentials() {
+        let registry = SessionRegistry::default();
+        let (id, token) = registry.register(10, 1000, 1234).unwrap();
+
+        assert!(matches!(
+            registry.authenticate(10, 1000, 1234, &token).unwrap(),
+            Authentication::Authenticated
+        ));
+        assert!(matches!(
+            registry.authenticate(11, 1000, 1234, &token).unwrap(),
+            Authentication::NotRegistered
+        ));
+        assert!(matches!(
+            registry.authenticate(10, 1001, 1234, &token).unwrap(),
+            Authentication::InvalidToken
+        ));
+        assert!(matches!(
+            registry.authenticate(10, 1000, 5678, &token).unwrap(),
+            Authentication::InvalidToken
+        ));
+
+        assert_eq!(registry.session_count(), 1);
+        assert_eq!(registry.revoke(10).unwrap(), Some(id));
+        assert_eq!(registry.session_count(), 0);
+    }
+
+    #[test]
+    fn registry_isolates_multiple_sessions() {
+        let registry = SessionRegistry::default();
+        let (first_id, first_token) = registry.register(10, 1000, 1234).unwrap();
+        let (second_id, second_token) = registry.register(11, 1000, 5678).unwrap();
+
+        assert_ne!(first_id, second_id);
+        assert_ne!(first_token, second_token);
+        assert!(matches!(
+            registry.authenticate(10, 1000, 1234, &first_token).unwrap(),
+            Authentication::Authenticated
+        ));
+        assert!(matches!(
+            registry
+                .authenticate(11, 1000, 5678, &second_token)
+                .unwrap(),
+            Authentication::Authenticated
+        ));
+        assert!(!matches!(
+            registry
+                .authenticate(10, 1000, 1234, &second_token)
+                .unwrap(),
+            Authentication::Authenticated
+        ));
+
+        registry.revoke(10).unwrap();
+        assert_eq!(registry.session_count(), 1);
+        assert!(matches!(
+            registry
+                .authenticate(11, 1000, 5678, &second_token)
+                .unwrap(),
+            Authentication::Authenticated
+        ));
+    }
+
+    #[test]
+    fn registry_rejects_duplicate_registration() {
+        let registry = SessionRegistry::default();
+        registry.register(10, 1000, 1234).unwrap();
+
+        assert!(registry.register(10, 1000, 1234).is_err());
+        assert_eq!(registry.session_count(), 1);
+    }
+
+    #[test]
+    fn registry_revocation_is_idempotent() {
+        let registry = SessionRegistry::default();
+        registry.register(10, 1000, 1234).unwrap();
+
+        assert!(registry.revoke(10).unwrap().is_some());
+        assert_eq!(registry.revoke(10).unwrap(), None);
+        assert_eq!(registry.session_count(), 0);
+    }
+}

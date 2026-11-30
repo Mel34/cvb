@@ -12,6 +12,8 @@ pub(super) fn run() -> Result<(), String> {
     pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&signals), None)
         .map_err(|error| format!("unable to block shutdown signals: {error}"))?;
 
+    let service = super::ipc::Server::start()?;
+
     logging::event(
         "started",
         &format!("pid={} status=ready", std::process::id()),
@@ -23,8 +25,8 @@ pub(super) fn run() -> Result<(), String> {
 
     logging::event("stopping", &format!("signal={signal:?}"));
 
-    // Future master-owned workers and IPC resources will be shut down here,
-    // before reporting a clean exit.
+    service.shutdown()?;
+
     logging::event("stopped", "status=clean");
 
     Ok(())

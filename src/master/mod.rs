@@ -1,3 +1,4 @@
+mod ipc;
 mod lifecycle;
 mod logging;
 
