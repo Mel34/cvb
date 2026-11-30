@@ -701,14 +701,14 @@ static RECOVERY: std::sync::Mutex<RecoveryState> = std::sync::Mutex::new(Recover
 /// The report is suppressed even if restoring the displaced offer fails.
 pub(crate) fn report_prefix_matches(body: &[u8]) -> bool {
     if body.is_empty() { return false; }
-    let end_marker = b"\\x1b[201~";
+    let end_marker = b"\x1b[201~";
     let body = (0..end_marker.len())
         .rev()
         .find(|&n| n > 0 && body.ends_with(&end_marker[..n]))
         .map_or(body, |n| &body[..body.len() - n]);
     RECOVERY.lock().ok().and_then(|state| {
         state.published.as_ref().map(|report| {
-            let normalized = report.strip_suffix(b"\\n").unwrap_or(report);
+            let normalized = report.strip_suffix(b"\n").unwrap_or(report);
             (body.len() <= report.len() && report.starts_with(body))
                 || (body.len() <= normalized.len() && normalized.starts_with(body))
         })
