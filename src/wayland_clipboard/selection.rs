@@ -9,16 +9,17 @@ use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 
 use super::connection::{Global, dispatch_until};
 use super::protocol::{Preference, Protocol, select};
+use super::publication::Publication;
 use super::transfer;
 
 pub(super) use wayland_protocols::ext::data_control::v1::client::{
     ext_data_control_device_v1 as ext_device, ext_data_control_manager_v1 as ext_manager,
-    ext_data_control_offer_v1 as ext_offer,
+    ext_data_control_offer_v1 as ext_offer, ext_data_control_source_v1 as ext_source,
 };
 
 pub(super) use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_device_v1 as wlr_device, zwlr_data_control_manager_v1 as wlr_manager,
-    zwlr_data_control_offer_v1 as wlr_offer,
+    zwlr_data_control_offer_v1 as wlr_offer, zwlr_data_control_source_v1 as wlr_source,
 };
 
 const TEXT_MIME_TYPES: &[&str] = &[
@@ -36,6 +37,8 @@ struct State {
     selection: Option<ObjectId>,
     offers: HashMap<ObjectId, Vec<String>>,
     finished: bool,
+    cancelled: bool,
+    publication: Option<Publication>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
@@ -148,7 +151,51 @@ selection_dispatch!(
     ZwlrDataControlOfferV1
 );
 
+macro_rules! source_dispatch {
+    ($source:ident, $source_type:ident) => {
+        impl Dispatch<$source::$source_type, ()> for State {
+            fn event(
+                state: &mut Self,
+                proxy: &$source::$source_type,
+                event: $source::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match event {
+                    $source::Event::Send { mime_type, fd } => {
+                        if let Some(publication) = state.publication.as_ref() {
+                            publication.send(&mime_type, fd);
+                        }
+                    }
+                    $source::Event::Cancelled => {
+                        state.cancelled = true;
+                        proxy.destroy();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+}
+
+source_dispatch!(ext_source, ExtDataControlSourceV1);
+source_dispatch!(wlr_source, ZwlrDataControlSourceV1);
+
 pub(super) fn inspect(preference: Preference, read: bool) -> Result<(), String> {
+    operate(preference, read, None)
+}
+
+pub(super) fn publish(preference: Preference) -> Result<(), String> {
+    let publication = Publication::from_stdin()?;
+    operate(preference, false, Some(publication))
+}
+
+fn operate(
+    preference: Preference,
+    read: bool,
+    publication: Option<Publication>,
+) -> Result<(), String> {
     let connection = Connection::connect_to_env()
         .map_err(|error| format!("Wayland connection failed: {error}"))?;
     let mut queue = connection.new_event_queue::<State>();
@@ -156,7 +203,10 @@ pub(super) fn inspect(preference: Preference, read: bool) -> Result<(), String> 
     let display = connection.display();
     let registry = display.get_registry(&handle, ());
     let _sync = display.sync(&handle, ());
-    let mut state = State::default();
+    let mut state = State {
+        publication,
+        ..State::default()
+    };
 
     dispatch_until(
         &connection,
@@ -185,21 +235,21 @@ pub(super) fn inspect(preference: Preference, read: bool) -> Result<(), String> 
     let seat: wl_seat::WlSeat = registry.bind(seat_global.name, 1, &handle, ());
 
     // Keep the selected manager and device alive for the entire operation.
-    let _ext;
-    let _wlr;
+    let mut ext = None;
+    let mut wlr = None;
 
     match protocol {
         Protocol::Ext => {
             let manager: ext_manager::ExtDataControlManagerV1 =
                 registry.bind(manager_global.name, 1, &handle, ());
             let device = manager.get_data_device(&seat, &handle, ());
-            _ext = (manager, device);
+            ext = Some((manager, device));
         }
         Protocol::Wlr => {
             let manager: wlr_manager::ZwlrDataControlManagerV1 =
                 registry.bind(manager_global.name, 1, &handle, ());
             let device = manager.get_data_device(&seat, &handle, ());
-            _wlr = (manager, device);
+            wlr = Some((manager, device));
         }
     }
 
@@ -213,6 +263,59 @@ pub(super) fn inspect(preference: Preference, read: bool) -> Result<(), String> 
 
     if state.finished {
         return Err("data-control device finished".into());
+    }
+
+    if state.publication.is_some() {
+        match protocol {
+            Protocol::Ext => {
+                let (manager, device) = ext.as_ref().ok_or("EXT device unavailable")?;
+                let source = manager.create_data_source(&handle, ());
+                for mime_type in super::publication::MIME_TYPES {
+                    source.offer((*mime_type).to_owned());
+                }
+                device.set_selection(Some(&source));
+            }
+            Protocol::Wlr => {
+                let (manager, device) = wlr.as_ref().ok_or("WLR device unavailable")?;
+                let source = manager.create_data_source(&handle, ());
+                for mime_type in super::publication::MIME_TYPES {
+                    source.offer((*mime_type).to_owned());
+                }
+                device.set_selection(Some(&source));
+            }
+        }
+
+        state.synced = false;
+        let _sync = display.sync(&handle, ());
+        dispatch_until(
+            &connection,
+            &mut queue,
+            &mut state,
+            Instant::now() + Duration::from_secs(2),
+            |state| state.synced || state.cancelled || state.finished,
+        )?;
+
+        if state.cancelled || state.finished {
+            return Err("clipboard ownership lost during publication".into());
+        }
+
+        eprintln!("clipboard_probe: serving clipboard selection");
+
+        while !state.cancelled && !state.finished {
+            queue
+                .blocking_dispatch(&mut state)
+                .map_err(|error| format!("clipboard dispatch failed: {error}"))?;
+        }
+
+        if let Some(publication) = state.publication.take() {
+            publication.finish();
+        }
+
+        if state.finished {
+            return Err("data-control device finished".into());
+        }
+
+        return Ok(());
     }
 
     let Some(selection) = state.selection.as_ref() else {

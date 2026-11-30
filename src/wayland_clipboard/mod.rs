@@ -1,5 +1,6 @@
 mod connection;
 mod protocol;
+mod publication;
 mod selection;
 mod transfer;
 
@@ -18,8 +19,18 @@ pub fn run() -> Result<(), String> {
         command = args.next();
     }
 
-    if !matches!(command.as_deref(), Some("info" | "types" | "read")) || args.next().is_some() {
-        return Err("usage: clipboard_probe [--protocol auto|ext|wlr] info|types|read".into());
+    if !matches!(
+        command.as_deref(),
+        Some("info" | "types" | "read" | "write")
+    ) || args.next().is_some()
+    {
+        return Err(
+            "usage: clipboard_probe [--protocol auto|ext|wlr] info|types|read|write".into(),
+        );
+    }
+
+    if command.as_deref() == Some("write") {
+        return selection::publish(requested);
     }
 
     if command.as_deref() == Some("types") {
