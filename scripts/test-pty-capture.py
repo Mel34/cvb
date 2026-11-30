@@ -294,6 +294,7 @@ sys.stdout.buffer.write(files[-1].read_bytes())
             "CVB_BASH_SHA256": hashlib.sha256(
                 control_source.read_bytes()
             ).hexdigest(),
+            "CVB_CONTROL_BASH_SOURCE": str(ROOT / "data" / "cvb-control.bash"),
             "CVB_TEST_CLIPBOARD_DIR": str(clipboard_dir),
             "TERM": "xterm",
             "HISTFILE": str(home / ".bash_history"),
