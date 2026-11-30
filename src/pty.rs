@@ -2088,6 +2088,7 @@ fn proxy(
             let focus_timeout = focus_reports.poll_timeout_ms(now);
             let poll_timeout = [
                 patch_input.poll_timeout_ms(now),
+                report_paste.poll_timeout_ms(now),
                 picker_timeout,
                 focus_timeout,
             ]
