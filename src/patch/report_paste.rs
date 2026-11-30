@@ -21,8 +21,8 @@ impl ReportPasteGuard {
     }
     pub(crate) fn feed(&mut self, bytes: &[u8], now: Instant) -> (Vec<u8>, bool) {
         let mut out = Vec::new();
-        let mut suppressed = false;
-        for &byte in bytes { self.held.push(byte); suppressed |= self.process(&mut out); }
+        self.held.extend_from_slice(bytes);
+        let suppressed = self.process(&mut out);
         self.deadline = if self.held.is_empty() { None } else { Some(now + STALL) };
         (out, suppressed)
     }
@@ -42,57 +42,77 @@ impl ReportPasteGuard {
         (bytes, false)
     }
     fn process(&mut self, out: &mut Vec<u8>) -> bool {
-        if self.discarding {
-            if let Some(end) = find(&self.held, PASTE_END) {
+        let mut suppressed_any = false;
+        loop {
+            if self.discarding {
+                if let Some(end) = find(&self.held, PASTE_END) {
+                    self.held.drain(..end + PASTE_END.len());
+                    self.discarding = false;
+                    continue;
+                }
+                let keep = partial_suffix(&self.held, PASTE_END);
+                let split = self.held.len() - keep;
+                self.held.drain(..split);
+                return suppressed_any;
+            }
+            if self.passthrough {
+                if let Some(end) = find(&self.held, PASTE_END) {
+                    let finish = end + PASTE_END.len();
+                    out.extend_from_slice(&self.held[..finish]);
+                    self.held.drain(..finish);
+                    self.passthrough = false;
+                    self.in_paste = false;
+                    continue;
+                }
+                let keep = partial_suffix(&self.held, PASTE_END);
+                let split = self.held.len() - keep;
+                out.extend_from_slice(&self.held[..split]);
+                self.held.drain(..split);
+                return suppressed_any;
+            }
+            if !self.in_paste {
+                if let Some(at) = find(&self.held, PASTE_START) {
+                    out.extend_from_slice(&self.held[..at]);
+                    self.held.drain(..at);
+                    self.in_paste = true;
+                } else {
+                    let keep = partial_suffix(&self.held, PASTE_START);
+                    let split = self.held.len() - keep;
+                    out.extend_from_slice(&self.held[..split]);
+                    self.held.drain(..split);
+                    return suppressed_any;
+                }
+            }
+            if let Some(at) = find(&self.held[PASTE_START.len().min(self.held.len())..], PASTE_END) {
+                let end = PASTE_START.len() + at;
+                let body = self.held[PASTE_START.len()..end].to_vec();
+                let suppressed = crate::clipboard::intercept_report_paste(&body);
+                if !suppressed {
+                    out.extend_from_slice(&self.held[..end + PASTE_END.len()]);
+                }
                 self.held.drain(..end + PASTE_END.len());
-                self.discarding = false;
-                return self.process(out);
+                self.in_paste = false;
+                suppressed_any |= suppressed;
+                continue;
             }
-            let keep = partial_suffix(&self.held, PASTE_END);
-            let split = self.held.len() - keep;
-            self.held.drain(..split);
-            return false;
-        }
-        if self.passthrough {
-            if self.held.ends_with(PASTE_END) {
-                out.extend_from_slice(&self.held); self.held.clear();
-                self.passthrough = false; self.in_paste = false;
-            } else if self.held.len() > PASTE_END.len() {
-                let split = self.held.len() - (PASTE_END.len() - 1);
-                out.extend_from_slice(&self.held[..split]); self.held.drain(..split);
+            if self.held.len() > MAX_HELD {
+                if crate::clipboard::report_prefix_matches(
+                    self.held.strip_prefix(PASTE_START).unwrap_or(&self.held),
+                ) {
+                    crate::clipboard::restore_displaced_clipboard();
+                    let keep = partial_suffix(&self.held, PASTE_END);
+                    let suffix = self.held[self.held.len() - keep..].to_vec();
+                    self.held = suffix;
+                    self.in_paste = false;
+                    self.discarding = true;
+                    suppressed_any = true;
+                    continue;
+                }
+                self.passthrough = true;
+                continue;
             }
-            return false;
+            return suppressed_any;
         }
-        if !self.in_paste {
-            if let Some(at) = find(&self.held, PASTE_START) {
-                out.extend_from_slice(&self.held[..at]); self.held.drain(..at); self.in_paste = true;
-            } else {
-                let split = self.held.len() - partial_suffix(&self.held, PASTE_START);
-                out.extend_from_slice(&self.held[..split]); self.held.drain(..split);
-                return false;
-            }
-        }
-        if let Some(at) = find(&self.held[PASTE_START.len().min(self.held.len())..], PASTE_END) {
-            let end = PASTE_START.len() + at;
-            let body = self.held[PASTE_START.len()..end].to_vec();
-            let suppressed = crate::clipboard::intercept_report_paste(&body);
-            if !suppressed { out.extend_from_slice(&self.held[..end + PASTE_END.len()]); }
-            self.held.drain(..end + PASTE_END.len()); self.in_paste = false;
-            let later = self.process(out);
-            return suppressed || later;
-        }
-        if self.held.len() > MAX_HELD {
-            if crate::clipboard::report_prefix_matches(self.held.strip_prefix(PASTE_START).unwrap_or(&self.held)) {
-                crate::clipboard::restore_displaced_clipboard();
-                let tail = partial_suffix(&self.held, PASTE_END);
-                let suffix = self.held[self.held.len() - tail..].to_vec();
-                self.held = suffix;
-                self.in_paste = false; self.discarding = true;
-                return true;
-            }
-            self.passthrough = true; self.process(out);
-        }
-        false
     }
 }
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
