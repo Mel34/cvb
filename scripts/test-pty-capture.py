@@ -391,6 +391,14 @@ sys.stdout.buffer.write(files[-1].read_bytes())
                 and b"DEFERRED_REPORT_MARKER" not in bytes(buffer),
                 restored_payloads[-1],
             )
+            repeated_before = len(clipboard_files(clipboard_dir))
+            os.write(master, wrapped_report)
+            time.sleep(0.25)
+            check(
+                "repeated report paste is suppressed without replaying recovery",
+                len(clipboard_files(clipboard_dir)) == repeated_before,
+                clipboard_files(clipboard_dir),
+            )
             execution_before = len(clipboard_files(clipboard_dir))
             os.write(master, b"\\x1b[200~" + restored_payloads[-1] + b"\\x1b[201~")
             execution_payloads = wait_for_payload(clipboard_dir, execution_before + 1)
