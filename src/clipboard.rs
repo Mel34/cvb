@@ -862,11 +862,13 @@ mod tests {
             .publish(&first, || Ok(b"new command".to_vec()), |_| Ok(()))
             .unwrap();
         assert_eq!(state.displaced.as_deref(), Some(b"new command".as_slice()));
-        state
-            .publish(&second, || Err("unavailable".into()), |_| Ok(()))
-            .unwrap();
-        assert!(state.displaced.is_none());
-        assert_eq!(state.published.as_deref(), Some(b"report two".as_slice()));
+        assert!(
+            state
+                .publish(&second, || Err("unavailable".into()), |_| Ok(()))
+                .is_err()
+        );
+        assert_eq!(state.displaced.as_deref(), Some(b"new command".as_slice()));
+        assert_eq!(state.published.as_deref(), Some(b"report one".as_slice()));
     }
 
     #[test]
