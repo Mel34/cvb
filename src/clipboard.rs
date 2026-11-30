@@ -675,7 +675,7 @@ impl RecoveryState {
         snapshot: impl FnOnce() -> Result<Vec<u8>, String>,
         copy: impl FnOnce(&ClipboardBuffer) -> Result<(), String>,
     ) -> Result<(), String> {
-        let previous = snapshot().ok();
+        let previous = Some(snapshot()?);
         let still_ours = previous
             .as_ref()
             .zip(self.published.as_ref())
