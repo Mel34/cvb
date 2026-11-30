@@ -2325,7 +2325,16 @@ fn proxy(
             // Consume bytes reported readable by poll() before expiring a paste.
             // The closing marker may already be queued when the paste deadline
             // passes; feeding it first lets the recognizer complete the block.
-            let paste_due = patch_input.flush_if_due(Instant::now());
+            let now = Instant::now();
+            let (guard_due, suppressed) = report_paste.flush_if_due(now);
+            if suppressed {
+                show_note("CVB: Own report detected. Restoring previous command block.", master, &stdout, &mut screen_terminal)?;
+            }
+            if !guard_due.is_empty() {
+                let events = patch_input.feed(&guard_due, !capture.capturing, now);
+                dispatch_paste_events(events, master, child, &stdout, &mut screen_terminal, &mut patch_state, &mut command_block)?;
+            }
+            let paste_due = patch_input.flush_if_due(now);
             if !paste_due.is_empty() {
                 dispatch_paste_events(
                     paste_due,
