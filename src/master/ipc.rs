@@ -356,8 +356,15 @@ fn reserve_connection(active: &AtomicUsize) -> bool {
 }
 
 fn run_listener(listener: UnixListener, shutdown: Arc<AtomicBool>) -> Result<(), String> {
+    run_listener_with_registry(listener, shutdown, Arc::new(SessionRegistry::default()))
+}
+
+fn run_listener_with_registry(
+    listener: UnixListener,
+    shutdown: Arc<AtomicBool>,
+    registry: Arc<SessionRegistry>,
+) -> Result<(), String> {
     let active = Arc::new(AtomicUsize::new(0));
-    let registry = Arc::new(SessionRegistry::default());
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
 
     while !shutdown.load(Ordering::Acquire) {
@@ -713,6 +720,115 @@ fn handle_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
+    use std::sync::Barrier;
+    use std::time::Instant;
+
+    static NEXT_TEST_SOCKET: AtomicU64 = AtomicU64::new(1);
+
+    struct TestServer {
+        path: PathBuf,
+        shutdown: Arc<AtomicBool>,
+        registry: Arc<SessionRegistry>,
+        thread: Option<JoinHandle<Result<(), String>>>,
+    }
+
+    impl TestServer {
+        fn start() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "cvb-ipc-test-{}-{}.sock",
+                std::process::id(),
+                NEXT_TEST_SOCKET.fetch_add(1, Ordering::Relaxed),
+            ));
+
+            let listener = UnixListener::bind(&path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let registry = Arc::new(SessionRegistry::default());
+            let thread_shutdown = Arc::clone(&shutdown);
+            let thread_registry = Arc::clone(&registry);
+
+            let thread = thread::spawn(move || {
+                run_listener_with_registry(listener, thread_shutdown, thread_registry)
+            });
+
+            Self {
+                path,
+                shutdown,
+                registry,
+                thread: Some(thread),
+            }
+        }
+
+        fn stop(&mut self) -> Result<(), String> {
+            self.shutdown.store(true, Ordering::Release);
+
+            let result = match self.thread.take() {
+                Some(thread) => thread
+                    .join()
+                    .map_err(|_| "test IPC listener panicked".to_string())?,
+                None => Ok(()),
+            };
+
+            let _ = fs::remove_file(&self.path);
+            result
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            if let Err(error) = self.stop() {
+                eprintln!("test IPC server cleanup failed: {error}");
+            }
+        }
+    }
+
+    fn test_request(
+        stream: &mut UnixStream,
+        operation: u16,
+        request_id: u64,
+        payload: &[u8],
+    ) -> Frame {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        write_frame(stream, operation, request_id, payload).unwrap();
+
+        let shutdown = AtomicBool::new(false);
+        read_frame(stream, &shutdown).unwrap().unwrap()
+    }
+
+    fn register_test_client(stream: &mut UnixStream) -> (u64, [u8; TOKEN_SIZE]) {
+        let response = test_request(stream, REGISTER, 1, &[]);
+
+        assert_eq!(response.operation, REGISTER | RESPONSE_BIT);
+        assert_eq!(response.payload.len(), REGISTER_RESPONSE_SIZE);
+        assert_eq!(
+            u16::from_be_bytes(response.payload[0..2].try_into().unwrap()),
+            STATUS_OK
+        );
+        assert_eq!(
+            u16::from_be_bytes(response.payload[2..4].try_into().unwrap()),
+            VERSION
+        );
+
+        let id = u64::from_be_bytes(response.payload[4..12].try_into().unwrap());
+        let token = response.payload[12..44].try_into().unwrap();
+
+        (id, token)
+    }
+
+    fn wait_for_session_count(registry: &SessionRegistry, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+
+        while registry.session_count() != expected && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(registry.session_count(), expected);
+    }
 
     #[test]
     fn token_comparison_requires_exact_length_and_contents() {
@@ -834,5 +950,95 @@ mod tests {
         assert!(registry.revoke(10).unwrap().is_some());
         assert_eq!(registry.revoke(10).unwrap(), None);
         assert_eq!(registry.session_count(), 0);
+    }
+
+    #[test]
+    fn four_real_clients_register_isolate_revoke_and_shutdown() {
+        let mut server = TestServer::start();
+        let barrier = Arc::new(Barrier::new(4));
+        let mut registrations = Vec::new();
+
+        // Connect four independent processes' worth of client connections
+        // and release their REGISTER requests simultaneously.
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let path = server.path.clone();
+            let barrier = Arc::clone(&barrier);
+
+            workers.push(thread::spawn(move || {
+                let mut stream = UnixStream::connect(path).unwrap();
+                barrier.wait();
+                let (id, token) = register_test_client(&mut stream);
+                (stream, id, token)
+            }));
+        }
+
+        for worker in workers {
+            registrations.push(worker.join().unwrap());
+        }
+
+        assert_eq!(server.registry.session_count(), 4);
+
+        let ids: HashSet<_> = registrations.iter().map(|(_, id, _)| *id).collect();
+        let tokens: HashSet<_> = registrations.iter().map(|(_, _, token)| *token).collect();
+        assert_eq!(ids.len(), 4);
+        assert_eq!(tokens.len(), 4);
+
+        // Each connection can authenticate using only its own token.
+        for (stream, _, token) in &mut registrations {
+            let response = test_request(stream, PING, 2, token);
+            assert_eq!(response.operation, PING | RESPONSE_BIT);
+            assert_eq!(
+                u16::from_be_bytes(response.payload.try_into().unwrap()),
+                STATUS_OK
+            );
+        }
+
+        // A token from another connection must not authenticate.
+        let other_token = registrations[1].2;
+        let response = test_request(&mut registrations[0].0, PING, 3, &other_token);
+        assert_eq!(
+            u16::from_be_bytes(response.payload.try_into().unwrap()),
+            STATUS_INVALID_TOKEN
+        );
+
+        // Failed authentication must not invalidate the legitimate session.
+        let own_token = registrations[0].2;
+        let response = test_request(&mut registrations[0].0, PING, 4, &own_token);
+        assert_eq!(
+            u16::from_be_bytes(response.payload.try_into().unwrap()),
+            STATUS_OK
+        );
+
+        // Duplicate registration is rejected without replacing the token.
+        let response = test_request(&mut registrations[0].0, REGISTER, 5, &[]);
+        assert_eq!(
+            u16::from_be_bytes(response.payload.try_into().unwrap()),
+            STATUS_BAD_REQUEST
+        );
+
+        // Explicit unregister revokes only its own session.
+        let unregister_token = registrations[1].2;
+        let response = test_request(&mut registrations[1].0, UNREGISTER, 6, &unregister_token);
+        assert_eq!(
+            u16::from_be_bytes(response.payload.try_into().unwrap()),
+            STATUS_OK
+        );
+        wait_for_session_count(&server.registry, 3);
+
+        // Abrupt disconnect also revokes only its own session.
+        drop(registrations.remove(2));
+        wait_for_session_count(&server.registry, 2);
+
+        // Leave two registered clients connected while the service stops.
+        let started = Instant::now();
+        server.stop().unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "IPC shutdown took too long: {elapsed:?}"
+        );
+        assert_eq!(server.registry.session_count(), 0);
     }
 }
