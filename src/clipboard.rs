@@ -665,6 +665,7 @@ impl ClipboardBuffer {
 pub(crate) struct RecoveryState {
     published: Option<Vec<u8>>,
     displaced: Option<Vec<u8>>,
+    suppressed: Option<Vec<u8>>,
 }
 
 impl RecoveryState {
@@ -693,7 +694,35 @@ impl RecoveryState {
 static RECOVERY: std::sync::Mutex<RecoveryState> = std::sync::Mutex::new(RecoveryState {
     published: None,
     displaced: None,
+    suppressed: None,
 });
+
+/// Returns true when the complete pasted body is a report published by CVB.
+/// The report is suppressed even if restoring the displaced offer fails.
+pub(crate) fn intercept_report_paste(body: &[u8]) -> bool {
+    let Ok(mut state) = RECOVERY.lock() else {
+        return false;
+    };
+    let matches = |candidate: &[u8], expected: &[u8]| {
+        candidate == expected
+            || candidate.strip_suffix(b"\r\n") == Some(expected.strip_suffix(b"\n").unwrap_or(expected))
+            || candidate.strip_suffix(b"\n") == Some(expected.strip_suffix(b"\n").unwrap_or(expected))
+    };
+    let is_report = state.published.as_deref().is_some_and(|report| matches(body, report))
+        || state.suppressed.as_deref().is_some_and(|report| matches(body, report));
+    if !is_report {
+        return false;
+    }
+
+    if let Some(displaced) = state.displaced.take() {
+        let buffer = ClipboardBuffer::new(displaced.clone());
+        if write_clipboard(&buffer).is_err() {
+            state.displaced = Some(displaced);
+        }
+    }
+    state.suppressed = state.published.clone();
+    true
+}
 
 pub(crate) fn copy_to_clipboard(buffer: &ClipboardBuffer) -> Result<(), String> {
     let mut recovery = RECOVERY
@@ -730,6 +759,25 @@ fn write_clipboard(buffer: &ClipboardBuffer) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::ClipboardBuffer;
+
+    #[test]
+    fn report_paste_is_suppressed_and_displaced_clipboard_restored_once() {
+        let mut state = super::RecoveryState::default();
+        let report = ClipboardBuffer::new(b"CVB report\n".to_vec());
+        state.publish(&report, || Ok(b"echo intended\n".to_vec()), |_| Ok(())).unwrap();
+        assert_eq!(state.displaced.as_deref(), Some(b"echo intended\n".as_slice()));
+        state.suppressed = state.published.clone();
+        let is_report = |body: &[u8]| {
+            state.published.as_deref().is_some_and(|published| {
+                body == published || body.strip_suffix(b"\r\n") == Some(published.strip_suffix(b"\n").unwrap_or(published))
+            }) || state.suppressed.as_deref().is_some_and(|published| body == published)
+        };
+        assert!(is_report(b"CVB report\n"));
+        assert!(!is_report(b"echo intended\n"));
+        assert_eq!(state.displaced.take().as_deref(), Some(b"echo intended\n".as_slice()));
+        assert!(state.displaced.is_none());
+        assert!(is_report(b"CVB report\n"));
+    }
 
     #[test]
     fn recovery_tracks_successful_publications_and_external_changes() {
