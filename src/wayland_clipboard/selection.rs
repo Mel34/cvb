@@ -39,6 +39,7 @@ struct State {
     finished: bool,
     cancelled: bool,
     publication: Option<Publication>,
+    source: Option<ClipboardSource>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
@@ -156,7 +157,7 @@ macro_rules! source_dispatch {
         impl Dispatch<$source::$source_type, ()> for State {
             fn event(
                 state: &mut Self,
-                proxy: &$source::$source_type,
+                _proxy: &$source::$source_type,
                 event: $source::Event,
                 _: &(),
                 _: &Connection,
@@ -170,7 +171,9 @@ macro_rules! source_dispatch {
                     }
                     $source::Event::Cancelled => {
                         state.cancelled = true;
-                        proxy.destroy();
+                        if let Some(source) = state.source.take() {
+                            source.destroy();
+                        }
                     }
                     _ => {}
                 }
@@ -181,6 +184,20 @@ macro_rules! source_dispatch {
 
 source_dispatch!(ext_source, ExtDataControlSourceV1);
 source_dispatch!(wlr_source, ZwlrDataControlSourceV1);
+
+enum ClipboardSource {
+    Ext(ext_source::ExtDataControlSourceV1),
+    Wlr(wlr_source::ZwlrDataControlSourceV1),
+}
+
+impl ClipboardSource {
+    fn destroy(self) {
+        match self {
+            Self::Ext(source) => source.destroy(),
+            Self::Wlr(source) => source.destroy(),
+        }
+    }
+}
 
 pub(super) fn inspect(preference: Preference, read: bool) -> Result<(), String> {
     operate(preference, read, None)
@@ -274,6 +291,7 @@ fn operate(
                     source.offer((*mime_type).to_owned());
                 }
                 device.set_selection(Some(&source));
+                state.source = Some(ClipboardSource::Ext(source));
             }
             Protocol::Wlr => {
                 let (manager, device) = wlr.as_ref().ok_or("WLR device unavailable")?;
@@ -282,6 +300,7 @@ fn operate(
                     source.offer((*mime_type).to_owned());
                 }
                 device.set_selection(Some(&source));
+                state.source = Some(ClipboardSource::Wlr(source));
             }
         }
 
