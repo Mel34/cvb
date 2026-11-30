@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use super::paste::{PASTE_END, PASTE_START};
 const MAX_HELD: usize = 16 * 1024 * 1024;
 const STALL: Duration = Duration::from_secs(30);
+const PARTIAL_MARKER_WAIT: Duration = Duration::from_millis(30);
 
 #[derive(Debug, Default)]
 pub(crate) struct ReportPasteGuard {
@@ -23,7 +24,13 @@ impl ReportPasteGuard {
         let mut out = Vec::new();
         self.held.extend_from_slice(bytes);
         let suppressed = self.process(&mut out);
-        self.deadline = if self.held.is_empty() { None } else { Some(now + STALL) };
+        self.deadline = if self.held.is_empty() {
+            None
+        } else if self.in_paste || self.discarding || self.passthrough {
+            Some(now + STALL)
+        } else {
+            Some(now + PARTIAL_MARKER_WAIT)
+        };
         (out, suppressed)
     }
     pub(crate) fn flush_if_due(&mut self, now: Instant) -> (Vec<u8>, bool) {
