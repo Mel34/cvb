@@ -9,6 +9,7 @@ pub(crate) struct ReportPasteGuard {
     held: Vec<u8>,
     in_paste: bool,
     passthrough: bool,
+    discarding: bool,
     deadline: Option<Instant>,
 }
 impl ReportPasteGuard {
@@ -30,7 +31,7 @@ impl ReportPasteGuard {
         self.deadline = None;
         if self.in_paste && crate::clipboard::report_prefix_matches(self.held.strip_prefix(PASTE_START).unwrap_or(&self.held)) {
             crate::clipboard::restore_displaced_clipboard();
-            self.held.clear(); self.in_paste = false; self.passthrough = false;
+            self.held.clear(); self.in_paste = false; self.passthrough = false; self.discarding = true;
             return (Vec::new(), true);
         }
         let bytes = std::mem::take(&mut self.held);
@@ -38,6 +39,17 @@ impl ReportPasteGuard {
         (bytes, false)
     }
     fn process(&mut self, out: &mut Vec<u8>) -> bool {
+        if self.discarding {
+            if let Some(end) = find(&self.held, PASTE_END) {
+                self.held.drain(..end + PASTE_END.len());
+                self.discarding = false;
+                return self.process(out);
+            }
+            let keep = partial_suffix(&self.held, PASTE_END);
+            let split = self.held.len() - keep;
+            self.held.drain(..split);
+            return false;
+        }
         if self.passthrough {
             if self.held.ends_with(PASTE_END) {
                 out.extend_from_slice(&self.held); self.held.clear();
@@ -69,7 +81,7 @@ impl ReportPasteGuard {
         if self.held.len() > MAX_HELD {
             if crate::clipboard::report_prefix_matches(self.held.strip_prefix(PASTE_START).unwrap_or(&self.held)) {
                 crate::clipboard::restore_displaced_clipboard();
-                self.held.clear(); self.in_paste = false;
+                self.held.clear(); self.in_paste = false; self.discarding = true;
                 return true;
             }
             self.passthrough = true; self.process(out);
