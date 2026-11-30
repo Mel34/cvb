@@ -367,6 +367,39 @@ sys.stdout.buffer.write(files[-1].read_bytes())
                 (started, gained),
             )
 
+            # Reproduce deferred publication replacing a command copied while
+            # the terminal was unfocused. The report must be suppressed, the
+            # displaced command restored, and that command run only on a second
+            # explicit paste by the user.
+            os.write(master, b"\\x1b[O")
+            check("recovery test focus-out", wait_for_focus(0) is not None)
+            os.write(master, b"printf 'DEFERRED_REPORT_MARKER\\n'\\n")
+            read_until_end_marker()
+            displaced = b"printf 'RECOVERED_COMMAND_OK\\n'\\n"
+            subprocess.run([str(fake_copy)], input=displaced, env=env, check=True)
+            report_before = len(clipboard_files(clipboard_dir))
+            os.write(master, b"\\x1b[I")
+            report_payloads = wait_for_payload(clipboard_dir, report_before + 1)
+            report = report_payloads[report_before]
+            wrapped_report = b"\\x1b[200~" + report + b"\\x1b[201~"
+            restore_before = len(clipboard_files(clipboard_dir))
+            os.write(master, wrapped_report)
+            restored_payloads = wait_for_payload(clipboard_dir, restore_before + 1)
+            check(
+                "deferred report paste restores displaced command without executing report",
+                restored_payloads[-1] == displaced
+                and b"DEFERRED_REPORT_MARKER" not in bytes(buffer),
+                restored_payloads[-1],
+            )
+            execution_before = len(clipboard_files(clipboard_dir))
+            os.write(master, b"\\x1b[200~" + restored_payloads[-1] + b"\\x1b[201~")
+            execution_payloads = wait_for_payload(clipboard_dir, execution_before + 1)
+            check(
+                "restored command block executes exactly once after explicit paste",
+                execution_payloads[-1].count(b"RECOVERED_COMMAND_OK") == 1,
+                execution_payloads[-1],
+            )
+
             run_command(
                 "focus reports typed into a command never reach the shell",
                 "printf 'PTY_FOCUS_%s\\n' \x1b[Oab\x1b[Ic\x1b[O",
