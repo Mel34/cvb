@@ -270,7 +270,7 @@ files = sorted(Path(os.environ["CVB_TEST_CLIPBOARD_DIR"]).glob("capture-*.bin"))
 if not files:
     raise SystemExit(1)
 sys.stdout.buffer.write(files[-1].read_bytes())
-""".replace("import sys", "import os\\nimport sys")
+""".replace("import sys", "import os\nimport sys")
         )
         fake_paste.chmod(0o755)
 
