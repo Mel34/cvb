@@ -697,6 +697,23 @@ static RECOVERY: std::sync::Mutex<RecoveryState> = std::sync::Mutex::new(Recover
     suppressed: None,
 });
 
+fn restore_displaced_if_ours(state: &mut RecoveryState) {
+    match snapshot_clipboard() {
+        Ok(current) if state.published.as_deref() == Some(current.as_slice()) => {
+            if let Some(displaced) = state.displaced.take() {
+                if write_clipboard(&ClipboardBuffer::new(displaced.clone())).is_err() {
+                    state.displaced = Some(displaced);
+                }
+            }
+        }
+        Ok(_) => state.displaced = None,
+        // A transient read failure is not evidence that the clipboard changed.
+        // Retain the displaced offer so a later paste can retry recovery.
+        Err(_) => {}
+    }
+    state.suppressed = state.published.clone();
+}
+
 /// Returns true when the complete pasted body is a report published by CVB.
 /// The report is suppressed even if restoring the displaced offer fails.
 pub(crate) fn report_prefix_matches(body: &[u8]) -> bool {
@@ -717,20 +734,7 @@ pub(crate) fn report_prefix_matches(body: &[u8]) -> bool {
 
 pub(crate) fn restore_displaced_clipboard() {
     if let Ok(mut state) = RECOVERY.lock() {
-        let current_matches = snapshot_clipboard()
-            .ok()
-            .zip(state.published.as_ref())
-            .is_some_and(|(current, published)| current == *published);
-        if current_matches {
-            if let Some(displaced) = state.displaced.take() {
-                if write_clipboard(&ClipboardBuffer::new(displaced.clone())).is_err() {
-                    state.displaced = Some(displaced);
-                }
-            }
-        } else {
-            state.displaced = None;
-        }
-        state.suppressed = state.published.clone();
+        restore_displaced_if_ours(&mut state);
     }
 }
 
@@ -749,22 +753,7 @@ pub(crate) fn intercept_report_paste(body: &[u8]) -> bool {
         return false;
     }
 
-    let clipboard_still_matches = snapshot_clipboard()
-        .ok()
-        .zip(state.published.as_ref())
-        .is_some_and(|(current, published)| current == *published);
-    if clipboard_still_matches {
-        if let Some(displaced) = state.displaced.take() {
-            let buffer = ClipboardBuffer::new(displaced.clone());
-            if write_clipboard(&buffer).is_err() {
-                state.displaced = Some(displaced);
-            }
-        }
-    } else {
-        // A newer external clipboard offer superseded this recovery association.
-        state.displaced = None;
-    }
-    state.suppressed = state.published.clone();
+    restore_displaced_if_ours(&mut state);
     true
 }
 
