@@ -114,7 +114,7 @@ mod tests {
     #[test]
     fn unrelated_paste_is_forwarded_unchanged() {
         let mut guard = ReportPasteGuard::new(); let now = Instant::now();
-        let paste = b"\x1b[200~echo ordinary\\n\x1b[201~";
+        let paste = b"\x1b[200~echo ordinary\n\x1b[201~";
         assert_eq!(guard.feed(paste, now).0, paste);
     }
     #[test]
