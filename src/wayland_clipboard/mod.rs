@@ -2,6 +2,7 @@ mod connection;
 mod protocol;
 mod publication;
 mod selection;
+mod service;
 mod transfer;
 
 pub fn run() -> Result<(), String> {
@@ -21,12 +22,16 @@ pub fn run() -> Result<(), String> {
 
     if !matches!(
         command.as_deref(),
-        Some("info" | "types" | "read" | "write")
+        Some("info" | "types" | "read" | "write" | "service")
     ) || args.next().is_some()
     {
         return Err(
-            "usage: clipboard_probe [--protocol auto|ext|wlr] info|types|read|write".into(),
+            "usage: clipboard_probe [--protocol auto|ext|wlr] info|types|read|write|service".into(),
         );
+    }
+
+    if command.as_deref() == Some("service") {
+        return service::lifecycle_check(requested);
     }
 
     if command.as_deref() == Some("write") {

@@ -1,0 +1,494 @@
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use nix::poll::{PollFd, PollFlags, poll};
+use wayland_client::protocol::{wl_callback, wl_registry, wl_seat};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
+
+use super::connection::{Global, dispatch_until};
+use super::protocol::{Preference, Protocol, select};
+use super::selection::{ext_device, ext_manager, ext_offer, wlr_device, wlr_manager, wlr_offer};
+
+const REQUEST_CAPACITY: usize = 16;
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(3);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+
+enum Command {
+    Ping(SyncSender<Result<(), String>>),
+    Shutdown(SyncSender<()>),
+}
+
+struct WakeFd(OwnedFd);
+
+impl WakeFd {
+    fn new() -> Result<Self, String> {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+
+        if fd < 0 {
+            return Err(format!(
+                "clipboard service eventfd failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    fn notify(&self) -> Result<(), String> {
+        let value: u64 = 1;
+        let result = unsafe {
+            libc::write(
+                self.0.as_raw_fd(),
+                (&value as *const u64).cast(),
+                std::mem::size_of::<u64>(),
+            )
+        };
+
+        if result == std::mem::size_of::<u64>() as isize {
+            return Ok(());
+        }
+
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::WouldBlock {
+            return Ok(());
+        }
+
+        Err(format!("clipboard service wake failed: {error}"))
+    }
+
+    fn drain(&self) -> Result<(), String> {
+        loop {
+            let mut value = 0u64;
+            let result = unsafe {
+                libc::read(
+                    self.0.as_raw_fd(),
+                    (&mut value as *mut u64).cast(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+
+            if result == std::mem::size_of::<u64>() as isize {
+                continue;
+            }
+
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::WouldBlock {
+                return Ok(());
+            }
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+
+            return Err(format!("clipboard service wake read failed: {error}"));
+        }
+    }
+}
+
+#[derive(Default)]
+struct RegistryState {
+    globals: Vec<Global>,
+    synced: bool,
+    finished: bool,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for RegistryState {
+    fn event(
+        state: &mut Self,
+        _: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => state.globals.push(Global {
+                name,
+                interface,
+                version,
+            }),
+            wl_registry::Event::GlobalRemove { name } => {
+                state.globals.retain(|global| global.name != name);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, ()> for RegistryState {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            state.synced = true;
+        }
+    }
+}
+
+wayland_client::delegate_noop!(RegistryState: ignore wl_seat::WlSeat);
+wayland_client::delegate_noop!(RegistryState: ignore ext_manager::ExtDataControlManagerV1);
+wayland_client::delegate_noop!(RegistryState: ignore wlr_manager::ZwlrDataControlManagerV1);
+wayland_client::delegate_noop!(RegistryState: ignore ext_offer::ExtDataControlOfferV1);
+wayland_client::delegate_noop!(RegistryState: ignore wlr_offer::ZwlrDataControlOfferV1);
+
+macro_rules! device_dispatch {
+    ($device:ident, $device_type:ident, $offer:ident, $offer_type:ident) => {
+        impl Dispatch<$device::$device_type, ()> for RegistryState {
+            fn event(
+                _: &mut Self,
+                _: &$device::$device_type,
+                _: $device::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {}
+
+            wayland_client::event_created_child!(RegistryState, $device::$device_type, [
+                0 => ($offer::$offer_type, ())
+            ]);
+        }
+    };
+}
+
+device_dispatch!(
+    ext_device,
+    ExtDataControlDeviceV1,
+    ext_offer,
+    ExtDataControlOfferV1
+);
+
+device_dispatch!(
+    wlr_device,
+    ZwlrDataControlDeviceV1,
+    wlr_offer,
+    ZwlrDataControlOfferV1
+);
+
+enum ProtocolObjects {
+    Ext {
+        _manager: ext_manager::ExtDataControlManagerV1,
+        _device: ext_device::ExtDataControlDeviceV1,
+    },
+    Wlr {
+        _manager: wlr_manager::ZwlrDataControlManagerV1,
+        _device: wlr_device::ZwlrDataControlDeviceV1,
+    },
+}
+
+struct Owner {
+    connection: Connection,
+    queue: EventQueue<RegistryState>,
+    state: RegistryState,
+    _registry: wl_registry::WlRegistry,
+    _seat: wl_seat::WlSeat,
+    _protocol: Protocol,
+    _objects: ProtocolObjects,
+}
+
+impl Owner {
+    fn connect(preference: Preference) -> Result<Self, String> {
+        let connection = Connection::connect_to_env()
+            .map_err(|error| format!("Wayland connection failed: {error}"))?;
+
+        let mut queue = connection.new_event_queue::<RegistryState>();
+        let handle = queue.handle();
+        let display = connection.display();
+        let registry = display.get_registry(&handle, ());
+        let _sync = display.sync(&handle, ());
+        let mut state = RegistryState::default();
+
+        dispatch_until(
+            &connection,
+            &mut queue,
+            &mut state,
+            std::time::Instant::now() + STARTUP_TIMEOUT,
+            |state| state.synced,
+        )?;
+
+        let protocol = select(&state.globals, preference)?;
+
+        let mut seats = state
+            .globals
+            .iter()
+            .filter(|global| global.interface == "wl_seat" && global.version >= 1);
+        let seat_global = seats.next().ok_or("no Wayland seat available")?;
+        if seats.next().is_some() {
+            return Err("multiple Wayland seats; explicit seat selection required".into());
+        }
+
+        let manager_global = state
+            .globals
+            .iter()
+            .find(|global| global.interface == protocol.name() && global.version >= 1)
+            .ok_or("data-control manager unavailable")?;
+
+        let seat: wl_seat::WlSeat = registry.bind(seat_global.name, 1, &handle, ());
+
+        let objects = match protocol {
+            Protocol::Ext => {
+                let manager: ext_manager::ExtDataControlManagerV1 =
+                    registry.bind(manager_global.name, 1, &handle, ());
+                let device = manager.get_data_device(&seat, &handle, ());
+                ProtocolObjects::Ext {
+                    _manager: manager,
+                    _device: device,
+                }
+            }
+            Protocol::Wlr => {
+                let manager: wlr_manager::ZwlrDataControlManagerV1 =
+                    registry.bind(manager_global.name, 1, &handle, ());
+                let device = manager.get_data_device(&seat, &handle, ());
+                ProtocolObjects::Wlr {
+                    _manager: manager,
+                    _device: device,
+                }
+            }
+        };
+
+        connection
+            .flush()
+            .map_err(|error| format!("clipboard service startup flush failed: {error}"))?;
+
+        Ok(Self {
+            connection,
+            queue,
+            state,
+            _registry: registry,
+            _seat: seat,
+            _protocol: protocol,
+            _objects: objects,
+        })
+    }
+
+    fn run(mut self, receiver: Receiver<Command>, wake: Arc<WakeFd>) -> Result<(), String> {
+        loop {
+            self.queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|error| format!("clipboard service dispatch failed: {error}"))?;
+
+            if self.state.finished {
+                return Err("clipboard data-control device finished".into());
+            }
+
+            let mut flags = PollFlags::POLLIN;
+            match self.connection.flush() {
+                Ok(()) => {}
+                Err(wayland_client::backend::WaylandError::Io(error))
+                    if error.kind() == io::ErrorKind::WouldBlock =>
+                {
+                    flags |= PollFlags::POLLOUT;
+                }
+                Err(error) => {
+                    return Err(format!("clipboard service flush failed: {error}"));
+                }
+            }
+
+            let Some(guard) = self.queue.prepare_read() else {
+                continue;
+            };
+
+            let connection_fd = guard.connection_fd();
+            let mut fds = [
+                PollFd::new(connection_fd.as_fd(), flags),
+                PollFd::new(wake.0.as_fd(), PollFlags::POLLIN),
+            ];
+
+            match poll(&mut fds, u16::MAX) {
+                Ok(0) => continue,
+                Ok(_) => {}
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(error) => {
+                    return Err(format!("clipboard service poll failed: {error}"));
+                }
+            }
+
+            let connection_events = fds[0].revents().unwrap_or_else(PollFlags::empty);
+            let wake_events = fds[1].revents().unwrap_or_else(PollFlags::empty);
+
+            if connection_events
+                .intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL)
+            {
+                return Err("Wayland connection disconnected".into());
+            }
+
+            if connection_events.contains(PollFlags::POLLIN) {
+                guard
+                    .read()
+                    .map_err(|error| format!("clipboard service Wayland read failed: {error}"))?;
+            } else {
+                drop(guard);
+            }
+
+            if wake_events.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL)
+            {
+                return Err("clipboard service wake descriptor failed".into());
+            }
+
+            if wake_events.contains(PollFlags::POLLIN) {
+                wake.drain()?;
+
+                loop {
+                    match receiver.try_recv() {
+                        Ok(Command::Ping(reply)) => {
+                            let _ = reply.send(Ok(()));
+                        }
+                        Ok(Command::Shutdown(reply)) => {
+                            let _ = reply.send(());
+                            return Ok(());
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => return Ok(()),
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) struct Service {
+    sender: SyncSender<Command>,
+    wake: Arc<WakeFd>,
+    thread: Option<JoinHandle<Result<(), String>>>,
+}
+
+impl Service {
+    pub(super) fn start(preference: Preference) -> Result<Self, String> {
+        let wake = Arc::new(WakeFd::new()?);
+        let (sender, receiver) = mpsc::sync_channel(REQUEST_CAPACITY);
+        let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
+        let thread_wake = Arc::clone(&wake);
+
+        let thread = thread::Builder::new()
+            .name("cvb-wayland-clipboard".into())
+            .spawn(move || {
+                let owner = match Owner::connect(preference) {
+                    Ok(owner) => {
+                        let _ = ready_sender.send(Ok(()));
+                        owner
+                    }
+                    Err(error) => {
+                        let _ = ready_sender.send(Err(error.clone()));
+                        return Err(error);
+                    }
+                };
+
+                owner.run(receiver, thread_wake)
+            })
+            .map_err(|error| format!("clipboard service thread startup failed: {error}"))?;
+
+        match ready_receiver.recv_timeout(STARTUP_TIMEOUT) {
+            Ok(Ok(())) => Ok(Self {
+                sender,
+                wake,
+                thread: Some(thread),
+            }),
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                Err(error)
+            }
+            Err(error) => {
+                drop(thread);
+                Err(format!("clipboard service startup timed out: {error}"))
+            }
+        }
+    }
+
+    pub(super) fn ping(&self) -> Result<(), String> {
+        let (reply, response) = mpsc::sync_channel(1);
+
+        self.sender
+            .try_send(Command::Ping(reply))
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => "clipboard service busy".to_string(),
+                mpsc::TrySendError::Disconnected(_) => {
+                    "clipboard service is not running".to_string()
+                }
+            })?;
+
+        self.wake.notify()?;
+
+        response
+            .recv_timeout(REQUEST_TIMEOUT)
+            .map_err(|error| format!("clipboard service request timed out: {error}"))?
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        let Some(thread) = self.thread.take() else {
+            return Ok(());
+        };
+
+        let (reply, response) = mpsc::sync_channel(1);
+        let send_result = self.sender.send(Command::Shutdown(reply));
+
+        if send_result.is_ok() {
+            self.wake.notify()?;
+            response
+                .recv_timeout(REQUEST_TIMEOUT)
+                .map_err(|error| format!("clipboard service shutdown timed out: {error}"))?;
+        }
+
+        thread
+            .join()
+            .map_err(|_| "clipboard service thread panicked".to_string())?
+    }
+
+    pub(super) fn shutdown(mut self) -> Result<(), String> {
+        self.stop()
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        if let Err(error) = self.stop() {
+            eprintln!("CVB: {error}");
+        }
+    }
+}
+
+pub(super) fn lifecycle_check(preference: Preference) -> Result<(), String> {
+    let service = Service::start(preference)?;
+    service.ping()?;
+    service.shutdown()?;
+    println!("Native clipboard service startup, request dispatch and shutdown passed");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_queue_is_bounded() {
+        let (sender, _receiver) = mpsc::sync_channel(1);
+        let (reply, _response) = mpsc::sync_channel(1);
+
+        sender.try_send(Command::Ping(reply)).unwrap();
+
+        let (reply, _response) = mpsc::sync_channel(1);
+        assert!(matches!(
+            sender.try_send(Command::Ping(reply)),
+            Err(mpsc::TrySendError::Full(_))
+        ));
+    }
+
+    #[test]
+    fn wake_descriptor_can_be_notified_and_drained() {
+        let wake = WakeFd::new().unwrap();
+        wake.notify().unwrap();
+        wake.drain().unwrap();
+        wake.notify().unwrap();
+        wake.drain().unwrap();
+    }
+}
