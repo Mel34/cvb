@@ -32,7 +32,7 @@ impl Publication {
         Self::from_bytes(bytes, WRITE_TIMEOUT)
     }
 
-    fn from_bytes(bytes: Vec<u8>, write_timeout: Duration) -> Result<Self, String> {
+    pub(super) fn from_bytes(bytes: Vec<u8>, write_timeout: Duration) -> Result<Self, String> {
         if bytes.len() > MAX_BYTES {
             return Err("clipboard publication exceeds 16 MiB".into());
         }

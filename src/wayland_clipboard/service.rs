@@ -1,24 +1,34 @@
+use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use nix::poll::{PollFd, PollFlags, poll};
+use wayland_client::backend::ObjectId;
 use wayland_client::protocol::{wl_callback, wl_registry, wl_seat};
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 
 use super::connection::{Global, dispatch_until};
 use super::protocol::{Preference, Protocol, select};
-use super::selection::{ext_device, ext_manager, ext_offer, wlr_device, wlr_manager, wlr_offer};
+use super::publication::{MIME_TYPES, Publication};
+use super::selection::{
+    ext_device, ext_manager, ext_offer, ext_source, wlr_device, wlr_manager, wlr_offer, wlr_source,
+};
+use super::transfer;
 
 const REQUEST_CAPACITY: usize = 16;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(3);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_READERS: usize = 4;
 
 enum Command {
     Ping(SyncSender<Result<(), String>>),
+    ReadText(SyncSender<Result<Option<Vec<u8>>, String>>),
+    WriteText(Vec<u8>, SyncSender<Result<(), String>>),
     Shutdown(SyncSender<()>),
 }
 
@@ -93,6 +103,40 @@ struct RegistryState {
     globals: Vec<Global>,
     synced: bool,
     finished: bool,
+    selection_received: bool,
+    selection: Option<ObjectId>,
+    offers: HashMap<ObjectId, Vec<String>>,
+    sources: HashMap<ObjectId, ClipboardSource>,
+    publications: HashMap<ObjectId, Publication>,
+}
+
+enum ClipboardSource {
+    Ext(ext_source::ExtDataControlSourceV1),
+    Wlr(wlr_source::ZwlrDataControlSourceV1),
+}
+
+impl ClipboardSource {
+    fn id(&self) -> ObjectId {
+        match self {
+            Self::Ext(source) => source.id(),
+            Self::Wlr(source) => source.id(),
+        }
+    }
+
+    fn destroy(self) {
+        match self {
+            Self::Ext(source) => source.destroy(),
+            Self::Wlr(source) => source.destroy(),
+        }
+    }
+}
+
+struct ReaderPermit(Arc<AtomicUsize>);
+
+impl Drop for ReaderPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for RegistryState {
@@ -140,20 +184,32 @@ impl Dispatch<wl_callback::WlCallback, ()> for RegistryState {
 wayland_client::delegate_noop!(RegistryState: ignore wl_seat::WlSeat);
 wayland_client::delegate_noop!(RegistryState: ignore ext_manager::ExtDataControlManagerV1);
 wayland_client::delegate_noop!(RegistryState: ignore wlr_manager::ZwlrDataControlManagerV1);
-wayland_client::delegate_noop!(RegistryState: ignore ext_offer::ExtDataControlOfferV1);
-wayland_client::delegate_noop!(RegistryState: ignore wlr_offer::ZwlrDataControlOfferV1);
 
 macro_rules! device_dispatch {
     ($device:ident, $device_type:ident, $offer:ident, $offer_type:ident) => {
         impl Dispatch<$device::$device_type, ()> for RegistryState {
             fn event(
-                _: &mut Self,
+                state: &mut Self,
                 _: &$device::$device_type,
-                _: $device::Event,
+                event: $device::Event,
                 _: &(),
                 _: &Connection,
                 _: &QueueHandle<Self>,
-            ) {}
+            ) {
+                match event {
+                    $device::Event::DataOffer { id } => {
+                        state.offers.entry(id.id()).or_default();
+                    }
+                    $device::Event::Selection { id } => {
+                        state.selection_received = true;
+                        state.selection = id.as_ref().map(Proxy::id);
+                    }
+                    $device::Event::Finished => {
+                        state.finished = true;
+                    }
+                    _ => {}
+                }
+            }
 
             wayland_client::event_created_child!(RegistryState, $device::$device_type, [
                 0 => ($offer::$offer_type, ())
@@ -161,6 +217,65 @@ macro_rules! device_dispatch {
         }
     };
 }
+
+macro_rules! offer_dispatch {
+    ($offer:ident, $offer_type:ident) => {
+        impl Dispatch<$offer::$offer_type, ()> for RegistryState {
+            fn event(
+                state: &mut Self,
+                proxy: &$offer::$offer_type,
+                event: $offer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let $offer::Event::Offer { mime_type } = event {
+                    let types = state.offers.entry(proxy.id()).or_default();
+                    if !types.contains(&mime_type) {
+                        types.push(mime_type);
+                    }
+                }
+            }
+        }
+    };
+}
+
+offer_dispatch!(ext_offer, ExtDataControlOfferV1);
+offer_dispatch!(wlr_offer, ZwlrDataControlOfferV1);
+
+macro_rules! source_dispatch {
+    ($source:ident, $source_type:ident) => {
+        impl Dispatch<$source::$source_type, ()> for RegistryState {
+            fn event(
+                state: &mut Self,
+                proxy: &$source::$source_type,
+                event: $source::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match event {
+                    $source::Event::Send { mime_type, fd } => {
+                        if let Some(publication) = state.publications.get(&proxy.id()) {
+                            publication.send(&mime_type, fd);
+                        }
+                    }
+                    $source::Event::Cancelled => {
+                        let id = proxy.id();
+                        state.publications.remove(&id);
+                        if let Some(source) = state.sources.remove(&id) {
+                            source.destroy();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+}
+
+source_dispatch!(ext_source, ExtDataControlSourceV1);
+source_dispatch!(wlr_source, ZwlrDataControlSourceV1);
 
 device_dispatch!(
     ext_device,
@@ -195,6 +310,7 @@ struct Owner {
     _seat: wl_seat::WlSeat,
     _protocol: Protocol,
     _objects: ProtocolObjects,
+    active_readers: Arc<AtomicUsize>,
 }
 
 impl Owner {
@@ -261,7 +377,7 @@ impl Owner {
             .flush()
             .map_err(|error| format!("clipboard service startup flush failed: {error}"))?;
 
-        Ok(Self {
+        let mut owner = Self {
             connection,
             queue,
             state,
@@ -269,7 +385,22 @@ impl Owner {
             _seat: seat,
             _protocol: protocol,
             _objects: objects,
-        })
+            active_readers: Arc::new(AtomicUsize::new(0)),
+        };
+
+        dispatch_until(
+            &owner.connection,
+            &mut owner.queue,
+            &mut owner.state,
+            std::time::Instant::now() + STARTUP_TIMEOUT,
+            |state| state.selection_received || state.finished,
+        )?;
+
+        if owner.state.finished {
+            return Err("clipboard data-control device finished during startup".into());
+        }
+
+        Ok(owner)
     }
 
     fn run(mut self, receiver: Receiver<Command>, wake: Arc<WakeFd>) -> Result<(), String> {
@@ -344,6 +475,13 @@ impl Owner {
                         Ok(Command::Ping(reply)) => {
                             let _ = reply.send(Ok(()));
                         }
+                        Ok(Command::ReadText(reply)) => {
+                            self.start_read(reply);
+                        }
+                        Ok(Command::WriteText(bytes, reply)) => {
+                            let result = self.start_write(bytes);
+                            let _ = reply.send(result);
+                        }
                         Ok(Command::Shutdown(reply)) => {
                             let _ = reply.send(());
                             return Ok(());
@@ -354,6 +492,117 @@ impl Owner {
                 }
             }
         }
+    }
+
+    fn start_read(&mut self, reply: SyncSender<Result<Option<Vec<u8>>, String>>) {
+        let Some(selection) = self.state.selection.clone() else {
+            let _ = reply.send(Ok(None));
+            return;
+        };
+
+        let Some(types) = self.state.offers.get(&selection) else {
+            let _ = reply.send(Err("clipboard selection references an unknown offer".into()));
+            return;
+        };
+
+        let Some(mime_type) = super::selection::preferred_text_type(types).map(str::to_owned)
+        else {
+            let _ = reply.send(Err(
+                "clipboard selection has no supported text MIME type".into()
+            ));
+            return;
+        };
+
+        let mut readers = self.active_readers.load(Ordering::Acquire);
+        loop {
+            if readers >= MAX_READERS {
+                let _ = reply.send(Err("clipboard service reader limit reached".into()));
+                return;
+            }
+
+            match self.active_readers.compare_exchange_weak(
+                readers,
+                readers + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => readers = actual,
+            }
+        }
+
+        let (reader, writer) = match transfer::pipe() {
+            Ok(pipe) => pipe,
+            Err(error) => {
+                self.active_readers.fetch_sub(1, Ordering::AcqRel);
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+
+        let offer_result = match self._protocol {
+            Protocol::Ext => ext_offer::ExtDataControlOfferV1::from_id(&self.connection, selection)
+                .map(|offer| offer.receive(mime_type, writer.as_fd())),
+            Protocol::Wlr => {
+                wlr_offer::ZwlrDataControlOfferV1::from_id(&self.connection, selection)
+                    .map(|offer| offer.receive(mime_type, writer.as_fd()))
+            }
+        };
+
+        if let Err(error) = offer_result {
+            self.active_readers.fetch_sub(1, Ordering::AcqRel);
+            let _ = reply.send(Err(format!("invalid clipboard offer: {error}")));
+            return;
+        }
+
+        drop(writer);
+
+        let permit = ReaderPermit(Arc::clone(&self.active_readers));
+        let deadline = std::time::Instant::now() + transfer::TIMEOUT;
+        if let Err(error) = thread::Builder::new()
+            .name("cvb-clipboard-reader".into())
+            .spawn(move || {
+                let _permit = permit;
+                let result = transfer::read(reader, deadline).map(Some);
+                let _ = reply.send(result);
+            })
+        {
+            let _ = error;
+            // The moved permit is dropped if thread creation fails.
+            // The closure is never run, so the response channel reports failure.
+        }
+    }
+
+    fn start_write(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        let publication = Publication::from_bytes(bytes, Duration::from_secs(2))?;
+        let handle = self.queue.handle();
+
+        let source = match &self._objects {
+            ProtocolObjects::Ext { _manager, _device } => {
+                let source = _manager.create_data_source(&handle, ());
+                for mime_type in MIME_TYPES {
+                    source.offer((*mime_type).to_owned());
+                }
+                _device.set_selection(Some(&source));
+                ClipboardSource::Ext(source)
+            }
+            ProtocolObjects::Wlr { _manager, _device } => {
+                let source = _manager.create_data_source(&handle, ());
+                for mime_type in MIME_TYPES {
+                    source.offer((*mime_type).to_owned());
+                }
+                _device.set_selection(Some(&source));
+                ClipboardSource::Wlr(source)
+            }
+        };
+
+        let id = source.id();
+        self.state.sources.insert(id.clone(), source);
+        self.state.publications.insert(id, publication);
+
+        self.connection
+            .flush()
+            .map_err(|error| format!("clipboard publication flush failed: {error}"))
     }
 }
 
@@ -422,6 +671,38 @@ impl Service {
         response
             .recv_timeout(REQUEST_TIMEOUT)
             .map_err(|error| format!("clipboard service request timed out: {error}"))?
+    }
+
+    pub(super) fn read_text(&self) -> Result<Option<Vec<u8>>, String> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.sender
+            .try_send(Command::ReadText(reply))
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => "clipboard service busy".to_string(),
+                mpsc::TrySendError::Disconnected(_) => {
+                    "clipboard service is not running".to_string()
+                }
+            })?;
+        self.wake.notify()?;
+        response
+            .recv_timeout(REQUEST_TIMEOUT)
+            .map_err(|error| format!("clipboard read request timed out: {error}"))?
+    }
+
+    pub(super) fn write_text(&self, bytes: Vec<u8>) -> Result<(), String> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.sender
+            .try_send(Command::WriteText(bytes, reply))
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => "clipboard service busy".to_string(),
+                mpsc::TrySendError::Disconnected(_) => {
+                    "clipboard service is not running".to_string()
+                }
+            })?;
+        self.wake.notify()?;
+        response
+            .recv_timeout(REQUEST_TIMEOUT)
+            .map_err(|error| format!("clipboard write request timed out: {error}"))?
     }
 
     fn stop(&mut self) -> Result<(), String> {
