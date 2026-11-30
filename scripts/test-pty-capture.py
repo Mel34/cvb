@@ -373,9 +373,9 @@ sys.stdout.buffer.write(files[-1].read_bytes())
             # explicit paste by the user.
             os.write(master, b"\\x1b[O")
             check("recovery test focus-out", wait_for_focus(0) is not None)
-            os.write(master, b"printf 'DEFERRED_REPORT_MARKER\\n'\\n")
+            os.write(master, b"printf 'DEFERRED_REPORT_MARKER\\n'\n")
             read_until_end_marker()
-            displaced = b"printf 'RECOVERED_COMMAND_OK\\n'\\n"
+            displaced = b"printf 'RECOVERED_COMMAND_OK\\n'\n"
             subprocess.run([str(fake_copy)], input=displaced, env=env, check=True)
             report_before = len(clipboard_files(clipboard_dir))
             os.write(master, b"\\x1b[I")
