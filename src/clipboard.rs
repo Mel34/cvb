@@ -711,12 +711,20 @@ pub(crate) fn report_prefix_matches(body: &[u8]) -> bool {
 
 pub(crate) fn restore_displaced_clipboard() {
     if let Ok(mut state) = RECOVERY.lock() {
-        if let Some(displaced) = state.displaced.take() {
-            if write_clipboard(&ClipboardBuffer::new(displaced.clone())).is_err() {
-                state.displaced = Some(displaced);
+        let current_matches = snapshot_clipboard()
+            .ok()
+            .zip(state.published.as_ref())
+            .is_some_and(|(current, published)| current == *published);
+        if current_matches {
+            if let Some(displaced) = state.displaced.take() {
+                if write_clipboard(&ClipboardBuffer::new(displaced.clone())).is_err() {
+                    state.displaced = Some(displaced);
+                }
             }
-            state.suppressed = state.published.clone();
+        } else {
+            state.displaced = None;
         }
+        state.suppressed = state.published.clone();
     }
 }
 
