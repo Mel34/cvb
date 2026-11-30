@@ -700,6 +700,7 @@ static RECOVERY: std::sync::Mutex<RecoveryState> = std::sync::Mutex::new(Recover
 /// Returns true when the complete pasted body is a report published by CVB.
 /// The report is suppressed even if restoring the displaced offer fails.
 pub(crate) fn report_prefix_matches(body: &[u8]) -> bool {
+    if body.is_empty() { return false; }
     let end_marker = b"\\x1b[201~";
     let body = (0..end_marker.len())
         .rev()
