@@ -2,6 +2,90 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+// Maximum text offer accepted for session-local clipboard recovery.
+const SNAPSHOT_LIMIT: usize = 16 * 1024 * 1024;
+const SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
+
+/// Preserve the exact text offer, including trailing whitespace.
+/// Empty successful offers are distinct from unavailable or non-text offers.
+pub(crate) fn snapshot_clipboard() -> Result<Vec<u8>, String> {
+    snapshot_clipboard_with("wl-paste", SNAPSHOT_LIMIT, SNAPSHOT_TIMEOUT)
+}
+
+fn snapshot_clipboard_with(
+    executable: &str,
+    limit: usize,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
+    use nix::poll::{PollFd, PollFlags, poll};
+    use std::os::fd::AsFd;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let started = Instant::now();
+    let mut child = Command::new(executable)
+        .args(["--no-newline", "--type", "text/plain"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("CVB: unable to start wl-paste: {error}"))?;
+
+    let result = (|| {
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "CVB: wl-paste stdout unavailable".to_string())?;
+        let mut contents = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let remaining = timeout
+                .checked_sub(started.elapsed())
+                .ok_or_else(|| "CVB: wl-paste timed out".to_string())?;
+            let timeout_ms = remaining.as_millis().max(1).min(u128::from(u16::MAX)) as u16;
+            let mut fds = [PollFd::new(
+                stdout.as_fd(),
+                PollFlags::POLLIN | PollFlags::POLLHUP,
+            )];
+            match poll(&mut fds, timeout_ms) {
+                Ok(0) => continue,
+                Ok(_) => {}
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(error) => return Err(format!("CVB: wl-paste polling failed: {error}")),
+            }
+            let count = match stdout.read(&mut buf) {
+                Ok(count) => count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(format!("CVB: wl-paste read failed: {error}")),
+            };
+            if count == 0 {
+                break;
+            }
+            if count > limit.saturating_sub(contents.len()) {
+                return Err("CVB: clipboard text exceeds snapshot limit".to_string());
+            }
+            contents.extend_from_slice(&buf[..count]);
+        }
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(contents),
+                Ok(Some(_)) => return Err("CVB: no readable text clipboard offer".to_string()),
+                Ok(None) if started.elapsed() < timeout => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(None) => return Err("CVB: wl-paste timed out".to_string()),
+                Err(error) => return Err(format!("CVB: wl-paste wait failed: {error}")),
+            }
+        }
+    })();
+
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
 pub(crate) struct ClipboardBuffer {
     contents: Vec<u8>,
 }
@@ -603,6 +687,29 @@ pub(crate) fn copy_to_clipboard(buffer: &ClipboardBuffer) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::ClipboardBuffer;
+
+    #[test]
+    fn snapshot_preserves_bytes_and_rejects_failed_offers() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let root = temporary_limit_path("snapshot");
+        let dir = root.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        let script = dir.join("wl-paste");
+        let run = |body: &str, limit, timeout| {
+            std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            super::snapshot_clipboard_with(script.to_str().unwrap(), limit, timeout)
+        };
+        let wait = Duration::from_secs(2);
+        assert_eq!(run("printf ' a\\n\\n'", 16, wait).unwrap(), b" a\n\n");
+        assert_eq!(run("exit 0", 16, wait).unwrap(), b"");
+        assert!(run("printf partial; exit 1", 16, wait).is_err());
+        assert!(run("printf 12345", 4, wait).is_err());
+        assert!(run("exec sleep 10", 16, Duration::from_millis(50)).is_err());
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
 
     fn temporary_limit_path(label: &str) -> std::path::PathBuf {
         let nonce = std::time::SystemTime::now()
