@@ -31,7 +31,10 @@ impl ReportPasteGuard {
         self.deadline = None;
         if self.in_paste && crate::clipboard::report_prefix_matches(self.held.strip_prefix(PASTE_START).unwrap_or(&self.held)) {
             crate::clipboard::restore_displaced_clipboard();
-            self.held.clear(); self.in_paste = false; self.passthrough = false; self.discarding = true;
+            let tail = partial_suffix(&self.held, PASTE_END);
+            let suffix = self.held[self.held.len() - tail..].to_vec();
+            self.held = suffix;
+            self.in_paste = false; self.passthrough = false; self.discarding = true;
             return (Vec::new(), true);
         }
         let bytes = std::mem::take(&mut self.held);
@@ -81,7 +84,10 @@ impl ReportPasteGuard {
         if self.held.len() > MAX_HELD {
             if crate::clipboard::report_prefix_matches(self.held.strip_prefix(PASTE_START).unwrap_or(&self.held)) {
                 crate::clipboard::restore_displaced_clipboard();
-                self.held.clear(); self.in_paste = false; self.discarding = true;
+                let tail = partial_suffix(&self.held, PASTE_END);
+                let suffix = self.held[self.held.len() - tail..].to_vec();
+                self.held = suffix;
+                self.in_paste = false; self.discarding = true;
                 return true;
             }
             self.passthrough = true; self.process(out);
