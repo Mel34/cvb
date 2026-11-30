@@ -18,3 +18,5 @@ pub(crate) mod reanchor;
 pub(crate) mod review;
 pub(crate) mod run;
 pub(crate) mod text;
+
+pub(crate) mod report_paste;
