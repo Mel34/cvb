@@ -406,7 +406,8 @@ sys.stdout.buffer.write(files[-1].read_bytes())
             execution_payloads = wait_for_payload(clipboard_dir, execution_before + 1)
             check(
                 "restored command block executes exactly once after explicit paste",
-                execution_payloads[-1].count(b"RECOVERED_COMMAND_OK") == 1,
+                execution_payloads[-1].splitlines().count(b"RECOVERED_COMMAND_OK") == 1
+                and b"Command block: 1 passed, 0 failed, 0 incomplete." in execution_payloads[-1],
                 execution_payloads[-1],
             )
 
