@@ -372,17 +372,18 @@ sys.stdout.buffer.write(files[-1].read_bytes())
             # the terminal was unfocused. The report must be suppressed, the
             # displaced command restored, and that command run only on a second
             # explicit paste by the user.
-            os.write(master, b"\\x1b[O")
-            check("recovery test focus-out", wait_for_focus(0) is not None)
+            os.write(master, b"\x1b[O")
+            if wait_for_focus(0) is None:
+                raise RuntimeError("recovery test focus-out failed")
             os.write(master, b"printf 'DEFERRED_REPORT_MARKER\\n'\n")
             read_until_end_marker()
             displaced = b"printf 'RECOVERED_COMMAND_OK\\n'\n"
             subprocess.run([str(fake_copy)], input=displaced, env=env, check=True)
             report_before = len(clipboard_files(clipboard_dir))
-            os.write(master, b"\\x1b[I")
+            os.write(master, b"\x1b[I")
             report_payloads = wait_for_payload(clipboard_dir, report_before + 1)
             report = report_payloads[report_before]
-            wrapped_report = b"\\x1b[200~" + report + b"\\x1b[201~"
+            wrapped_report = b"\x1b[200~" + report + b"\x1b[201~"
             restore_before = len(clipboard_files(clipboard_dir))
             os.write(master, wrapped_report)
             restored_payloads = wait_for_payload(clipboard_dir, restore_before + 1)
@@ -401,7 +402,7 @@ sys.stdout.buffer.write(files[-1].read_bytes())
                 clipboard_files(clipboard_dir),
             )
             execution_before = len(clipboard_files(clipboard_dir))
-            os.write(master, b"\\x1b[200~" + restored_payloads[-1] + b"\\x1b[201~")
+            os.write(master, b"\x1b[200~" + restored_payloads[-1] + b"\x1b[201~")
             execution_payloads = wait_for_payload(clipboard_dir, execution_before + 1)
             check(
                 "restored command block executes exactly once after explicit paste",
