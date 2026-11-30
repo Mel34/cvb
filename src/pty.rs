@@ -2282,7 +2282,11 @@ fn proxy(
                 if !incoming.is_empty() {
                     let (guarded, suppressed) = report_paste.feed(&incoming, Instant::now());
                     if suppressed {
-                        print_screen_text("CVB: Own report detected. Restoring previous command block.", &stdout, &mut screen_terminal)?;
+                        if idle {
+                            show_note("CVB: Own report detected. Restoring previous command block.", master, &stdout, &mut screen_terminal)?;
+                        } else {
+                            debug_log("clipboard_report_suppressed", "foreground application active");
+                        }
                     }
                     if !guarded.is_empty() {
                         let events = patch_input.feed(&guarded, idle, Instant::now());
@@ -2328,7 +2332,11 @@ fn proxy(
             let now = Instant::now();
             let (guard_due, suppressed) = report_paste.flush_if_due(now);
             if suppressed {
-                print_screen_text("CVB: Own report detected. Restoring previous command block.", &stdout, &mut screen_terminal)?;
+                if !capture.capturing {
+                    show_note("CVB: Own report detected. Restoring previous command block.", master, &stdout, &mut screen_terminal)?;
+                } else {
+                    debug_log("clipboard_report_suppressed", "foreground application active");
+                }
             }
             if !guard_due.is_empty() {
                 let events = patch_input.feed(&guard_due, !capture.capturing, now);
