@@ -2044,6 +2044,7 @@ fn proxy(
     // Recognizes a patch pasted at an idle prompt (see src/patch/). Everything
     // else typed or pasted goes to the shell unchanged.
     let mut patch_input = crate::patch::input::PatchInput::new(crate::patch::deliver::enabled());
+    let mut report_paste = crate::patch::report_paste::ReportPasteGuard::new();
     // The review gate (CVB_PATCH_REVIEW=on) and the failed-hunk picker.
     let mut patch_state = PatchState::new();
     // Which session answers the screen-capture hotkey (see src/focus.rs).
