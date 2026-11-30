@@ -260,6 +260,20 @@ number = len(files) + 1
         )
         fake_copy.chmod(0o755)
 
+        fake_paste = fake_bin / "wl-paste"
+        fake_paste.write_text(
+            f"""#!{sys.executable}
+import sys
+from pathlib import Path
+
+files = sorted(Path(os.environ["CVB_TEST_CLIPBOARD_DIR"]).glob("capture-*.bin"))
+if not files:
+    raise SystemExit(1)
+sys.stdout.buffer.write(files[-1].read_bytes())
+""".replace("import sys", "import os\\nimport sys")
+        )
+        fake_paste.chmod(0o755)
+
         # The session shell has no `cvb` of its own: the real function comes
         # from data/cvb.bash in the user's parent shell, which this harness
         # does not source. A shim on PATH stands in for the installed binary.
