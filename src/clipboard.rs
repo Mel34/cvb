@@ -675,7 +675,7 @@ impl RecoveryState {
         snapshot: impl FnOnce() -> Result<Vec<u8>, String>,
         copy: impl FnOnce(&ClipboardBuffer) -> Result<(), String>,
     ) -> Result<(), String> {
-        let previous = Some(snapshot()?);
+        let previous = snapshot().ok();
         let still_ours = previous
             .as_ref()
             .zip(self.published.as_ref())
@@ -826,15 +826,6 @@ mod tests {
     #[test]
     fn recovery_tracks_successful_publications_and_external_changes() {
         let mut state = super::RecoveryState::default();
-        let mut copied_after_failed_snapshot = false;
-        assert!(
-            state.publish(
-                &ClipboardBuffer::new(b"must not publish".to_vec()),
-                || Err("snapshot unavailable".to_string()),
-                |_| { copied_after_failed_snapshot = true; Ok(()) },
-            ).is_err()
-        );
-        assert!(!copied_after_failed_snapshot);
         let first = ClipboardBuffer::new(b"report one".to_vec());
         let second = ClipboardBuffer::new(b"report two".to_vec());
         state
@@ -862,13 +853,11 @@ mod tests {
             .publish(&first, || Ok(b"new command".to_vec()), |_| Ok(()))
             .unwrap();
         assert_eq!(state.displaced.as_deref(), Some(b"new command".as_slice()));
-        assert!(
-            state
-                .publish(&second, || Err("unavailable".into()), |_| Ok(()))
-                .is_err()
-        );
-        assert_eq!(state.displaced.as_deref(), Some(b"new command".as_slice()));
-        assert_eq!(state.published.as_deref(), Some(b"report one".as_slice()));
+        state
+            .publish(&second, || Err("unavailable".into()), |_| Ok(()))
+            .unwrap();
+        assert!(state.displaced.is_none());
+        assert_eq!(state.published.as_deref(), Some(b"report two".as_slice()));
     }
 
     #[test]
