@@ -735,11 +735,20 @@ pub(crate) fn intercept_report_paste(body: &[u8]) -> bool {
         return false;
     }
 
-    if let Some(displaced) = state.displaced.take() {
-        let buffer = ClipboardBuffer::new(displaced.clone());
-        if write_clipboard(&buffer).is_err() {
-            state.displaced = Some(displaced);
+    let clipboard_still_matches = snapshot_clipboard()
+        .ok()
+        .zip(state.published.as_ref())
+        .is_some_and(|(current, published)| current == *published);
+    if clipboard_still_matches {
+        if let Some(displaced) = state.displaced.take() {
+            let buffer = ClipboardBuffer::new(displaced.clone());
+            if write_clipboard(&buffer).is_err() {
+                state.displaced = Some(displaced);
+            }
         }
+    } else {
+        // A newer external clipboard offer superseded this recovery association.
+        state.displaced = None;
     }
     state.suppressed = state.published.clone();
     true
