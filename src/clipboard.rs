@@ -709,6 +709,17 @@ pub(crate) fn report_prefix_matches(body: &[u8]) -> bool {
     }).unwrap_or(false)
 }
 
+pub(crate) fn restore_displaced_clipboard() {
+    if let Ok(mut state) = RECOVERY.lock() {
+        if let Some(displaced) = state.displaced.take() {
+            if write_clipboard(&ClipboardBuffer::new(displaced.clone())).is_err() {
+                state.displaced = Some(displaced);
+            }
+            state.suppressed = state.published.clone();
+        }
+    }
+}
+
 pub(crate) fn intercept_report_paste(body: &[u8]) -> bool {
     let Ok(mut state) = RECOVERY.lock() else {
         return false;
