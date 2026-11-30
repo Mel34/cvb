@@ -659,7 +659,50 @@ impl ClipboardBuffer {
     }
 }
 
+/// In-memory association between the last successful publication and the
+/// text it displaced. A failed publication must not change the association.
+#[derive(Default)]
+pub(crate) struct RecoveryState {
+    published: Option<Vec<u8>>,
+    displaced: Option<Vec<u8>>,
+}
+
+impl RecoveryState {
+    fn publish(
+        &mut self,
+        buffer: &ClipboardBuffer,
+        snapshot: impl FnOnce() -> Result<Vec<u8>, String>,
+        copy: impl FnOnce(&ClipboardBuffer) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let previous = snapshot().ok();
+        let still_ours = previous
+            .as_ref()
+            .zip(self.published.as_ref())
+            .is_some_and(|(current, published)| current == published);
+
+        copy(buffer)?;
+
+        if !still_ours {
+            self.displaced = previous.filter(|bytes| !bytes.is_empty());
+        }
+        self.published = Some(buffer.as_bytes().to_vec());
+        Ok(())
+    }
+}
+
+static RECOVERY: std::sync::Mutex<RecoveryState> = std::sync::Mutex::new(RecoveryState {
+    published: None,
+    displaced: None,
+});
+
 pub(crate) fn copy_to_clipboard(buffer: &ClipboardBuffer) -> Result<(), String> {
+    let mut recovery = RECOVERY
+        .lock()
+        .map_err(|_| "CVB: clipboard recovery state unavailable".to_string())?;
+    recovery.publish(buffer, snapshot_clipboard, write_clipboard)
+}
+
+fn write_clipboard(buffer: &ClipboardBuffer) -> Result<(), String> {
     let mut child = std::process::Command::new("wl-copy")
         .arg("--type")
         .arg("text/plain")
@@ -687,6 +730,43 @@ pub(crate) fn copy_to_clipboard(buffer: &ClipboardBuffer) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::ClipboardBuffer;
+
+    #[test]
+    fn recovery_tracks_successful_publications_and_external_changes() {
+        let mut state = super::RecoveryState::default();
+        let first = ClipboardBuffer::new(b"report one".to_vec());
+        let second = ClipboardBuffer::new(b"report two".to_vec());
+        state
+            .publish(&first, || Ok(b"command".to_vec()), |_| Ok(()))
+            .unwrap();
+        state
+            .publish(&second, || Ok(b"report one".to_vec()), |_| Ok(()))
+            .unwrap();
+        assert_eq!(state.displaced.as_deref(), Some(b"command".as_slice()));
+        assert_eq!(state.published.as_deref(), Some(b"report two".as_slice()));
+
+        assert!(
+            state
+                .publish(
+                    &first,
+                    || Ok(b"new command".to_vec()),
+                    |_| Err("failed".into()),
+                )
+                .is_err()
+        );
+        assert_eq!(state.displaced.as_deref(), Some(b"command".as_slice()));
+        assert_eq!(state.published.as_deref(), Some(b"report two".as_slice()));
+
+        state
+            .publish(&first, || Ok(b"new command".to_vec()), |_| Ok(()))
+            .unwrap();
+        assert_eq!(state.displaced.as_deref(), Some(b"new command".as_slice()));
+        state
+            .publish(&second, || Err("unavailable".into()), |_| Ok(()))
+            .unwrap();
+        assert!(state.displaced.is_none());
+        assert_eq!(state.published.as_deref(), Some(b"report two".as_slice()));
+    }
 
     #[test]
     fn snapshot_preserves_bytes_and_rejects_failed_offers() {
