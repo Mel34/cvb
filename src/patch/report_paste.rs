@@ -89,20 +89,20 @@ mod tests {
     #[test]
     fn fragmented_marker_and_ordinary_text() {
         let mut guard = ReportPasteGuard::new(); let now = Instant::now();
-        assert_eq!(guard.feed(b"echo hi\\x1b[20", now).0, b"echo hi");
+        assert_eq!(guard.feed(b"echo hi\x1b[20", now).0, b"echo hi");
         assert!(guard.feed(b"0~hello", now).0.is_empty());
-        assert_eq!(guard.feed(b"\\x1b[201~next", now).0, b"\\x1b[200~hello\\x1b[201~next");
+        assert_eq!(guard.feed(b"\x1b[201~next", now).0, b"\x1b[200~hello\x1b[201~next");
     }
     #[test]
     fn unrelated_paste_is_forwarded_unchanged() {
         let mut guard = ReportPasteGuard::new(); let now = Instant::now();
-        let paste = b"\\x1b[200~echo ordinary\\n\\x1b[201~";
+        let paste = b"\x1b[200~echo ordinary\\n\x1b[201~";
         assert_eq!(guard.feed(paste, now).0, paste);
     }
     #[test]
     fn timeout_releases_unrelated_partial_paste() {
         let mut guard = ReportPasteGuard::new(); let now = Instant::now();
-        assert!(guard.feed(b"\\x1b[200~ordinary", now).0.is_empty());
-        assert_eq!(guard.flush_if_due(now + STALL).0, b"\\x1b[200~ordinary");
+        assert!(guard.feed(b"\x1b[200~ordinary", now).0.is_empty());
+        assert_eq!(guard.flush_if_due(now + STALL).0, b"\x1b[200~ordinary");
     }
 }
