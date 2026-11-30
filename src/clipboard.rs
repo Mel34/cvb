@@ -717,19 +717,25 @@ fn restore_displaced_if_ours(state: &mut RecoveryState) {
 /// Returns true when the complete pasted body is a report published by CVB.
 /// The report is suppressed even if restoring the displaced offer fails.
 pub(crate) fn report_prefix_matches(body: &[u8]) -> bool {
-    if body.is_empty() { return false; }
+    if body.is_empty() {
+        return false;
+    }
     let end_marker = b"\x1b[201~";
     let body = (0..end_marker.len())
         .rev()
         .find(|&n| n > 0 && body.ends_with(&end_marker[..n]))
         .map_or(body, |n| &body[..body.len() - n]);
-    RECOVERY.lock().ok().and_then(|state| {
-        state.published.as_ref().map(|report| {
-            let normalized = report.strip_suffix(b"\n").unwrap_or(report);
-            (body.len() <= report.len() && report.starts_with(body))
-                || (body.len() <= normalized.len() && normalized.starts_with(body))
+    RECOVERY
+        .lock()
+        .ok()
+        .and_then(|state| {
+            state.published.as_ref().map(|report| {
+                let normalized = report.strip_suffix(b"\n").unwrap_or(report);
+                (body.len() <= report.len() && report.starts_with(body))
+                    || (body.len() <= normalized.len() && normalized.starts_with(body))
+            })
         })
-    }).unwrap_or(false)
+        .unwrap_or(false)
 }
 
 pub(crate) fn restore_displaced_clipboard() {
@@ -744,11 +750,19 @@ pub(crate) fn intercept_report_paste(body: &[u8]) -> bool {
     };
     let matches = |candidate: &[u8], expected: &[u8]| {
         candidate == expected
-            || candidate.strip_suffix(b"\r\n") == Some(expected.strip_suffix(b"\n").unwrap_or(expected))
-            || candidate.strip_suffix(b"\n") == Some(expected.strip_suffix(b"\n").unwrap_or(expected))
+            || candidate.strip_suffix(b"\r\n")
+                == Some(expected.strip_suffix(b"\n").unwrap_or(expected))
+            || candidate.strip_suffix(b"\n")
+                == Some(expected.strip_suffix(b"\n").unwrap_or(expected))
     };
-    let is_report = state.published.as_deref().is_some_and(|report| matches(body, report))
-        || state.suppressed.as_deref().is_some_and(|report| matches(body, report));
+    let is_report = state
+        .published
+        .as_deref()
+        .is_some_and(|report| matches(body, report))
+        || state
+            .suppressed
+            .as_deref()
+            .is_some_and(|report| matches(body, report));
     if !is_report {
         return false;
     }
@@ -797,17 +811,30 @@ mod tests {
     fn report_paste_is_suppressed_and_displaced_clipboard_restored_once() {
         let mut state = super::RecoveryState::default();
         let report = ClipboardBuffer::new(b"CVB report\n".to_vec());
-        state.publish(&report, || Ok(b"echo intended\n".to_vec()), |_| Ok(())).unwrap();
-        assert_eq!(state.displaced.as_deref(), Some(b"echo intended\n".as_slice()));
+        state
+            .publish(&report, || Ok(b"echo intended\n".to_vec()), |_| Ok(()))
+            .unwrap();
+        assert_eq!(
+            state.displaced.as_deref(),
+            Some(b"echo intended\n".as_slice())
+        );
         state.suppressed = state.published.clone();
         let is_report = |body: &[u8]| {
             state.published.as_deref().is_some_and(|published| {
-                body == published || body.strip_suffix(b"\r\n") == Some(published.strip_suffix(b"\n").unwrap_or(published))
-            }) || state.suppressed.as_deref().is_some_and(|published| body == published)
+                body == published
+                    || body.strip_suffix(b"\r\n")
+                        == Some(published.strip_suffix(b"\n").unwrap_or(published))
+            }) || state
+                .suppressed
+                .as_deref()
+                .is_some_and(|published| body == published)
         };
         assert!(is_report(b"CVB report\n"));
         assert!(!is_report(b"echo intended\n"));
-        assert_eq!(state.displaced.take().as_deref(), Some(b"echo intended\n".as_slice()));
+        assert_eq!(
+            state.displaced.take().as_deref(),
+            Some(b"echo intended\n".as_slice())
+        );
         assert!(state.displaced.is_none());
         assert!(is_report(b"CVB report\n"));
     }
