@@ -1,0 +1,35 @@
+mod connection;
+mod protocol;
+
+pub fn run() -> Result<(), String> {
+    let mut args = std::env::args().skip(1);
+    let mut requested = protocol::Preference::Auto;
+    let mut command = args.next();
+
+    if command.as_deref() == Some("--protocol") {
+        requested = match args.next().as_deref() {
+            Some("auto") => protocol::Preference::Auto,
+            Some("ext") => protocol::Preference::Ext,
+            Some("wlr") => protocol::Preference::Wlr,
+            _ => return Err("expected --protocol auto|ext|wlr".into()),
+        };
+        command = args.next();
+    }
+
+    if command.as_deref() != Some("info") || args.next().is_some() {
+        return Err("usage: clipboard_probe [--protocol auto|ext|wlr] info".into());
+    }
+
+    let globals = connection::discover()?;
+
+    for global in &globals {
+        println!(
+            "{} version={} name={}",
+            global.interface, global.version, global.name
+        );
+    }
+
+    let selected = protocol::select(&globals, requested)?;
+    println!("Selected protocol: {}", selected.name());
+    Ok(())
+}
