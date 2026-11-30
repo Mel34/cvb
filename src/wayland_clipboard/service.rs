@@ -104,6 +104,7 @@ struct RegistryState {
     synced: bool,
     finished: bool,
     selection_received: bool,
+    selection_generation: u64,
     selection: Option<ObjectId>,
     offers: HashMap<ObjectId, Vec<String>>,
     sources: HashMap<ObjectId, ClipboardSource>,
@@ -202,6 +203,8 @@ macro_rules! device_dispatch {
                     }
                     $device::Event::Selection { id } => {
                         state.selection_received = true;
+                        state.selection_generation =
+                            state.selection_generation.wrapping_add(1);
                         state.selection = id.as_ref().map(Proxy::id);
                     }
                     $device::Event::Finished => {
@@ -559,23 +562,25 @@ impl Owner {
 
         let permit = ReaderPermit(Arc::clone(&self.active_readers));
         let deadline = std::time::Instant::now() + transfer::TIMEOUT;
+        let worker_reply = reply.clone();
         if let Err(error) = thread::Builder::new()
             .name("cvb-clipboard-reader".into())
             .spawn(move || {
                 let _permit = permit;
                 let result = transfer::read(reader, deadline).map(Some);
-                let _ = reply.send(result);
+                let _ = worker_reply.send(result);
             })
         {
-            let _ = error;
-            // The moved permit is dropped if thread creation fails.
-            // The closure is never run, so the response channel reports failure.
+            let _ = reply.send(Err(format!(
+                "clipboard reader thread startup failed: {error}"
+            )));
         }
     }
 
     fn start_write(&mut self, bytes: Vec<u8>) -> Result<(), String> {
         let publication = Publication::from_bytes(bytes, Duration::from_secs(2))?;
         let handle = self.queue.handle();
+        let previous_generation = self.state.selection_generation;
 
         let source = match &self._objects {
             ProtocolObjects::Ext { _manager, _device } => {
@@ -598,11 +603,25 @@ impl Owner {
 
         let id = source.id();
         self.state.sources.insert(id.clone(), source);
-        self.state.publications.insert(id, publication);
+        self.state.publications.insert(id.clone(), publication);
 
         self.connection
             .flush()
-            .map_err(|error| format!("clipboard publication flush failed: {error}"))
+            .map_err(|error| format!("clipboard publication flush failed: {error}"))?;
+
+        dispatch_until(
+            &self.connection,
+            &mut self.queue,
+            &mut self.state,
+            std::time::Instant::now() + REQUEST_TIMEOUT,
+            |state| state.selection_generation != previous_generation || state.finished,
+        )?;
+
+        if self.state.finished {
+            return Err("clipboard data-control device finished during publication".into());
+        }
+
+        Ok(())
     }
 }
 

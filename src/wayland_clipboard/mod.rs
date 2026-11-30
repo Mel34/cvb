@@ -6,6 +6,8 @@ mod service;
 mod transfer;
 
 pub fn run() -> Result<(), String> {
+    use std::io::{Read, Write};
+
     let mut args = std::env::args().skip(1);
     let mut requested = protocol::Preference::Auto;
     let mut command = args.next();
@@ -22,16 +24,41 @@ pub fn run() -> Result<(), String> {
 
     if !matches!(
         command.as_deref(),
-        Some("info" | "types" | "read" | "write" | "service")
+        Some("info" | "types" | "read" | "write" | "service" | "service-read" | "service-write")
     ) || args.next().is_some()
     {
         return Err(
-            "usage: clipboard_probe [--protocol auto|ext|wlr] info|types|read|write|service".into(),
+            "usage: clipboard_probe [--protocol auto|ext|wlr] info|types|read|write|service|service-read|service-write".into(),
         );
     }
 
     if command.as_deref() == Some("service") {
         return service::lifecycle_check(requested);
+    }
+
+    if command.as_deref() == Some("service-read") {
+        let service = service::Service::start(requested)?;
+        let result = service.read_text()?;
+        if let Some(bytes) = result {
+            std::io::stdout()
+                .lock()
+                .write_all(&bytes)
+                .map_err(|error| format!("clipboard stdout write failed: {error}"))?;
+        }
+        return service.shutdown();
+    }
+
+    if command.as_deref() == Some("service-write") {
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .lock()
+            .take(16 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("clipboard stdin read failed: {error}"))?;
+
+        let service = service::Service::start(requested)?;
+        service.write_text(bytes)?;
+        return service.shutdown();
     }
 
     if command.as_deref() == Some("write") {
