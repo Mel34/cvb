@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -452,17 +452,84 @@ fn peer_credentials(stream: &UnixStream) -> Result<(u32, i32), String> {
     Ok((credentials.uid, credentials.pid))
 }
 
+fn peer_pidfd(stream: &UnixStream) -> Result<OwnedFd, String> {
+    let mut pidfd: libc::c_int = -1;
+    let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERPIDFD,
+            (&mut pidfd as *mut libc::c_int).cast(),
+            &mut length,
+        )
+    };
+
+    if result != 0 {
+        return Err(format!(
+            "cannot obtain kernel-bound peer pidfd (Linux 6.5+ required): {}",
+            io::Error::last_os_error()
+        ));
+    }
+
+    if pidfd < 0 || length as usize != std::mem::size_of::<libc::c_int>() {
+        if pidfd >= 0 {
+            unsafe {
+                libc::close(pidfd);
+            }
+        }
+        return Err("kernel returned an invalid peer pidfd".into());
+    }
+
+    Ok(unsafe { OwnedFd::from_raw_fd(pidfd) })
+}
+
+fn peer_process_exited(pidfd: std::os::fd::RawFd) -> Result<bool, String> {
+    loop {
+        let mut descriptor = libc::pollfd {
+            fd: pidfd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+
+        let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
+
+        if result > 0 {
+            return Ok(descriptor.revents != 0);
+        }
+
+        if result == 0 {
+            return Ok(false);
+        }
+
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+
+        return Err(format!("peer pidfd poll failed: {error}"));
+    }
+}
+
 fn read_exact_interruptible(
     stream: &mut UnixStream,
     bytes: &mut [u8],
     shutdown: &AtomicBool,
     allow_clean_eof: bool,
+    peer_pidfd: Option<std::os::fd::RawFd>,
 ) -> Result<bool, String> {
     let mut offset = 0;
 
     while offset < bytes.len() {
         if shutdown.load(Ordering::Acquire) {
             return Ok(false);
+        }
+
+        if let Some(pidfd) = peer_pidfd {
+            if peer_process_exited(pidfd)? {
+                return Ok(false);
+            }
         }
 
         match stream.read(&mut bytes[offset..]) {
@@ -483,10 +550,14 @@ fn read_exact_interruptible(
     Ok(true)
 }
 
-fn read_frame(stream: &mut UnixStream, shutdown: &AtomicBool) -> Result<Option<Frame>, String> {
+fn read_frame(
+    stream: &mut UnixStream,
+    shutdown: &AtomicBool,
+    peer_pidfd: Option<std::os::fd::RawFd>,
+) -> Result<Option<Frame>, String> {
     let mut header = [0u8; HEADER_SIZE];
 
-    if !read_exact_interruptible(stream, &mut header, shutdown, true)? {
+    if !read_exact_interruptible(stream, &mut header, shutdown, true, peer_pidfd)? {
         return Ok(None);
     }
 
@@ -508,7 +579,7 @@ fn read_frame(stream: &mut UnixStream, shutdown: &AtomicBool) -> Result<Option<F
     }
 
     let mut payload = vec![0u8; length];
-    if length > 0 && !read_exact_interruptible(stream, &mut payload, shutdown, false)? {
+    if length > 0 && !read_exact_interruptible(stream, &mut payload, shutdown, false, peer_pidfd)? {
         return Ok(None);
     }
 
@@ -614,9 +685,15 @@ fn handle_client(
         return Err("IPC peer UID does not match service UID".into());
     }
 
+    // This pidfd refers to the process which established the connection,
+    // not a PID that could later be reused. Inherited socket descriptors
+    // cannot keep the original process's session alive.
+    let peer_pidfd = peer_pidfd(&stream)?;
+
     let result = (|| -> Result<(), String> {
         while !shutdown.load(Ordering::Acquire) {
-            let Some(frame) = read_frame(&mut stream, &shutdown)? else {
+            let Some(frame) = read_frame(&mut stream, &shutdown, Some(peer_pidfd.as_raw_fd()))?
+            else {
                 break;
             };
 
@@ -721,6 +798,9 @@ fn handle_client(
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    use std::os::fd::AsRawFd;
+    use std::os::fd::FromRawFd;
+    use std::process::{Command, Stdio};
     use std::sync::Barrier;
     use std::time::Instant;
 
@@ -797,7 +877,7 @@ mod tests {
         write_frame(stream, operation, request_id, payload).unwrap();
 
         let shutdown = AtomicBool::new(false);
-        read_frame(stream, &shutdown).unwrap().unwrap()
+        read_frame(stream, &shutdown, None).unwrap().unwrap()
     }
 
     fn register_test_client(stream: &mut UnixStream) -> (u64, [u8; TOKEN_SIZE]) {
@@ -1040,5 +1120,208 @@ mod tests {
             "IPC shutdown took too long: {elapsed:?}"
         );
         assert_eq!(server.registry.session_count(), 0);
+    }
+
+    fn inherited_socket_helper(report_fd: libc::c_int, trigger_fd: libc::c_int) -> ! {
+        let path = std::env::var_os("CVB_IPC_TEST_SOCKET").expect("missing test socket path");
+        let mut stream = UnixStream::connect(path).unwrap();
+        let (_, token) = register_test_client(&mut stream);
+
+        // Prepare the complete request before fork. The child must only use
+        // async-signal-safe libc operations after inheriting the descriptor.
+        let mut frame = Vec::with_capacity(HEADER_SIZE + TOKEN_SIZE);
+        frame.extend_from_slice(MAGIC);
+        frame.extend_from_slice(&VERSION.to_be_bytes());
+        frame.extend_from_slice(&PING.to_be_bytes());
+        frame.extend_from_slice(&2u64.to_be_bytes());
+        frame.extend_from_slice(&(TOKEN_SIZE as u32).to_be_bytes());
+        frame.extend_from_slice(&token);
+
+        let child_pid = unsafe { libc::fork() };
+        assert!(child_pid >= 0, "fork failed");
+
+        if child_pid == 0 {
+            let mut trigger = 0u8;
+            if unsafe { libc::read(trigger_fd, (&mut trigger as *mut u8).cast(), 1) } != 1 {
+                unsafe { libc::_exit(2) }
+            }
+
+            let socket_fd = stream.as_raw_fd();
+            let mut offset = 0;
+            while offset < frame.len() {
+                let result = unsafe {
+                    libc::send(
+                        socket_fd,
+                        frame[offset..].as_ptr().cast(),
+                        frame.len() - offset,
+                        libc::MSG_NOSIGNAL,
+                    )
+                };
+                if result <= 0 {
+                    break;
+                }
+                offset += result as usize;
+            }
+
+            let mut descriptor = libc::pollfd {
+                fd: socket_fd,
+                events: libc::POLLIN | libc::POLLHUP,
+                revents: 0,
+            };
+            let poll_result = unsafe { libc::poll(&mut descriptor, 1, 5_000) };
+            let rejected = if poll_result > 0 {
+                let mut response = [0u8; 1];
+                let received = unsafe {
+                    libc::recv(
+                        socket_fd,
+                        response.as_mut_ptr().cast(),
+                        response.len(),
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                received == 0
+                    || (received < 0
+                        && matches!(
+                            io::Error::last_os_error().raw_os_error(),
+                            Some(libc::ECONNRESET | libc::EPIPE)
+                        ))
+                    || descriptor.revents & (libc::POLLHUP | libc::POLLERR) != 0
+            } else {
+                false
+            };
+
+            let result: &[u8] = if rejected {
+                b"INHERITED_REJECTED\n"
+            } else {
+                b"INHERITED_UNEXPECTED\n"
+            };
+            unsafe {
+                libc::write(report_fd, result.as_ptr().cast(), result.len());
+                libc::_exit(if rejected { 0 } else { 1 });
+            }
+        }
+
+        // Report the child PID through the dedicated pipe. The original
+        // process then exits without closing the inherited socket itself.
+        let report = format!("INHERITED_PID={child_pid}\n");
+        let bytes = report.as_bytes();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let written = unsafe {
+                libc::write(
+                    report_fd,
+                    bytes[offset..].as_ptr().cast(),
+                    bytes.len() - offset,
+                )
+            };
+            if written <= 0 {
+                unsafe { libc::_exit(3) }
+            }
+            offset += written as usize;
+        }
+
+        unsafe { libc::_exit(0) }
+    }
+
+    #[test]
+    fn inherited_socket_does_not_keep_dead_peer_session_alive() {
+        if std::env::var_os("CVB_IPC_INHERIT_HELPER").is_some() {
+            let report_fd: libc::c_int = std::env::var("CVB_IPC_TEST_REPORT_FD")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let trigger_fd: libc::c_int = std::env::var("CVB_IPC_TEST_TRIGGER_FD")
+                .unwrap()
+                .parse()
+                .unwrap();
+            inherited_socket_helper(report_fd, trigger_fd);
+        }
+
+        let mut server = TestServer::start();
+
+        let mut report_pipe = [-1; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(report_pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+
+        let report_read = unsafe { File::from_raw_fd(report_pipe[0]) };
+        let report_write = report_pipe[1];
+
+        let mut trigger_pipe = [-1; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(trigger_pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+
+        let trigger_read = trigger_pipe[0];
+        let trigger_write = trigger_pipe[1];
+
+        let flags = unsafe { libc::fcntl(report_write, libc::F_GETFD) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(report_write, libc::F_SETFD, flags & !libc::FD_CLOEXEC) },
+            0
+        );
+
+        let flags = unsafe { libc::fcntl(trigger_read, libc::F_GETFD) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(trigger_read, libc::F_SETFD, flags & !libc::FD_CLOEXEC) },
+            0
+        );
+
+        let mut helper = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "master::ipc::tests::inherited_socket_does_not_keep_dead_peer_session_alive",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("CVB_IPC_INHERIT_HELPER", "1")
+            .env("CVB_IPC_TEST_SOCKET", &server.path)
+            .env("CVB_IPC_TEST_REPORT_FD", report_write.to_string())
+            .env("CVB_IPC_TEST_TRIGGER_FD", trigger_read.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        unsafe { libc::close(report_write) };
+        unsafe { libc::close(trigger_read) };
+
+        let mut output = std::io::BufReader::new(report_read);
+        let mut line = String::new();
+        assert!(std::io::BufRead::read_line(&mut output, &mut line).unwrap() > 0);
+        assert!(
+            line.trim()
+                .strip_prefix("INHERITED_PID=")
+                .and_then(|pid| pid.parse::<i32>().ok())
+                .is_some_and(|pid| pid > 0),
+            "helper did not report its inherited child: {line:?}"
+        );
+
+        // The original connecting process exits, while its child retains
+        // the inherited socket descriptor.
+        assert!(helper.wait().unwrap().success());
+        wait_for_session_count(&server.registry, 0);
+
+        // Only now allow the surviving process to attempt authentication.
+        assert_eq!(
+            unsafe { libc::write(trigger_write, b"x".as_ptr().cast(), 1) },
+            1
+        );
+        unsafe { libc::close(trigger_write) };
+
+        line.clear();
+        assert!(std::io::BufRead::read_line(&mut output, &mut line).unwrap() > 0);
+        assert_eq!(
+            line.trim(),
+            "INHERITED_REJECTED",
+            "a surviving process reused the dead peer's session"
+        );
+
+        assert_eq!(server.registry.session_count(), 0);
+        server.stop().unwrap();
     }
 }
