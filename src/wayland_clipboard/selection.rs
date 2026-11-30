@@ -1,3 +1,16 @@
+use std::collections::HashMap;
+use std::io::Write;
+use std::os::fd::AsFd;
+use std::time::{Duration, Instant};
+
+use wayland_client::backend::ObjectId;
+use wayland_client::protocol::{wl_callback, wl_registry, wl_seat};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+
+use super::connection::{Global, dispatch_until};
+use super::protocol::{Preference, Protocol, select};
+use super::transfer;
+
 pub(super) use wayland_protocols::ext::data_control::v1::client::{
     ext_data_control_device_v1 as ext_device, ext_data_control_manager_v1 as ext_manager,
     ext_data_control_offer_v1 as ext_offer,
@@ -135,7 +148,7 @@ selection_dispatch!(
     ZwlrDataControlOfferV1
 );
 
-pub(super) fn print_types(preference: Preference) -> Result<(), String> {
+pub(super) fn inspect(preference: Preference, read: bool) -> Result<(), String> {
     let connection = Connection::connect_to_env()
         .map_err(|error| format!("Wayland connection failed: {error}"))?;
     let mut queue = connection.new_event_queue::<State>();
@@ -211,6 +224,41 @@ pub(super) fn print_types(preference: Preference) -> Result<(), String> {
         .get(selection)
         .ok_or("selection references an unknown offer")?;
 
+    if read {
+        let mime_type = preferred_text_type(types)
+            .ok_or("clipboard selection has no supported text MIME type")?
+            .to_owned();
+
+        let (reader, writer) = transfer::pipe()?;
+        let deadline = Instant::now() + transfer::TIMEOUT;
+
+        match protocol {
+            Protocol::Ext => {
+                let offer =
+                    ext_offer::ExtDataControlOfferV1::from_id(&connection, selection.clone())
+                        .map_err(|error| format!("invalid EXT offer: {error}"))?;
+                offer.receive(mime_type, writer.as_fd());
+            }
+            Protocol::Wlr => {
+                let offer =
+                    wlr_offer::ZwlrDataControlOfferV1::from_id(&connection, selection.clone())
+                        .map_err(|error| format!("invalid WLR offer: {error}"))?;
+                offer.receive(mime_type, writer.as_fd());
+            }
+        }
+
+        drop(writer);
+        transfer::flush(&connection, deadline)?;
+        let bytes = transfer::read(reader, deadline)?;
+
+        std::io::stdout()
+            .lock()
+            .write_all(&bytes)
+            .map_err(|error| format!("stdout write failed: {error}"))?;
+
+        return Ok(());
+    }
+
     for mime_type in types {
         println!("{mime_type}");
     }
@@ -261,12 +309,3 @@ mod tests {
         assert_eq!(preferred_text_type(&[]), None);
     }
 }
-use std::collections::HashMap;
-use std::time::{Duration, Instant};
-
-use wayland_client::backend::ObjectId;
-use wayland_client::protocol::{wl_callback, wl_registry, wl_seat};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
-
-use super::connection::{Global, dispatch_until};
-use super::protocol::{Preference, Protocol, select};
