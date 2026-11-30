@@ -1,5 +1,6 @@
 mod connection;
 mod protocol;
+mod selection;
 
 pub fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
@@ -16,8 +17,12 @@ pub fn run() -> Result<(), String> {
         command = args.next();
     }
 
-    if command.as_deref() != Some("info") || args.next().is_some() {
-        return Err("usage: clipboard_probe [--protocol auto|ext|wlr] info".into());
+    if !matches!(command.as_deref(), Some("info" | "types")) || args.next().is_some() {
+        return Err("usage: clipboard_probe [--protocol auto|ext|wlr] info|types".into());
+    }
+
+    if command.as_deref() == Some("types") {
+        return selection::print_types(requested);
     }
 
     let globals = connection::discover()?;

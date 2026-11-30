@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use nix::poll::{PollFd, PollFlags, poll};
 use wayland_client::protocol::{wl_callback, wl_registry};
-use wayland_client::{Connection, Dispatch, QueueHandle};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -73,20 +73,37 @@ pub fn discover() -> Result<Vec<Global>, String> {
     let _registry = display.get_registry(&handle, ());
     let _sync = display.sync(&handle, ());
     let mut state = Discovery::default();
-    let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+    dispatch_until(
+        &connection,
+        &mut queue,
+        &mut state,
+        Instant::now() + DISCOVERY_TIMEOUT,
+        |state| state.complete,
+    )?;
 
+    state.globals.sort_by_key(|global| global.name);
+    Ok(state.globals)
+}
+
+pub(super) fn dispatch_until<State>(
+    connection: &Connection,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    deadline: Instant,
+    complete: impl Fn(&State) -> bool,
+) -> Result<(), String> {
     loop {
         queue
-            .dispatch_pending(&mut state)
+            .dispatch_pending(state)
             .map_err(|error| format!("Wayland dispatch failed: {error}"))?;
 
-        if state.complete {
-            break;
+        if complete(state) {
+            return Ok(());
         }
 
         let remaining = deadline
             .checked_duration_since(Instant::now())
-            .ok_or_else(|| "Wayland discovery timed out".to_string())?;
+            .ok_or_else(|| "Wayland event deadline exceeded".to_string())?;
 
         let Some(guard) = queue.prepare_read() else {
             continue;
@@ -128,7 +145,4 @@ pub fn discover() -> Result<Vec<Global>, String> {
                 .map_err(|error| format!("Wayland read failed: {error}"))?;
         }
     }
-
-    state.globals.sort_by_key(|global| global.name);
-    Ok(state.globals)
 }
