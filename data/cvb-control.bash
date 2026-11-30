@@ -74,8 +74,10 @@ cvb_control_debug() {
 
     if [[ $command == exit || $command == exit[[:space:]]* || $command == logout || $command == logout[[:space:]]* ]]; then
         cvb_control_save_directory
-        history -d "$HISTCMD"
-        set +o history
+        # Let Bash apply its own history filtering. An ignored exit
+        # command may have no history entry, so deleting HISTCMD
+        # could remove an unrelated command.
+        history -a
     elif [[ $command == exec || $command == exec[[:space:]]* ]]; then
         cvb_control_save_directory
     fi

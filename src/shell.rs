@@ -189,6 +189,156 @@ fn timestamp_suffix() -> u32 {
 }
 
 #[cfg(test)]
+mod exit_history_tests {
+    use super::bash_quote;
+    use std::fs;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn check_exit(
+        ignore: &str,
+        setup: &str,
+        exit_command: &str,
+        expected_status: i32,
+        expected_history: &[&str],
+    ) {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("cvb-exit-history-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+
+        let history = root.join("history");
+        let parent_history = root.join("parent-history");
+        let rcfile = root.join("bashrc");
+        let control = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/cvb-control.bash");
+
+        fs::write(&history, "").unwrap();
+        fs::write(&parent_history, "").unwrap();
+        fs::write(
+            &rcfile,
+            format!(
+                "set +o history\n\
+                 HISTCONTROL=ignoreboth\n\
+                 HISTSIZE=500\n\
+                 HISTFILESIZE=500\n\
+                 alias q=exit\n\
+                 source {}\n\
+                 cvb_control_history_start\n",
+                bash_quote(&control)
+            ),
+        )
+        .unwrap();
+
+        let mut child = Command::new("setsid")
+            .arg("bash")
+            .arg("--noprofile")
+            .arg("--rcfile")
+            .arg(&rcfile)
+            .arg("-i")
+            .env("HOME", &root)
+            .env("HISTIGNORE", ignore)
+            .env("HISTFILE", &history)
+            .env("CVB_HISTORY_FILE", &history)
+            .env("CVB_PARENT_HISTORY_FILE", &parent_history)
+            .env("CVB_CWD_FILE", root.join("cwd"))
+            .env_remove("BASH_ENV")
+            .env_remove("PROMPT_COMMAND")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        {
+            let mut input = child.stdin.take().unwrap();
+            if !setup.is_empty() {
+                writeln!(input, "{setup}").unwrap();
+            }
+            if !exit_command.is_empty() {
+                writeln!(input, "{exit_command}").unwrap();
+            }
+        }
+
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let saved = fs::read_to_string(&history).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(output.status.code(), Some(expected_status), "{stderr}");
+        assert!(
+            !stderr.contains("history position out of range"),
+            "{stderr}"
+        );
+        assert_eq!(saved.lines().collect::<Vec<_>>(), expected_history);
+    }
+
+    #[test]
+    fn ignored_exit_alias_preserves_history() {
+        check_exit(
+            "exit:q",
+            "echo history-sentinel",
+            "q",
+            0,
+            &["echo history-sentinel"],
+        );
+    }
+
+    #[test]
+    fn ignored_exit_with_empty_history() {
+        check_exit("exit:q", "", "q", 0, &[]);
+    }
+
+    #[test]
+    fn recorded_exit_alias_respects_bash_history() {
+        check_exit(
+            "",
+            "echo history-sentinel",
+            "q",
+            0,
+            &["echo history-sentinel", "q"],
+        );
+    }
+
+    #[test]
+    fn explicit_exit_preserves_status_and_history() {
+        check_exit(
+            "",
+            "echo history-sentinel",
+            "exit 7",
+            7,
+            &["echo history-sentinel", "exit 7"],
+        );
+    }
+
+    #[test]
+    fn disabled_history_exits_cleanly() {
+        check_exit(
+            "exit:q",
+            "echo history-sentinel\nset +o history",
+            "q",
+            0,
+            &["echo history-sentinel", "set +o history"],
+        );
+    }
+
+    #[test]
+    fn eof_preserves_history() {
+        check_exit(
+            "",
+            "echo history-sentinel",
+            "",
+            0,
+            &["echo history-sentinel"],
+        );
+    }
+}
+
+#[cfg(test)]
 mod cwd_sync_tests {
     use super::bash_quote;
     use std::fs;
