@@ -826,6 +826,15 @@ mod tests {
     #[test]
     fn recovery_tracks_successful_publications_and_external_changes() {
         let mut state = super::RecoveryState::default();
+        let mut copied_after_failed_snapshot = false;
+        assert!(
+            state.publish(
+                &ClipboardBuffer::new(b"must not publish".to_vec()),
+                || Err("snapshot unavailable".to_string()),
+                |_| { copied_after_failed_snapshot = true; Ok(()) },
+            ).is_err()
+        );
+        assert!(!copied_after_failed_snapshot);
         let first = ClipboardBuffer::new(b"report one".to_vec());
         let second = ClipboardBuffer::new(b"report two".to_vec());
         state
