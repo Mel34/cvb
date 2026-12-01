@@ -1,6 +1,6 @@
 # CVB Master Client Integration Plan
 
-Status: Phase 2 and Phase 3A validated on Arch Linux; Phase 3B/3C lifecycle and adversarial coverage in progress
+Status: Phase 2 and Phase 3A validated on Arch Linux; real CVB proxy lifecycle integration test implemented, local validation pending
 Branch context: `feat/session-registry`
 Scope: connect the existing CVB terminal proxy to the implemented master session registry.
 
@@ -208,12 +208,22 @@ Add integration tests using the real service process and temporary runtime direc
 
 **Phase 3B/3C hardening checkpoint — committed, local validation pending:**
 
-- Added a client IPC unit test requiring the master socket descriptor to carry `FD_CLOEXEC`, so it cannot leak into an executed program if future refactoring changes process setup.
-- Added malformed REGISTER-response cases for wrong operation, mismatched request ID, non-OK status, and inconsistent payload length. Each must fail registration and leave the client outside `Registered`.
-- Code inspection confirms `SessionClient::connect()` is called from the proxy, which is entered only in the `ForkptyResult::Parent` branch. The Bash child branch drops the parent control endpoint and execs Bash before the proxy creates any master IPC connection. The new close-on-exec test provides a second descriptor-leak guard.
-- Existing service tests already exercise inherited-socket duplication across fork: the original peer exits while a child retains the inherited descriptor, and the service must reject the child's attempt to reuse the dead peer's registration.
-- These additions are committed but not yet validated on Arch Linux. Next, add real CVB-proxy process coverage for registration and shell usability during service loss, then run the full suite.
+- Added a client IPC unit test requiring the master socket descriptor to carry \`FD_CLOEXEC\`, so it cannot leak into an executed program if future refactoring changes process setup.
+- Added malformed REGISTER-response cases for wrong operation, mismatched request ID, non-OK status, and inconsistent payload length. Each must fail registration and leave the client outside \`Registered\`.
+- Code inspection confirms \`SessionClient::connect()\` is called from the proxy, which is entered only in the \`ForkptyResult::Parent\` branch. The Bash child branch drops the parent control endpoint and execs Bash before the proxy creates any master IPC connection. The close-on-exec test provides a descriptor-leak guard.
+- Existing service tests exercise inherited-socket duplication across fork: the original peer exits while a child retains the inherited descriptor, and the service must reject the child's attempt to reuse the dead peer's registration.
 
+**Real CVB proxy lifecycle test — implemented, local validation pending:**
+
+- Added \`tests/master_proxy_lifecycle.rs\`, which launches the actual \`cvb\` binary attached to a controlling PTY and launches the actual \`cvb-service\` binary with a private temporary runtime directory.
+- Starts a CVB proxy before the service exists, verifies an interactive shell command completes, then starts the service and waits for the proxy to register without restarting the shell.
+- Starts a second concurrent CVB proxy and verifies both live proxies receive distinct session IDs.
+- Abruptly kills the first proxy, waits for the service's \`session_revoked\` event, verifies the second session was not revoked, and executes another command in the surviving PTY.
+- Stops the master service while the second proxy remains interactive, executes a command during the outage, restarts the service against the same runtime directory, and waits for a second successful registration event.
+- Executes another command after re-registration, exits the surviving shell normally, and verifies the restarted service revokes its session.
+- PTY output assertions use a per-process environment sentinel plus a changing sequence number. The expected output is not present in the echoed command line, avoiding a false positive from terminal input echo.
+- Service restart validation counts a new registration event rather than requiring a numerically different session ID: the service's process-local session ID counter can restart at its initial value after a daemon restart.
+- Local validation on Arch Linux is pending. The test must be run before treating these lifecycle scenarios as passed.
 
 
 Required scenarios:
@@ -277,8 +287,9 @@ Before implementing future focus, capture, clipboard, or transcript features, re
 6. Run live Arch Linux validation for service absence, continued PTY operation, late service availability, and service restart/re-registration — completed.
 7. Add a real-service-process integration harness for registration, token isolation, independent revocation, and service restart — implemented in `tests/master_ipc_process.rs`; local validation pending.
 8. Add client-side close-on-exec and malformed-registration response regressions — implemented; local validation pending.
-9. Add real CVB proxy/PTY process coverage for service registration, service loss/restart, and continued shell usability — next.
-10. Commit/push each checkpoint separately so failures can be isolated and reviewed.
+9. Add real CVB proxy/PTY process coverage for offline startup, late service availability, concurrent sessions, independent abrupt revocation, service restart/re-registration, PTY continuity, and normal-exit revocation — implemented in `tests/master_proxy_lifecycle.rs`; local validation pending.
+10. Run the new proxy lifecycle integration test on Arch Linux, then run formatting, the full unit/service/process integration suites, and both release builds.
+11. Commit/push each checkpoint separately so failures can be isolated and reviewed.
 
 ## 11. Phase 2 validation record
 
