@@ -353,32 +353,40 @@ impl ProxyProcess {
     }
 
     fn capture_child_descriptors(&mut self) -> Vec<(u32, String)> {
-        let marker = format!("CVB_FD_INVENTORY_READY_{}", self.sentinel_sequence);
-        self.send_line(&format!(
-            "exec 4>\"$CVB_FD_INVENTORY_FILE\"; for fd in /proc/$BASHPID/fd/*; do number=\"${{fd##*/}}\"; if [ \"$number\" != 4 ]; then printf '%s -> %s\\n' \"$number\" \"$(readlink \"$fd\")\" >&4; fi; done; exec 4>&-; printf '%s\\n' '{marker}'"
-        ));
+        let marker = format!("CVB_BASHPID_{}", self.sentinel_sequence);
+        self.send_line(&format!("printf '%s%s\\n' '{marker}' \"$BASHPID\""));
         self.wait_for_output(&marker, Duration::from_secs(5));
-        let inventory = fs::read_to_string(&self.descriptor_inventory)
-            .expect("read Bash child descriptor inventory");
-        assert!(
-            !inventory.trim().is_empty(),
-            "Bash descriptor inventory was empty; check /proc access and BASHPID, shell output:\n{}",
-            String::from_utf8_lossy(&self.output)
-        );
-        inventory
-            .lines()
-            .filter(|line| line.contains(" -> "))
-            .map(|line| {
-                let (descriptor, target) = line
-                    .split_once(" -> ")
-                    .expect("filtered descriptor line contains a symlink target");
-                let fd = descriptor
-                    .split_whitespace()
-                    .last()
-                    .expect("descriptor inventory line contains a number")
+
+        let marker_start = self
+            .output
+            .windows(marker.len())
+            .rposition(|window| window == marker.as_bytes())
+            .expect("Bash PID marker was observed");
+        let pid_start = marker_start + marker.len();
+        let pid_end = self.output[pid_start..]
+            .iter()
+            .position(|byte| !byte.is_ascii_digit())
+            .map(|offset| pid_start + offset)
+            .expect("Bash PID output is newline-terminated");
+        let pid: u32 = std::str::from_utf8(&self.output[pid_start..pid_end])
+            .expect("Bash PID is UTF-8")
+            .parse()
+            .expect("Bash PID is numeric");
+
+        let descriptor_dir = PathBuf::from(format!("/proc/{pid}/fd"));
+        fs::read_dir(&descriptor_dir)
+            .unwrap_or_else(|error| panic!("read Bash descriptor directory {descriptor_dir:?}: {error}"))
+            .map(|entry| {
+                let entry = entry.expect("read Bash descriptor entry");
+                let fd: u32 = entry
+                    .file_name()
+                    .to_str()
+                    .expect("descriptor filename is UTF-8")
                     .parse()
-                    .expect("descriptor number is numeric");
-                (fd, target.to_string())
+                    .expect("descriptor filename is numeric");
+                let target = fs::read_link(entry.path())
+                    .unwrap_or_else(|error| panic!("read Bash fd {fd} symlink: {error}"));
+                (fd, target.to_string_lossy().into_owned())
             })
             .collect()
     }
