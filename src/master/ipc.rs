@@ -1654,6 +1654,9 @@ mod tests {
     }
 
     fn read_test_frame(stream: &mut UnixStream) -> Frame {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         let shutdown = AtomicBool::new(false);
         read_frame(stream, &shutdown, None, None, FRAME_TIMEOUT)
             .unwrap()
@@ -1698,6 +1701,27 @@ mod tests {
             assembler.push(index, &frame.payload[4..]).unwrap();
         }
         assert_eq!(assembler.finish().unwrap(), expected);
+    }
+
+    #[test]
+    fn clipboard_read_distinguishes_absent_from_empty_offer() {
+        for (initial, expected_length) in [(None, None), (Some(Vec::new()), Some(0))] {
+            let server = TestServer::start_with_clipboard(Arc::new(TestClipboard::new(initial)));
+            let mut stream = UnixStream::connect(&server.path).unwrap();
+            let (_, token) = register_test_client(&mut stream);
+            write_frame(
+                &mut stream,
+                clipboard_protocol::CLIPBOARD_READ,
+                21,
+                &token,
+            )
+            .unwrap();
+
+            let response = read_test_frame(&mut stream);
+            let metadata = clipboard_protocol::ReadMetadata::decode(&response.payload).unwrap();
+            assert_eq!(metadata.status, clipboard_protocol::STATUS_OK);
+            assert_eq!(metadata.length, expected_length);
+        }
     }
 
     #[test]
