@@ -1,6 +1,6 @@
 # CVB Master Client Integration Plan
 
-Status: Phase 2 implementation pushed; local validation pending
+Status: Phase 2 implemented, committed, pushed, and validated on Arch Linux; Phase 3 lifecycle/regression coverage is next
 Branch context: `feat/session-registry`
 Scope: connect the existing CVB terminal proxy to the implemented master session registry.
 
@@ -167,7 +167,9 @@ The initial client module is present at `src/client/ipc.rs`, registered through 
 
 ### Phase 2 — Nonblocking transport and PTY proxy integration
 
-**Current implementation checkpoint — pushed, local validation pending:**
+<details>
+
+**Implementation and live validation — complete:**
 
 - The client transport is now nonblocking and readiness-driven. It preserves partial writes and reads, verifies connect completion through `SO_ERROR`, handles interrupted/would-block operations, and enforces connect/registration deadlines.
 - The PTY proxy creates the master client only inside the post-fork parent path. The Bash child never constructs or inherits the master socket or token.
@@ -175,7 +177,12 @@ The initial client module is present at `src/client/ipc.rs`, registered through 
 - Master connection failure, timeout, EOF, `POLLERR`, `POLLHUP`, and `POLLNVAL` discard the old client and schedule a bounded retry. The IPC descriptor is removed before the next poll, preventing a persistent-HUP busy loop.
 - Successful registration resets the capped reconnect backoff. The service remains optional; failures are recorded through the existing debug log and do not fail the proxy.
 - Proxy shutdown closes the client socket without waiting for UNREGISTER. Socket closure remains authoritative for service-side revocation and cannot delay terminal restoration or child reaping.
-- Added focused PTY tests for reconnect-deadline poll bounds and retry scheduling. Full local validation and service-backed lifecycle tests remain outstanding.
+- Added focused PTY tests for reconnect-deadline poll bounds and retry scheduling.
+- Local validation on the target Arch Linux environment passed: `cargo fmt --check`, focused PTY poll tests (2), client IPC tests (9), the complete Rust suite (698), the separate service test suite (21), release builds for both `cvb-service` and `cvb`, and `git diff --check`. The formatting-only adjustment was committed as `f3f0952` (`Format master IPC poll handling`).
+- Live integration confirmed that CVB remains usable when the service is absent, retries with capped exponential backoff (observed up to 30 seconds), and registers after the service becomes available without restarting the shell.
+- Live service-restart testing confirmed that CVB detects closure of an established registered connection, continues operating its PTY while the service is unavailable, and automatically establishes a new registration after the service returns. The user explicitly confirmed shell commands remained usable during the outage.
+
+**Phase 2 validation result:** all planned local checks and the two live availability/recovery scenarios passed. The service is optional to the interactive PTY lifecycle, and reconnect is automatic. Phase 3's broader service-backed lifecycle and adversarial regression matrix remains outstanding.
 
 Deliverables, in this order:
 
@@ -184,6 +191,8 @@ Deliverables, in this order:
 3. **Extend the existing proxy poll loop.** `proxy()` currently polls six descriptors: stdin, PTY master, signal pipe, descriptor-3 control socket, keyboard monitor, and keybind watcher. Add the master IPC descriptor when present, with requested events derived from client state. Process connect completion, partial writes, and readable response bytes without blocking. Handle `POLLERR`, `POLLHUP`, and `POLLNVAL` deliberately; remove/disable a failed descriptor before retrying so it cannot cause a busy loop. Include the next reconnect/deadline instant in the poll timeout calculation.
 4. **Degrade gracefully.** Service absence, restart, malformed response, or connection loss must never make `proxy()` fail or interrupt terminal input/output. Close the failed connection, discard its old token/session identity, and reconnect with a fresh REGISTER and fresh session ID. Do not queue future capture or clipboard operations in this phase.
 5. **Shutdown.** Stop retries when the proxy is exiting. An authenticated UNREGISTER may be attempted only as a bounded best-effort operation if it can be completed without delaying terminal restoration or child reaping. Closing the socket is authoritative and already causes server-side revocation; never block shutdown waiting for UNREGISTER.
+
+</details>
 
 ### Phase 3 — Lifecycle and regression coverage
 
@@ -243,9 +252,34 @@ Before implementing future focus, capture, clipboard, or transcript features, re
 ## 10. Execution order
 
 1. Review the plan against the current service implementation — completed.
-2. Implement the nonblocking client transport and focused partial-I/O/deadline tests — completed and locally validated (9 client IPC tests; 696 main tests; 21 service tests; both release binaries; formatting and diff checks).
-3. Integrate the client into the post-fork parent and existing PTY poll loop — implemented and pushed; local validation pending.
-4. Validate the new PTY poll/retry tests and rerun the complete Rust/service test suites and release builds.
-5. Review the integration diff for parent-only ownership, service-unavailable behavior, reconnect handling, and shutdown ordering.
-6. Add and run Phase 3 service-backed lifecycle tests.
-7. Commit/push each checkpoint separately so failures can be isolated and reviewed.
+2. Implement the nonblocking client transport and focused partial-I/O/deadline tests — completed.
+3. Integrate the client into the post-fork parent and existing PTY poll loop — completed and pushed.
+4. Validate PTY poll/retry tests, the complete Rust/service test suites, formatting, and both release builds — completed (2 focused PTY poll tests; 9 client IPC tests; 698 Rust tests; 21 service tests; both release binaries).
+5. Review the integration diff for parent-only ownership, service-unavailable behavior, reconnect handling, and shutdown ordering — completed by source review.
+6. Run live Arch Linux validation for service absence, continued PTY operation, late service availability, and service restart/re-registration — completed.
+7. Add and run Phase 3 service-backed lifecycle and regression tests — next.
+8. Commit/push each checkpoint separately so failures can be isolated and reviewed.
+
+## 11. Phase 2 validation record
+
+**Environment:** Arch Linux, x86_64, Linux `7.3.6-zen1-1-zen`.
+
+**Automated checks:**
+
+- `cargo fmt --check` — passed after the formatting-only change.
+- `cargo test --locked master_ipc_poll_tests -- --nocapture` — 2 passed.
+- `cargo test --locked client::ipc::tests -- --nocapture` — 9 passed.
+- `cargo test --locked` — 698 passed.
+- Separate service test binary — 21 passed.
+- `cargo build --release --locked --bin cvb-service` — passed.
+- `cargo build --release --locked --bin cvb` — passed.
+- `git diff --check` — passed.
+- Formatting cleanup committed and pushed as `f3f0952` (`Format master IPC poll handling`); working tree was clean afterward.
+
+**Live scenarios:**
+
+1. **Service absent at CVB startup:** CVB launched successfully, and interactive shell commands (`echo`, `pwd`, and `printf`) completed normally. Logs showed repeated `master_ipc_disconnected registered=false` events and retry intervals increasing to the 30-second cap.
+2. **Service becomes available later:** without restarting CVB, the client emitted `master_ipc_connecting` followed by `master_ipc_registered`.
+3. **Service restarted during an active CVB session:** the client logged `master_ipc_disconnected registered=true`, continued retrying while the service was absent, then connected and registered again after the service restarted. The user confirmed that shell commands remained usable during the outage.
+
+**Conclusion:** Phase 2 acceptance criteria concerning parent-side integration, optional service availability, PTY continuity, and automatic fresh registration after reconnect are validated. Phase 3 remains necessary for multi-terminal identity, token isolation, revocation edge cases, child descriptor inheritance, fragmented/partial I/O, malformed-frame handling, and broader service-backed regression coverage.
