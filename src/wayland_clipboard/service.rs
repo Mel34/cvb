@@ -980,6 +980,31 @@ mod tests {
     }
 
     #[test]
+    fn retry_backoff_grows_exponentially_and_caps() {
+        let mut retry = RetryBackoff::default();
+
+        assert_eq!(retry.next_delay(), Duration::from_secs(1));
+        assert_eq!(retry.next_delay(), Duration::from_secs(2));
+        assert_eq!(retry.next_delay(), Duration::from_secs(4));
+        assert_eq!(retry.next_delay(), Duration::from_secs(8));
+        assert_eq!(retry.next_delay(), Duration::from_secs(8));
+        assert_eq!(retry.next_delay(), Duration::from_secs(8));
+    }
+
+    #[test]
+    fn successful_connection_resets_retry_backoff() {
+        let mut retry = RetryBackoff::default();
+
+        assert_eq!(retry.next_delay(), Duration::from_secs(1));
+        assert_eq!(retry.next_delay(), Duration::from_secs(2));
+        assert_eq!(retry.next_delay(), Duration::from_secs(4));
+
+        retry.reset();
+
+        assert_eq!(retry.next_delay(), Duration::from_secs(1));
+    }
+
+    #[test]
     fn supervisor_starts_and_stops_without_synchronous_wayland_setup() {
         let supervisor = Supervisor::start().unwrap();
         supervisor.shutdown().unwrap();
