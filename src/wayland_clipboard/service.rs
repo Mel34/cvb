@@ -955,4 +955,10 @@ mod tests {
         wake.notify().unwrap();
         wake.drain().unwrap();
     }
+
+    #[test]
+    fn supervisor_starts_and_stops_without_synchronous_wayland_setup() {
+        let supervisor = Supervisor::start().unwrap();
+        supervisor.shutdown().unwrap();
+    }
 }
