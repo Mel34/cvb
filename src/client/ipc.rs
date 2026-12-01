@@ -199,10 +199,10 @@ fn clipboard_status_error(status: u16) -> String {
         clipboard_ipc::STATUS_NOT_REGISTERED => "CVB master session is no longer registered".into(),
         clipboard_ipc::STATUS_INVALID_TOKEN => {
             "CVB master rejected clipboard authentication".into()
-        },
+        }
         clipboard_ipc::STATUS_UNSUPPORTED => {
             "CVB master does not support clipboard transfers".into()
-        },
+        }
         clipboard_ipc::STATUS_BUSY => "CVB clipboard service is busy".into(),
         clipboard_ipc::STATUS_UNAVAILABLE => "CVB clipboard owner is unavailable".into(),
         clipboard_ipc::STATUS_TOO_LARGE => "CVB clipboard transfer exceeds the size limit".into(),
@@ -398,8 +398,7 @@ impl SessionClient {
         self.write_offset = 0;
         self.transfer = Some(ClipboardTransfer::Read {
             request_id,
-            deadline: Instant::now()
-                + Duration::from_secs(clipboard_ipc::TRANSFER_TIMEOUT_SECS),
+            deadline: Instant::now() + Duration::from_secs(clipboard_ipc::TRANSFER_TIMEOUT_SECS),
             metadata_received: false,
             assembler: None,
         });
@@ -422,11 +421,8 @@ impl SessionClient {
         let mut payload = Vec::with_capacity(TOKEN_SIZE + 4);
         payload.extend_from_slice(&token);
         payload.extend_from_slice(&length.to_be_bytes());
-        self.write_buffer = encode_frame(
-            clipboard_ipc::CLIPBOARD_WRITE_BEGIN,
-            request_id,
-            &payload,
-        )?;
+        self.write_buffer =
+            encode_frame(clipboard_ipc::CLIPBOARD_WRITE_BEGIN, request_id, &payload)?;
         self.write_offset = 0;
         self.transfer = Some(ClipboardTransfer::Write {
             request_id,
@@ -440,9 +436,7 @@ impl SessionClient {
         Ok(())
     }
 
-    pub(crate) fn take_clipboard_result(
-        &mut self,
-    ) -> Option<Result<ClipboardResult, String>> {
+    pub(crate) fn take_clipboard_result(&mut self) -> Option<Result<ClipboardResult, String>> {
         self.clipboard_result.take()
     }
 
@@ -482,11 +476,8 @@ impl SessionClient {
         };
 
         if let Some((request_id, payload)) = next {
-            self.write_buffer = encode_frame(
-                clipboard_ipc::CLIPBOARD_WRITE_CHUNK,
-                request_id,
-                &payload,
-            )?;
+            self.write_buffer =
+                encode_frame(clipboard_ipc::CLIPBOARD_WRITE_CHUNK, request_id, &payload)?;
             self.write_offset = 0;
         }
         Ok(())
@@ -524,12 +515,9 @@ impl SessionClient {
     }
 
     fn accept_clipboard_response(&mut self, frame: Frame) -> Result<(), String> {
-        let transfer = self
-            .transfer
-            .take()
-            .ok_or_else(|| {
-                "CVB master IPC received an unsolicited clipboard response".to_string()
-            })?;
+        let transfer = self.transfer.take().ok_or_else(|| {
+            "CVB master IPC received an unsolicited clipboard response".to_string()
+        })?;
 
         match transfer {
             ClipboardTransfer::Read {
@@ -557,8 +545,7 @@ impl SessionClient {
                     } else {
                         match metadata.length {
                             None => {
-                                self.clipboard_result =
-                                    Some(Ok(ClipboardResult::Read(None)));
+                                self.clipboard_result = Some(Ok(ClipboardResult::Read(None)));
                             }
                             Some(0) => {
                                 self.clipboard_result =
@@ -657,10 +644,14 @@ impl SessionClient {
                 ConnectionState::Registered => unreachable!(),
             });
         }
-        if self.transfer.as_ref().is_some_and(|transfer| match transfer {
-            ClipboardTransfer::Read { deadline, .. }
-            | ClipboardTransfer::Write { deadline, .. } => now >= *deadline,
-        }) {
+        if self
+            .transfer
+            .as_ref()
+            .is_some_and(|transfer| match transfer {
+                ClipboardTransfer::Read { deadline, .. }
+                | ClipboardTransfer::Write { deadline, .. } => now >= *deadline,
+            })
+        {
             return Err("CVB clipboard transfer timed out".into());
         }
         Ok(())
@@ -1211,13 +1202,19 @@ mod tests {
         let first = read_request(&mut peer);
         assert_eq!(first.operation, clipboard_ipc::CLIPBOARD_WRITE_CHUNK);
         assert_eq!(first.request_id, begin.request_id);
-        assert_eq!(u32::from_be_bytes(first.payload[..4].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_be_bytes(first.payload[..4].try_into().unwrap()),
+            0
+        );
         assert_eq!(first.payload.len(), 4 + clipboard_ipc::MAX_CHUNK_SIZE);
 
         let second = read_request(&mut peer);
         assert_eq!(second.operation, clipboard_ipc::CLIPBOARD_WRITE_CHUNK);
         assert_eq!(second.request_id, begin.request_id);
-        assert_eq!(u32::from_be_bytes(second.payload[..4].try_into().unwrap()), 1);
+        assert_eq!(
+            u32::from_be_bytes(second.payload[..4].try_into().unwrap()),
+            1
+        );
         assert_eq!(&second.payload[4..], &[0x37]);
 
         peer.write_all(
