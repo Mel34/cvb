@@ -14,8 +14,8 @@ pub(super) fn run() -> Result<(), String> {
 
     // Clipboard availability is optional: its supervisor reconnects in the
     // background and must never prevent authenticated session IPC startup.
-    let clipboard = crate::wayland_clipboard::start_supervisor()?;
-    let service = super::ipc::Server::start()?;
+    let clipboard = std::sync::Arc::new(crate::wayland_clipboard::start_supervisor()?);
+    let service = super::ipc::Server::start(clipboard.clone())?;
 
     logging::event(
         "started",
@@ -29,7 +29,9 @@ pub(super) fn run() -> Result<(), String> {
     logging::event("stopping", &format!("signal={signal:?}"));
 
     service.shutdown()?;
-    clipboard.shutdown()?;
+    std::sync::Arc::try_unwrap(clipboard)
+        .map_err(|_| "clipboard supervisor still has active IPC references".to_string())?
+        .shutdown()?;
 
     logging::event("stopped", "status=clean");
 
