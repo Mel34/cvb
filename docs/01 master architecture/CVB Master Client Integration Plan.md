@@ -282,13 +282,13 @@ Before implementing future focus, capture, clipboard, or transcript features, re
 1. Review the plan against the current service implementation — completed.
 2. Implement the nonblocking client transport and focused partial-I/O/deadline tests — completed.
 3. Integrate the client into the post-fork parent and existing PTY poll loop — completed and pushed.
-4. Validate PTY poll/retry tests, the complete Rust/service test suites, formatting, and both release builds — completed (2 focused PTY poll tests; 9 client IPC tests; 698 Rust tests; 21 service tests; both release binaries).
+4. Validate PTY poll/retry tests, the complete Rust/service/process suites, formatting, and both release builds — completed. Final consolidated run: 701 unit tests, 22 service tests, 6 real-service IPC process tests, and 4 real proxy lifecycle tests; both release binaries passed.
 5. Review the integration diff for parent-only ownership, service-unavailable behavior, reconnect handling, and shutdown ordering — completed by source review.
 6. Run live Arch Linux validation for service absence, continued PTY operation, late service availability, and service restart/re-registration — completed.
-7. Add a real-service-process integration harness for registration, token isolation, independent revocation, and service restart — implemented in `tests/master_ipc_process.rs`; local validation pending.
-8. Add client-side close-on-exec and malformed-registration response regressions — implemented; local validation pending.
-9. Add real CVB proxy/PTY process coverage for offline startup, late service availability, concurrent sessions, independent abrupt revocation, service restart/re-registration, PTY continuity, and normal-exit revocation — implemented in `tests/master_proxy_lifecycle.rs`; local validation pending.
-10. Run the new proxy lifecycle integration test on Arch Linux, then run formatting, the full unit/service/process integration suites, and both release builds.
+7. Add a real-service-process integration harness for registration, token isolation, independent revocation, protocol fault injection, admission limits, and service restart — implemented and validated in `tests/master_ipc_process.rs` (6 tests).
+8. Add client-side close-on-exec, fragmented I/O, unsolicited-data, malformed-registration response, and reconnect-backoff regressions — implemented and validated.
+9. Add real CVB proxy/PTY process coverage for offline startup, late service availability, concurrent sessions, independent abrupt revocation, clean and crash service restart/re-registration, PTY continuity, and normal/offline exit — implemented and validated in `tests/master_proxy_lifecycle.rs` (4 tests).
+10. Run the proxy lifecycle integration test and consolidated validation on Arch Linux — completed; see Section 13.
 11. Commit/push each checkpoint separately so failures can be isolated and reviewed.
 
 ## 11. Phase 2 validation record
@@ -318,14 +318,14 @@ Before implementing future focus, capture, clipboard, or transcript features, re
 
 ## 12. Phase 3 batch execution and validation cadence
 
-Phase 3 is being executed in coherent implementation batches. Related changes may be committed directly to the feature branch in several logical commits, then pulled and validated together on the target Arch Linux machine. This reduces repeated full-suite runs without weakening review or acceptance criteria.
+Phase 3 was executed in coherent implementation batches. Related changes may be committed directly to the feature branch in several logical commits, then pulled and validated together on the target Arch Linux machine. This reduces repeated full-suite runs without weakening review or acceptance criteria.
 
 Each batch must:
 - Stay within one cohesive failure or security domain.
 - Be reviewed against the protocol and current implementation before the next batch begins.
 - Include focused regression tests and update this plan with implementation status.
 - Receive static/source review before being handed over for local validation.
-- Remain explicitly marked **validation pending** until the user runs the requested checks on the target machine.
+- Keep validation status explicit; do not mark a batch complete until the target-machine checks have passed.
 
 ### Batch 1 — Protocol fault injection
 
@@ -348,7 +348,7 @@ The batch deliberately does not change wire format, status codes, payload limits
 
 ### Batch 2 — Session authentication, isolation and resource limits
 
-**Implemented on `feat/session-registry`; local validation pending.**
+**Implemented and validated on `feat/session-registry`.**
 
 Added real-service-process coverage for:
 - Empty, short, oversized, and same-length-but-wrong authentication tokens.
@@ -384,7 +384,7 @@ No production lifecycle code changed in this batch; it closes a direct unit-test
 
 The consolidated Arch Linux validation passed; see Section 13.
 
-**Validation cadence:** after all four batches have been implemented and source-reviewed, run one consolidated validation pass on the target machine: formatting, focused IPC and process integration tests, the proxy lifecycle suite, the full locked test suite, both release builds, and `git diff --check`. Any failure returns to a focused repair batch before another full validation pass.
+**Validation cadence result:** all four batches were source-reviewed and then validated together on the target Arch Linux machine. Any future change to these paths must rerun the focused affected tests and the consolidated suite when its scope warrants it.
 
 ## 13. Phase 3 review and validation record
 
