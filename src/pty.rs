@@ -2128,9 +2128,10 @@ fn proxy(
                 }
             }
 
-            if let Some(client) = master_client.as_ref()
-                && let Err(error) = client.check_deadline(now)
-            {
+            let deadline_failure = master_client
+                .as_ref()
+                .and_then(|client| client.check_deadline(now).err());
+            if let Some(error) = deadline_failure {
                 schedule_master_reconnect(
                     &mut master_client,
                     &mut master_backoff,
@@ -2240,6 +2241,7 @@ fn proxy(
                 nix::poll::PollFlags::empty()
             };
 
+            let mut ipc_failure = None;
             if let Some(client) = master_client.as_mut() {
                 let was_registered = client.state() == ConnectionState::Registered;
                 let mut failure = None;
@@ -2293,13 +2295,17 @@ fn proxy(
                 }
 
                 if let Some(error) = failure {
-                    schedule_master_reconnect(
-                        &mut master_client,
-                        &mut master_backoff,
-                        &mut master_retry_at,
-                        &error,
-                    );
+                    ipc_failure = Some(error);
                 }
+            }
+
+            if let Some(error) = ipc_failure {
+                schedule_master_reconnect(
+                    &mut master_client,
+                    &mut master_backoff,
+                    &mut master_retry_at,
+                    &error,
+                );
             }
 
             for (name, events) in [
