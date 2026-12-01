@@ -368,7 +368,7 @@ impl SessionClient {
                     if self.state == ConnectionState::Registered {
                         return Err(
                             "CVB master IPC received unexpected data after registration"
-                                .into()
+.into()
                         );
                     }
                     self.read_buffer.extend_from_slice(&chunk[..count]);
