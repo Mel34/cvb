@@ -239,9 +239,14 @@ fn real_service_process_can_restart_on_the_same_runtime_directory() {
     let mut stream = service.connect();
     let first = register(&mut stream, 1);
     assert_status(request(&mut stream, PING, 2, &first.token), STATUS_OK);
+
+    // Keep the registered client connected while the service shuts down.
+    // The service must close the old transport before a replacement starts.
+    service.stop();
+    let mut byte = [0u8; 1];
+    assert_eq!(stream.read(&mut byte).unwrap(), 0);
     drop(stream);
 
-    service.stop();
     service.restart();
 
     // A fresh service process must recreate its private socket hierarchy and
