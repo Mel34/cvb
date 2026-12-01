@@ -160,12 +160,6 @@ Phase 2 batch 1 is now pushed:
 - Native service unavailable/reconnecting behaviour; no stale clipboard write is published after reconnect.
 - Preserve all existing session registry, descriptor isolation and Phase 1 lifecycle tests.
 
-- Extend the versioned IPC protocol with clipboard read/write operations, authenticated by the already registered connection's token, UID and PID.
-- Define exact payload limits, bounded concurrent transfers, per-request deadlines, cancellation/disconnect behaviour and response correlation before implementing the wire format.
-- Preserve the existing 64 KiB control-frame bound for ordinary messages. Use a bounded transfer mechanism for clipboard bodies rather than unbounded allocation or an unreviewed global frame-size increase.
-- Extend the nonblocking client transport so clipboard operations cannot block terminal input/output. Preserve partial reads/writes, request IDs, timeouts and reconnect semantics.
-- Keep the Bash descriptor-3 control channel completely separate from master IPC.
-- Make the package build the production service with native Wayland support; remove runtime requirements on `wl-clipboard` only after every read/write/recovery path uses the service.
 
 ### Phase 3 — Shared clipboard arbitration and silent recovery
 
