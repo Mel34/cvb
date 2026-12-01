@@ -1230,8 +1230,9 @@ fn handle_clipboard_write(
         if frame.operation == clipboard_protocol::CLIPBOARD_CANCEL
             && frame.request_id == request_id
         {
-            if authenticate_clipboard_request(registry, connection_id, uid, pid, &frame.payload)
-                .is_err()
+            if frame.payload.len() != TOKEN_SIZE
+                || authenticate_clipboard_request(registry, connection_id, uid, pid, &frame.payload)
+                    .is_err()
             {
                 return send_status(
                     stream,
