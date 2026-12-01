@@ -1,6 +1,6 @@
 use nix::pty::{Winsize, openpty};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
@@ -151,6 +151,7 @@ struct ProxyProcess {
     debug_log: PathBuf,
     output: Vec<u8>,
     sentinel: String,
+    sentinel_sequence: usize,
 }
 
 impl ProxyProcess {
@@ -236,6 +237,7 @@ impl ProxyProcess {
             debug_log,
             output: Vec::new(),
             sentinel: format!("CVB_PROXY_{label}_SENTINEL"),
+            sentinel_sequence: 0,
         };
         proxy.wait_for_output(READY_PROMPT, Duration::from_secs(10));
         proxy
@@ -297,8 +299,13 @@ impl ProxyProcess {
     }
 
     fn send_sentinel(&mut self) {
-        self.send_line("printf '%s\\n' \"$CVB_TEST_SENTINEL\"");
-        self.wait_for_output(&self.sentinel.clone(), Duration::from_secs(5));
+        self.sentinel_sequence += 1;
+        let expected = format!("{}_{}", self.sentinel, self.sentinel_sequence);
+        self.send_line(&format!(
+            "printf '%s_%s\\n' \"$CVB_TEST_SENTINEL\" {}",
+            self.sentinel_sequence, self.sentinel_sequence
+        ));
+        self.wait_for_output(&expected, Duration::from_secs(5));
     }
 
     fn session_ids(&self) -> Vec<u64> {
@@ -366,11 +373,16 @@ fn real_proxy_sessions_survive_peer_exit_and_master_restart_without_losing_the_p
     let root = TestRoot::new();
     let runtime = root.runtime();
     let service_log = root.path().join("service.log");
-    let mut service = ServiceProcess::start(&runtime, &service_log);
 
+    // A CVB proxy must start and keep its shell usable before the optional
+    // master service exists.
     let mut first = ProxyProcess::start(&root, "first");
+    first.send_sentinel();
+
+    let mut service = ServiceProcess::start(&runtime, &service_log);
+    let first_ids = first.wait_for_registration_count(1, Duration::from_secs(40));
+
     let mut second = ProxyProcess::start(&root, "second");
-    let first_ids = first.wait_for_registration_count(1, Duration::from_secs(8));
     let second_ids = second.wait_for_registration_count(1, Duration::from_secs(8));
     let first_id = first_ids[0];
     let second_id = second_ids[0];
