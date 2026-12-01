@@ -1746,6 +1746,107 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_write_cancellation_releases_transfer_and_preserves_clipboard() {
+        let clipboard = Arc::new(TestClipboard::new(None));
+        let server = TestServer::start_with_clipboard(clipboard.clone());
+        let mut stream = UnixStream::connect(&server.path).unwrap();
+        let (_, token) = register_test_client(&mut stream);
+
+        let mut begin = token.to_vec();
+        begin.extend_from_slice(&((clipboard_protocol::MAX_CHUNK_SIZE + 1) as u32).to_be_bytes());
+        write_frame(
+            &mut stream,
+            clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
+            40,
+            &begin,
+        )
+        .unwrap();
+        write_frame(
+            &mut stream,
+            clipboard_protocol::CLIPBOARD_CANCEL,
+            40,
+            &token,
+        )
+        .unwrap();
+
+        let response = read_test_frame(&mut stream);
+        assert_eq!(
+            response.operation,
+            clipboard_protocol::CLIPBOARD_WRITE_BEGIN | RESPONSE_BIT
+        );
+        assert_eq!(
+            u16::from_be_bytes(response.payload[..2].try_into().unwrap()),
+            clipboard_protocol::STATUS_CANCELLED
+        );
+        assert_eq!(*clipboard.bytes.lock().unwrap(), None);
+
+        write_frame(
+            &mut stream,
+            clipboard_protocol::CLIPBOARD_READ,
+            41,
+            &token,
+        )
+        .unwrap();
+        let read_response = read_test_frame(&mut stream);
+        assert_eq!(
+            clipboard_protocol::ReadMetadata::decode(&read_response.payload)
+                .unwrap()
+                .status,
+            clipboard_protocol::STATUS_OK
+        );
+    }
+
+    #[test]
+    fn clipboard_write_rejects_oversized_and_out_of_order_chunks() {
+        let clipboard = Arc::new(TestClipboard::new(None));
+        let server = TestServer::start_with_clipboard(clipboard.clone());
+        let mut stream = UnixStream::connect(&server.path).unwrap();
+        let (_, token) = register_test_client(&mut stream);
+
+        let mut oversized = token.to_vec();
+        oversized.extend_from_slice(
+            &((clipboard_protocol::MAX_TRANSFER_SIZE + 1) as u32).to_be_bytes(),
+        );
+        write_frame(
+            &mut stream,
+            clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
+            50,
+            &oversized,
+        )
+        .unwrap();
+        let response = read_test_frame(&mut stream);
+        assert_eq!(
+            u16::from_be_bytes(response.payload[..2].try_into().unwrap()),
+            clipboard_protocol::STATUS_TOO_LARGE
+        );
+
+        let mut begin = token.to_vec();
+        begin.extend_from_slice(&1u32.to_be_bytes());
+        write_frame(
+            &mut stream,
+            clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
+            51,
+            &begin,
+        )
+        .unwrap();
+        let mut invalid_chunk = 1u32.to_be_bytes().to_vec();
+        invalid_chunk.push(0x7f);
+        write_frame(
+            &mut stream,
+            clipboard_protocol::CLIPBOARD_WRITE_CHUNK,
+            51,
+            &invalid_chunk,
+        )
+        .unwrap();
+        let response = read_test_frame(&mut stream);
+        assert_eq!(
+            u16::from_be_bytes(response.payload[..2].try_into().unwrap()),
+            clipboard_protocol::STATUS_BAD_REQUEST
+        );
+        assert_eq!(*clipboard.bytes.lock().unwrap(), None);
+    }
+
+    #[test]
     fn clipboard_operations_reject_unregistered_and_wrong_token_clients() {
         let server = TestServer::start_with_clipboard(Arc::new(TestClipboard::new(None)));
         let mut unregistered = UnixStream::connect(&server.path).unwrap();
