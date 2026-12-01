@@ -639,6 +639,45 @@ mod tests {
         Ok(())
     }
 
+    fn client_in_state_with_expired_deadline(state: ConnectionState) -> SessionClient {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        SessionClient {
+            stream,
+            state,
+            deadline: Instant::now() - Duration::from_millis(1),
+            request_id: 1,
+            write_buffer: Vec::new(),
+            write_offset: 0,
+            read_buffer: Vec::new(),
+            session_id: None,
+            token: None,
+        }
+    }
+
+    #[test]
+    fn connecting_deadline_expires_without_registering() {
+        let client = client_in_state_with_expired_deadline(ConnectionState::Connecting);
+
+        let mut client = client;
+        let error = client.on_writable(Instant::now()).unwrap_err();
+
+        assert_eq!(error, "CVB master IPC connection timed out");
+        assert_eq!(client.state(), ConnectionState::Connecting);
+        assert_eq!(client.session_id(), None);
+    }
+
+    #[test]
+    fn registration_deadline_expires_without_registering() {
+        let client = client_in_state_with_expired_deadline(ConnectionState::Registering);
+
+        let mut client = client;
+        let error = client.on_readable(Instant::now()).unwrap_err();
+
+        assert_eq!(error, "CVB master IPC registration timed out");
+        assert_eq!(client.state(), ConnectionState::Registering);
+        assert_eq!(client.session_id(), None);
+    }
+
     #[test]
     fn frame_encoding_matches_service_wire_layout() {
         let encoded = encode_frame(REGISTER, 0x0102_0304_0506_0708, &[]).unwrap();

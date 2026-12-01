@@ -2011,6 +2011,19 @@ mod pending_capture_tests {
     }
 }
 
+fn append_master_ipc_poll_fd<'fd>(
+    poll_fds: &mut Vec<nix::poll::PollFd<'fd>>,
+    ipc_fd: Option<(std::os::fd::BorrowedFd<'fd>, bool)>,
+) {
+    if let Some((ipc_fd, wants_write)) = ipc_fd {
+        let mut events = nix::poll::PollFlags::POLLIN;
+        if wants_write {
+            events |= nix::poll::PollFlags::POLLOUT;
+        }
+        poll_fds.push(nix::poll::PollFd::new(ipc_fd, events));
+    }
+}
+
 fn master_ipc_poll_timeout(
     now: Instant,
     client: Option<&SessionClient>,
@@ -2049,9 +2062,48 @@ fn schedule_master_reconnect(
 
 #[cfg(test)]
 mod master_ipc_poll_tests {
-    use super::{master_ipc_poll_timeout, schedule_master_reconnect};
+    use super::{append_master_ipc_poll_fd, master_ipc_poll_timeout, schedule_master_reconnect};
     use crate::client::ipc::{ReconnectBackoff, SessionClient};
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn persistent_hup_is_removed_from_the_next_proxy_poll_set() {
+        let (ipc, peer) = UnixStream::pair().unwrap();
+        drop(peer);
+
+        let mut failed_poll = vec![nix::poll::PollFd::new(
+            ipc.as_fd(),
+            nix::poll::PollFlags::POLLIN,
+        )];
+        assert_eq!(nix::poll::poll(&mut failed_poll, Some(0u16)).unwrap(), 1);
+        assert!(
+            failed_poll[0]
+                .revents()
+                .unwrap()
+                .intersects(nix::poll::PollFlags::POLLHUP),
+            "closed IPC peer must produce persistent HUP readiness"
+        );
+        drop(failed_poll);
+
+        // The production loop drops the failed SessionClient before rebuilding
+        // its poll set. With no client, the failed descriptor must not be added.
+        let (sentinel, _sentinel_peer) = UnixStream::pair().unwrap();
+        let mut next_poll = vec![nix::poll::PollFd::new(
+            sentinel.as_fd(),
+            nix::poll::PollFlags::POLLIN,
+        )];
+        append_master_ipc_poll_fd(&mut next_poll, None);
+        assert_eq!(next_poll.len(), 1, "failed IPC fd remained in poll set");
+
+        let started = Instant::now();
+        assert_eq!(nix::poll::poll(&mut next_poll, Some(25u16)).unwrap(), 0);
+        assert!(
+            started.elapsed() >= Duration::from_millis(20),
+            "next poll returned immediately, suggesting persistent-HUP spin"
+        );
+    }
 
     #[test]
     fn reconnect_deadline_bounds_the_proxy_poll_wait() {
@@ -2190,14 +2242,13 @@ fn proxy(
                 nix::poll::PollFd::new(keyboard_fd, nix::poll::PollFlags::POLLIN),
                 nix::poll::PollFd::new(keybind_fd, nix::poll::PollFlags::POLLIN),
             ];
-            if let Some(client) = master_client.as_ref() {
-                let ipc_fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(client.fd()) };
-                let mut events = nix::poll::PollFlags::POLLIN;
-                if client.wants_write() {
-                    events |= nix::poll::PollFlags::POLLOUT;
-                }
-                poll_fds.push(nix::poll::PollFd::new(ipc_fd, events));
-            }
+            let ipc_fd = master_client.as_ref().map(|client| {
+                (
+                    unsafe { std::os::fd::BorrowedFd::borrow_raw(client.fd()) },
+                    client.wants_write(),
+                )
+            });
+            append_master_ipc_poll_fd(&mut poll_fds, ipc_fd);
 
             let ipc_timeout = master_ipc_poll_timeout(now, master_client.as_ref(), master_retry_at);
             let picker_timeout = patch_state

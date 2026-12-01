@@ -348,6 +348,47 @@ impl ProxyProcess {
         self.wait_for_output(&expected, Duration::from_secs(5));
     }
 
+    fn capture_child_descriptors(&mut self) -> Vec<(u32, String)> {
+        let marker = format!("CVB_BASHPID_{}", self.sentinel_sequence);
+        self.send_line(&format!("printf '%s%s\\n' '{marker}' \"$BASHPID\""));
+        self.wait_for_output(&marker, Duration::from_secs(5));
+
+        let marker_start = self
+            .output
+            .windows(marker.len())
+            .rposition(|window| window == marker.as_bytes())
+            .expect("Bash PID marker was observed");
+        let pid_start = marker_start + marker.len();
+        let pid_end = self.output[pid_start..]
+            .iter()
+            .position(|byte| !byte.is_ascii_digit())
+            .map(|offset| pid_start + offset)
+            .expect("Bash PID output is newline-terminated");
+        let pid: u32 = std::str::from_utf8(&self.output[pid_start..pid_end])
+            .expect("Bash PID is UTF-8")
+            .parse()
+            .expect("Bash PID is numeric");
+
+        let descriptor_dir = PathBuf::from(format!("/proc/{pid}/fd"));
+        fs::read_dir(&descriptor_dir)
+            .unwrap_or_else(|error| {
+                panic!("read Bash descriptor directory {descriptor_dir:?}: {error}")
+            })
+            .map(|entry| {
+                let entry = entry.expect("read Bash descriptor entry");
+                let fd: u32 = entry
+                    .file_name()
+                    .to_str()
+                    .expect("descriptor filename is UTF-8")
+                    .parse()
+                    .expect("descriptor filename is numeric");
+                let target = fs::read_link(entry.path())
+                    .unwrap_or_else(|error| panic!("read Bash fd {fd} symlink: {error}"));
+                (fd, target.to_string_lossy().into_owned())
+            })
+            .collect()
+    }
+
     fn session_ids(&self) -> Vec<u64> {
         fs::read_to_string(&self.debug_log)
             .unwrap_or_default()
@@ -439,6 +480,64 @@ impl Drop for ProxyProcess {
             let _ = self.child.wait();
         }
     }
+}
+
+#[test]
+fn bash_child_inherits_only_standard_streams_and_the_control_channel() {
+    let root = TestRoot::new();
+    let runtime = root.runtime();
+    let service_log = root.path().join("service.log");
+
+    let _service = ServiceProcess::start(&runtime, &service_log);
+    let mut proxy = ProxyProcess::start(&root, "descriptor-inventory");
+    proxy.wait_for_registration_count(1, Duration::from_secs(8));
+
+    // Inspect the actual interactive Bash process after exec, while the CVB
+    // proxy has an active master IPC registration in its separate process.
+    let descriptors = proxy.capture_child_descriptors();
+    let mut descriptors = descriptors;
+    descriptors.sort_by_key(|(fd, _)| *fd);
+
+    let by_number: std::collections::BTreeMap<u32, &str> = descriptors
+        .iter()
+        .map(|(fd, target)| (*fd, target.as_str()))
+        .collect();
+
+    for fd in 0..=2 {
+        let target = by_number
+            .get(&fd)
+            .unwrap_or_else(|| panic!("Bash is missing standard descriptor {fd}: {descriptors:?}"));
+        assert!(
+            target.starts_with("/dev/pts/"),
+            "standard descriptor {fd} must refer to the controlling PTY, got {target:?}"
+        );
+    }
+
+    let control_target = by_number
+        .get(&3)
+        .expect("Bash must inherit CVB control descriptor 3");
+    assert!(
+        control_target.starts_with("socket:["),
+        "descriptor 3 must be the CVB control socket, got {control_target:?}"
+    );
+
+    // Bash opens its own runtime descriptors after exec (for example /dev/ptmx,
+    // /dev/null, and its rcfile). Those are legitimate and version-dependent.
+    // The security boundary here is that the only socket in Bash is the
+    // explicitly installed control channel; the proxy's master IPC socket
+    // must not appear in the shell.
+    let socket_descriptors: Vec<u32> = descriptors
+        .iter()
+        .filter_map(|(fd, target)| target.starts_with("socket:[").then_some(*fd))
+        .collect();
+    assert_eq!(
+        socket_descriptors,
+        vec![3],
+        "Bash must not inherit any socket other than its control channel: {descriptors:?}"
+    );
+
+    proxy.send_sentinel();
+    proxy.exit_normally();
 }
 
 #[test]
