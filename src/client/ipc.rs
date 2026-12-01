@@ -426,8 +426,7 @@ impl SessionClient {
         self.write_offset = 0;
         self.transfer = Some(ClipboardTransfer::Write {
             request_id,
-            deadline: Instant::now()
-                + Duration::from_secs(clipboard_ipc::TRANSFER_TIMEOUT_SECS),
+            deadline: Instant::now() + Duration::from_secs(clipboard_ipc::TRANSFER_TIMEOUT_SECS),
             bytes,
             offset: 0,
             next_index: 0,
