@@ -6,6 +6,7 @@ description = "Capture, View, Bridge — terminal-to-LLM exchange utility"
 license = "GPL-3.0-or-later"
 
 [features]
+default = ["native-clipboard"]
 native-clipboard = [
     "dep:wayland-client",
     "dep:wayland-protocols",
