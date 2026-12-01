@@ -36,6 +36,8 @@ Implemented on `feat/cvb-0.9-native-clipboard-integration`:
 - Service shutdown signals and joins the supervisor; the supervisor shuts down and joins its clipboard owner.
 - The standalone `clipboard_probe` remains available for diagnostics.
 - Added deterministic tests for retry backoff growth, cap and reset, plus supervisor startup/shutdown.
+- Added a deterministic supervisor recovery test: simulate an established clipboard owner disconnecting, verify the supervisor joins the failed owner, retries, starts a replacement owner, and shuts that owner down cleanly. The test uses millisecond retry intervals and does not require a live compositor.
+- Endpoint policy: the single per-user `cvb-service` connects only to the Wayland endpoint selected by its inherited Wayland environment (`Connection::connect_to_env`). It does not scan for or silently choose among arbitrary compositor endpoints. Supporting multiple simultaneous compositor sessions would require an explicit future multi-instance design.
 
 Validated manually on the user's Arch/Wayland system:
 
@@ -61,7 +63,7 @@ Packaging audit:
 
 Still outstanding before Phase 1 can close:
 
-- Exercise compositor disconnect/reconnect while the service remains running, or add an equivalent deterministic lifecycle test.
+- Run the new deterministic disconnect/reconnect test and the complete validation suite on the user's Arch build; then perform the live compositor disconnect/reconnect check if practical.
 - Migrate the legacy CLI clipboard snapshot/publication paths in `src/clipboard.rs` to authenticated service IPC in Phases 2–3. Until then, keep `wl-clipboard` in the user's local Arch package dependencies.
 
 ## Target architecture
