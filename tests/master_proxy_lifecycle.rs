@@ -377,16 +377,25 @@ impl ProxyProcess {
         }
     }
 
-    fn wait_for_disconnect(&self, timeout: Duration) {
+    fn disconnect_count(&self) -> usize {
+        fs::read_to_string(&self.debug_log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains("event=master_ipc_disconnected"))
+            .count()
+    }
+
+    fn wait_for_disconnect(&self, previous_count: usize, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         loop {
-            let log = fs::read_to_string(&self.debug_log).unwrap_or_default();
-            if log.contains("event=master_ipc_disconnected") {
+            let count = self.disconnect_count();
+            if count > previous_count {
                 return;
             }
+            let log = fs::read_to_string(&self.debug_log).unwrap_or_default();
             assert!(
                 Instant::now() < deadline,
-                "CVB did not report master IPC disconnection:\n{log}"
+                "CVB did not report a new master IPC disconnection (previous: {previous_count}, current: {count}):\n{log}"
             );
             thread::sleep(Duration::from_millis(10));
         }
@@ -506,9 +515,10 @@ fn proxy_recovers_after_sigkill_of_master_and_stale_socket_cleanup() {
     let first = proxy.wait_for_registration_count(1, Duration::from_secs(8));
     proxy.send_sentinel();
 
+    let disconnects_before_kill = proxy.disconnect_count();
     service.kill_abruptly();
 
-    proxy.wait_for_disconnect(Duration::from_secs(8));
+    proxy.wait_for_disconnect(disconnects_before_kill, Duration::from_secs(8));
     proxy.send_sentinel();
 
     service.restart_after_crash();
@@ -588,9 +598,10 @@ fn proxy_exits_cleanly_while_master_is_offline() {
 
     proxy.wait_for_registration_count(1, Duration::from_secs(8));
 
+    let disconnects_before_stop = proxy.disconnect_count();
     service.stop();
 
-    proxy.wait_for_disconnect(Duration::from_secs(8));
+    proxy.wait_for_disconnect(disconnects_before_stop, Duration::from_secs(8));
     proxy.send_sentinel();
     proxy.exit_normally();
 
