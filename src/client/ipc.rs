@@ -365,6 +365,11 @@ impl SessionClient {
             match self.stream.read(&mut chunk) {
                 Ok(0) => return Err("CVB master IPC connection closed by service".into()),
                 Ok(count) => {
+                    if self.state == ConnectionState::Registered {
+                        return Err(
+                            "CVB master IPC received unexpected data after registration".into(),
+                        );
+                    }
                     self.read_buffer.extend_from_slice(&chunk[..count]);
                     if self.read_buffer.len() > HEADER_SIZE + MAX_FRAME_SIZE {
                         return Err("CVB master IPC response exceeds 64 KiB".into());
@@ -703,6 +708,35 @@ mod tests {
 
         drop(client);
         server.join().unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn registered_client_rejects_unsolicited_server_data() {
+        let path = socket_path();
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_request(&mut stream);
+            assert_eq!(request.operation, REGISTER);
+            stream
+                .write_all(&registration_frame(request.request_id, 42))
+                .unwrap();
+            thread::sleep(Duration::from_millis(20));
+            stream.write_all(&[0x5a]).unwrap();
+        });
+
+        let mut client = SessionClient::connect_at(&path).unwrap();
+        drive_until_registered(&mut client).unwrap();
+        assert_eq!(client.state(), ConnectionState::Registered);
+
+        server.join().unwrap();
+        assert!(
+            client.on_readable(Instant::now()).is_err(),
+            "unsolicited bytes after registration must invalidate the connection"
+        );
+
+        drop(client);
         fs::remove_file(path).unwrap();
     }
 
