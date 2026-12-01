@@ -1,3 +1,6 @@
+// The shared module also contains service-only supervisor entry points;
+// the diagnostic binary intentionally uses the probe interface instead.
+#[allow(dead_code)]
 #[path = "../wayland_clipboard/mod.rs"]
 mod wayland_clipboard;
 
