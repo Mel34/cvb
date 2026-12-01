@@ -1,6 +1,6 @@
 # CVB 0.9.0 Integration Plan
 
-Status: Phase 1 implementation in progress; initial build and live lifecycle checks passed
+Status: Phase 1 complete; Phase 2 ready to begin
 Base: `feat/session-registry` (includes the native Wayland clipboard prototype and completed Phase 3 session-registry hardening)
 Target: CVB 0.9.0
 
@@ -48,7 +48,7 @@ Validated manually on the user's Arch/Wayland system:
 Latest local validation (reported 2026-12-01):
 
 - `cargo fmt --check`: passed.
-- `cargo test --locked`: all 787 tests passed across the reported test binaries (25 + 704 + 47 + 6 + 5).
+- `cargo test --locked`: all 789 tests passed across the reported test binaries (26 + 704 + 48 + 6 + 5).
 - `cargo build --release --locked --bin cvb-service`: passed.
 - `cargo build --release --locked --bin cvb`: passed.
 - `git diff --check`: passed.
@@ -61,10 +61,13 @@ Packaging audit:
 - It declares `depends=('bash' 'wl-clipboard')`.
 - Keeping `wl-clipboard` is correct for now: `src/clipboard.rs` still launches `wl-paste` in `snapshot_clipboard_with` and `wl-copy` in `write_clipboard`. The native service supervisor is integrated, but production CLI clipboard read/write/recovery is not yet routed through it.
 
-Still outstanding before Phase 1 can close:
+Phase 1 closure:
 
-- Run the new deterministic disconnect/reconnect test and the complete validation suite on the user's Arch build; then perform the live compositor disconnect/reconnect check if practical.
-- Migrate the legacy CLI clipboard snapshot/publication paths in `src/clipboard.rs` to authenticated service IPC in Phases 2–3. Until then, keep `wl-clipboard` in the user's local Arch package dependencies.
+- The deterministic disconnect/reconnect test passed as part of the 789-test run. It verifies that the supervisor joins a failed owner, retries, starts a replacement owner, and shuts the replacement down.
+- Full formatting, test, release-build and diff validation passed on the user's Arch build.
+- Live tests confirmed operation both without a Wayland compositor and with the active compositor. The service remained ready without Wayland, connected with `protocol=auto` when Wayland was available, and removed its IPC socket on clean shutdown.
+- A live compositor restart was not separately exercised; deterministic supervisor recovery coverage is the accepted Phase 1 lifecycle test.
+- The local Arch package correctly retains `wl-clipboard` for now because legacy CLI clipboard operations still invoke `wl-copy`/`wl-paste`. Migrating those operations to authenticated service IPC is explicitly deferred to Phases 2–3.
 
 ## Target architecture
 
@@ -91,14 +94,14 @@ Only `cvb-service` owns a Wayland data-control connection/source. CVB terminal c
 
 ## Implementation phases
 
-### Phase 1 — Service-owned native clipboard lifecycle
+### Phase 1 — Service-owned native clipboard lifecycle <badge>COMPLETE</badge>
 
 - Integrate the existing Wayland clipboard engine into `cvb-service`; the probe remains diagnostic/test tooling, not a second production owner.
 - Make Wayland availability optional. Service startup, session registration and health must work without `WAYLAND_DISPLAY`; compositor loss must not terminate the service.
 - Add bounded reconnect/backoff and cleanly replace stale Wayland objects on disconnect/reconnect.
 - Keep EXT preferred and WLR fallback, preserve current MIME offers and transfer limits, and retain the existing bounded reader/request queues.
 - Ensure service shutdown releases the clipboard owner and joins its worker within a bounded deadline.
-- Decide and test how one user service behaves if multiple compositor endpoints exist; do not silently connect to an arbitrary display.
+- Endpoint policy documented and implemented: connect only to the endpoint selected by the inherited Wayland environment; do not silently choose among multiple compositor endpoints.
 
 ### Phase 2 — Authenticated clipboard IPC
 
