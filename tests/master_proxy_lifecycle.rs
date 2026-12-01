@@ -355,11 +355,16 @@ impl ProxyProcess {
     fn capture_child_descriptors(&mut self) -> Vec<(u32, String)> {
         let marker = format!("CVB_FD_INVENTORY_READY_{}", self.sentinel_sequence);
         self.send_line(&format!(
-            "ls -l /proc/$BASHPID/fd > \"$CVB_FD_INVENTORY_FILE\"; printf '%s\\n' '{marker}'"
+            "for fd in /proc/$BASHPID/fd/*; do printf '%s -> %s\\n' \"\${fd##*/}\" \"$(readlink \"$fd\")\"; done > \"$CVB_FD_INVENTORY_FILE\"; printf '%s\\n' '{marker}'"
         ));
         self.wait_for_output(&marker, Duration::from_secs(5));
         let inventory = fs::read_to_string(&self.descriptor_inventory)
             .expect("read Bash child descriptor inventory");
+        assert!(
+            !inventory.trim().is_empty(),
+            "Bash descriptor inventory was empty; check /proc access and BASHPID, shell output:\n{}",
+            String::from_utf8_lossy(&self.output)
+        );
         inventory
             .lines()
             .filter(|line| line.contains(" -> "))
