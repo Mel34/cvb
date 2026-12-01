@@ -2047,6 +2047,45 @@ fn schedule_master_reconnect(
     );
 }
 
+#[cfg(test)]
+mod master_ipc_poll_tests {
+    use super::{master_ipc_poll_timeout, schedule_master_reconnect};
+    use crate::client::ipc::{ReconnectBackoff, SessionClient};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn reconnect_deadline_bounds_the_proxy_poll_wait() {
+        let now = Instant::now();
+        let retry_at = now + Duration::from_millis(37);
+
+        assert_eq!(master_ipc_poll_timeout(now, None, retry_at), Some(37));
+        assert_eq!(master_ipc_poll_timeout(retry_at, None, retry_at), Some(1));
+    }
+
+    #[test]
+    fn failed_master_connection_schedules_bounded_retry_without_failing_proxy() {
+        let started = Instant::now();
+        let mut client: Option<SessionClient> = None;
+        let mut backoff = ReconnectBackoff::default();
+        let mut retry_at = started;
+
+        schedule_master_reconnect(
+            &mut client,
+            &mut backoff,
+            &mut retry_at,
+            "simulated unavailable service",
+        );
+
+        assert!(client.is_none());
+        assert!(retry_at > started);
+        assert!(retry_at <= started + Duration::from_millis(301));
+        assert_eq!(
+            master_ipc_poll_timeout(started, None, retry_at),
+            Some(retry_at.duration_since(started).as_millis() as u16)
+        );
+    }
+}
+
 fn proxy(
     master: &OwnedFd,
     child: Pid,
