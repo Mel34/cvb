@@ -15,6 +15,7 @@ use nix::sys::termios::{self, SetArg, Termios};
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::{Pid, pipe, read, write};
 
+use crate::client::ipc::{ConnectionState, ReconnectBackoff, SessionClient};
 use crate::control::{ControlChannel, ControlMessage};
 use crate::keybind::{self, KeybindWatcher};
 use crate::keyboard::HotkeyMonitor;
@@ -2010,6 +2011,42 @@ mod pending_capture_tests {
     }
 }
 
+fn master_ipc_poll_timeout(
+    now: Instant,
+    client: Option<&SessionClient>,
+    retry_at: Instant,
+) -> Option<u16> {
+    let deadline = match client {
+        Some(client) if client.state() != ConnectionState::Registered => client.deadline(),
+        Some(_) => return None,
+        None => retry_at,
+    };
+
+    let remaining = deadline.saturating_duration_since(now);
+    Some(remaining.as_millis().clamp(1, u16::MAX as u128) as u16)
+}
+
+fn schedule_master_reconnect(
+    client: &mut Option<SessionClient>,
+    backoff: &mut ReconnectBackoff,
+    retry_at: &mut Instant,
+    reason: &str,
+) {
+    let was_registered = client
+        .as_ref()
+        .is_some_and(|client| client.state() == ConnectionState::Registered);
+    *client = None;
+    let delay = backoff.next_delay();
+    *retry_at = Instant::now() + delay;
+    debug_log(
+        "master_ipc_disconnected",
+        &format!(
+            "registered={was_registered} retry_ms={} reason={reason}",
+            delay.as_millis()
+        ),
+    );
+}
+
 fn proxy(
     master: &OwnedFd,
     child: Pid,
@@ -2051,6 +2088,11 @@ fn proxy(
     let mut focus = crate::focus::FocusRegistry::new();
     let mut focus_reports = crate::focus::ReportParser::default();
     let mut focus_mode = crate::focus::ModeWatcher::default();
+    // The master is optional. This state exists only in the post-fork parent
+    // proxy; dropping it closes the socket and lets the service revoke the session.
+    let mut master_client: Option<SessionClient> = None;
+    let mut master_backoff = ReconnectBackoff::default();
+    let mut master_retry_at = Instant::now();
     if focus.is_some() {
         let mut out = stdout.lock();
         out.write_all(crate::focus::ENABLE)
@@ -2068,10 +2110,39 @@ fn proxy(
 
     let proxy_result = (|| -> Result<(), String> {
         loop {
+            let now = Instant::now();
+            if master_client.is_none() && now >= master_retry_at {
+                match SessionClient::connect() {
+                    Ok(client) => {
+                        debug_log("master_ipc_connecting", "nonblocking registration started");
+                        master_client = Some(client);
+                    }
+                    Err(error) => {
+                        schedule_master_reconnect(
+                            &mut master_client,
+                            &mut master_backoff,
+                            &mut master_retry_at,
+                            &error,
+                        );
+                    }
+                }
+            }
+
+            if let Some(client) = master_client.as_ref()
+                && let Err(error) = client.check_deadline(now)
+            {
+                schedule_master_reconnect(
+                    &mut master_client,
+                    &mut master_backoff,
+                    &mut master_retry_at,
+                    &error,
+                );
+            }
+
             let keyboard_fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(keyboard.fd()) };
             let keybind_fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(keybind_watcher.fd()) };
 
-            let mut poll_fds = [
+            let mut poll_fds = vec![
                 nix::poll::PollFd::new(stdin.as_fd(), nix::poll::PollFlags::POLLIN),
                 nix::poll::PollFd::new(master.as_fd(), nix::poll::PollFlags::POLLIN),
                 nix::poll::PollFd::new(signal_read.as_fd(), nix::poll::PollFlags::POLLIN),
@@ -2079,8 +2150,16 @@ fn proxy(
                 nix::poll::PollFd::new(keyboard_fd, nix::poll::PollFlags::POLLIN),
                 nix::poll::PollFd::new(keybind_fd, nix::poll::PollFlags::POLLIN),
             ];
+            if let Some(client) = master_client.as_ref() {
+                let ipc_fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(client.fd()) };
+                let mut events = nix::poll::PollFlags::POLLIN;
+                if client.wants_write() {
+                    events |= nix::poll::PollFlags::POLLOUT;
+                }
+                poll_fds.push(nix::poll::PollFd::new(ipc_fd, events));
+            }
 
-            let now = Instant::now();
+            let ipc_timeout = master_ipc_poll_timeout(now, master_client.as_ref(), master_retry_at);
             let picker_timeout = patch_state
                 .picker
                 .as_ref()
@@ -2091,6 +2170,7 @@ fn proxy(
                 report_paste.poll_timeout_ms(now),
                 picker_timeout,
                 focus_timeout,
+                ipc_timeout,
             ]
             .into_iter()
             .flatten()
@@ -2152,6 +2232,75 @@ fn proxy(
             let keybind_events = poll_fds[5]
                 .revents()
                 .unwrap_or(nix::poll::PollFlags::empty());
+            let ipc_events = if master_client.is_some() {
+                poll_fds[6]
+                    .revents()
+                    .unwrap_or(nix::poll::PollFlags::empty())
+            } else {
+                nix::poll::PollFlags::empty()
+            };
+
+            if let Some(client) = master_client.as_mut() {
+                let was_registered = client.state() == ConnectionState::Registered;
+                let mut failure = None;
+
+                if ipc_events.contains(nix::poll::PollFlags::POLLNVAL) {
+                    failure = Some("master IPC descriptor became invalid (POLLNVAL)".to_string());
+                } else {
+                    if ipc_events.intersects(
+                        nix::poll::PollFlags::POLLOUT
+                            | nix::poll::PollFlags::POLLERR
+                            | nix::poll::PollFlags::POLLHUP,
+                    ) && (client.wants_write() || client.state() == ConnectionState::Connecting)
+                    {
+                        if let Err(error) = client.on_writable(Instant::now()) {
+                            failure = Some(error);
+                        }
+                    }
+
+                    if failure.is_none()
+                        && ipc_events.contains(nix::poll::PollFlags::POLLIN)
+                    {
+                        if let Err(error) = client.on_readable(Instant::now()) {
+                            failure = Some(error);
+                        }
+                    }
+
+                    if failure.is_none()
+                        && ipc_events.intersects(
+                            nix::poll::PollFlags::POLLERR | nix::poll::PollFlags::POLLHUP,
+                        )
+                    {
+                        failure = Some(format!("master IPC socket closed: {ipc_events:?}"));
+                    }
+
+                    if failure.is_none()
+                        && let Err(error) = client.check_deadline(Instant::now())
+                    {
+                        failure = Some(error);
+                    }
+                }
+
+                if failure.is_none()
+                    && !was_registered
+                    && client.state() == ConnectionState::Registered
+                {
+                    master_backoff.reset();
+                    debug_log(
+                        "master_ipc_registered",
+                        &format!("session_id={:?}", client.session_id()),
+                    );
+                }
+
+                if let Some(error) = failure {
+                    schedule_master_reconnect(
+                        &mut master_client,
+                        &mut master_backoff,
+                        &mut master_retry_at,
+                        &error,
+                    );
+                }
+            }
 
             for (name, events) in [
                 ("stdin", stdin_events),
@@ -2663,6 +2812,10 @@ fn proxy(
         }
         Ok(())
     })();
+
+    // Socket closure is authoritative for session revocation. Never delay
+    // terminal restoration or child reaping to send a best-effort UNREGISTER.
+    drop(master_client.take());
 
     if focus.is_some() {
         let mut out = stdout.lock();
