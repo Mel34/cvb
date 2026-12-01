@@ -1100,7 +1100,7 @@ fn handle_clipboard_read(
             status: clipboard_protocol::STATUS_BUSY,
             length: None,
         };
-        return write_frame_until(
+        return write_frame(
             stream,
             clipboard_protocol::CLIPBOARD_READ | RESPONSE_BIT,
             request_id,
@@ -1116,7 +1116,7 @@ fn handle_clipboard_read(
                 status: clipboard_protocol::STATUS_UNAVAILABLE,
                 length: None,
             };
-            return write_frame(
+            return write_frame_until(
                 stream,
                 clipboard_protocol::CLIPBOARD_READ | RESPONSE_BIT,
                 request_id,
