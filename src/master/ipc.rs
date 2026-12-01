@@ -1072,7 +1072,21 @@ fn handle_clipboard_read(
     stream: &mut UnixStream,
     request_id: u64,
     clipboard: &dyn ClipboardOperations,
+    active_transfers: Arc<AtomicUsize>,
 ) -> Result<(), String> {
+    if !reserve_transfer(&active_transfers) {
+        let metadata = clipboard_protocol::ReadMetadata {
+            status: clipboard_protocol::STATUS_BUSY,
+            length: None,
+        };
+        return write_frame(
+            stream,
+            clipboard_protocol::CLIPBOARD_READ | RESPONSE_BIT,
+            request_id,
+            &metadata.encode()?,
+        );
+    }
+    let _permit = TransferPermit(active_transfers);
     let bytes = match clipboard.read_text() {
         Ok(bytes) => bytes,
         Err(_) => {
@@ -1372,7 +1386,12 @@ fn handle_client(
                         send_status(&mut stream, operation, frame.request_id, STATUS_BAD_REQUEST)?;
                         continue;
                     }
-                    handle_clipboard_read(&mut stream, frame.request_id, clipboard.as_ref())?;
+                    handle_clipboard_read(
+                        &mut stream,
+                        frame.request_id,
+                        clipboard.as_ref(),
+                        Arc::clone(&active_transfers),
+                    )?;
                 }
                 operation if operation == clipboard_protocol::CLIPBOARD_WRITE_BEGIN => {
                     if frame.request_id == 0 {
