@@ -787,6 +787,28 @@ mod tests {
     }
 
     #[test]
+    fn master_socket_descriptor_is_close_on_exec() {
+        let path = socket_path();
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+        });
+
+        let client = SessionClient::connect_at(&path).unwrap();
+        let flags = unsafe { libc::fcntl(client.fd(), libc::F_GETFD) };
+        assert!(flags >= 0);
+        assert_ne!(
+            flags & libc::FD_CLOEXEC,
+            0,
+            "master IPC descriptor must not leak through exec"
+        );
+
+        drop(client);
+        server.join().unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn nonblocking_connect_reports_unavailable_service() {
         let path = socket_path();
         match SessionClient::connect_at(&path) {
