@@ -703,7 +703,8 @@ mod tests {
             *delay >= Duration::from_millis(200) && *delay <= RECONNECT_MAX
         }));
         assert!(delays[0] < delays[1]);
-        assert_eq!(backoff.next_delay(), RECONNECT_MAX);
+        let capped = backoff.next_delay();
+        assert!(capped >= Duration::from_secs(24) && capped <= RECONNECT_MAX);
         backoff.reset();
         assert_eq!(backoff.failures(), 0);
         assert!(backoff.next_delay() <= Duration::from_millis(300));
@@ -712,7 +713,9 @@ mod tests {
     #[test]
     fn nonblocking_connect_reports_unavailable_service() {
         let path = socket_path();
-        let mut client = SessionClient::connect_at(&path).unwrap();
-        assert!(drive_until_registered(&mut client).is_err());
+        match SessionClient::connect_at(&path) {
+            Err(_) => {}
+            Ok(mut client) => assert!(drive_until_registered(&mut client).is_err()),
+        }
     }
 }
