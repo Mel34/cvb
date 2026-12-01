@@ -374,7 +374,7 @@ impl SessionClient {
         self.state == ConnectionState::Connecting
             || self.write_offset < self.write_buffer.len()
             || matches!(
-                self.transfer,
+                self.transfer.as_ref(),
                 Some(ClipboardTransfer::Write {
                     phase: WritePhase::SendingChunks,
                     ..
@@ -624,7 +624,15 @@ impl SessionClient {
 
     /// Absolute deadline for the current connect or registration stage.
     pub(crate) fn deadline(&self) -> Instant {
-        self.deadline
+        match self.transfer.as_ref() {
+            Some(ClipboardTransfer::Read { deadline, .. })
+            | Some(ClipboardTransfer::Write { deadline, .. }) => *deadline,
+            None => self.deadline,
+        }
+    }
+
+    pub(crate) fn has_clipboard_transfer(&self) -> bool {
+        self.transfer.is_some()
     }
 
     /// Expire the current attempt. The caller should drop this client and retry.
@@ -956,6 +964,8 @@ mod tests {
             read_buffer: Vec::new(),
             session_id: None,
             token: None,
+            transfer: None,
+            clipboard_result: None,
         }
     }
 
