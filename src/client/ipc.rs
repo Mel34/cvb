@@ -366,7 +366,9 @@ impl SessionClient {
                 Ok(0) => return Err("CVB master IPC connection closed by service".into()),
                 Ok(count) => {
                     if self.state == ConnectionState::Registered {
-                        return Err("CVB master IPC received unexpected data after registration".into());
+                        return Err(
+                            "CVB master IPC received unexpected data after registration".into(),
+                        );
                     }
                     self.read_buffer.extend_from_slice(&chunk[..count]);
                     if self.read_buffer.len() > HEADER_SIZE + MAX_FRAME_SIZE {
@@ -717,7 +719,9 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let request = read_request(&mut stream);
             assert_eq!(request.operation, REGISTER);
-            stream.write_all(&registration_frame(request.request_id, 42)).unwrap();
+            stream
+                .write_all(&registration_frame(request.request_id, 42))
+                .unwrap();
             thread::sleep(Duration::from_millis(20));
             stream.write_all(&[0x5a]).unwrap();
         });
