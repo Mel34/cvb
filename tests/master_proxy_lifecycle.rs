@@ -471,6 +471,46 @@ impl Drop for ProxyProcess {
 }
 
 #[test]
+fn bash_child_inherits_only_standard_streams_and_the_control_channel() {
+    let root = TestRoot::new();
+    let runtime = root.runtime();
+    let service_log = root.path().join("service.log");
+
+    let _service = ServiceProcess::start(&runtime, &service_log);
+    let mut proxy = ProxyProcess::start(&root, "descriptor-inventory");
+    proxy.wait_for_registration_count(1, Duration::from_secs(8));
+
+    // Inspect the actual interactive Bash process after exec, while the CVB
+    // proxy has an active master IPC registration in its separate process.
+    let descriptors = proxy.capture_child_descriptors();
+    let mut descriptors = descriptors;
+    descriptors.sort_by_key(|(fd, _)| *fd);
+
+    let numbers: Vec<u32> = descriptors.iter().map(|(fd, _)| *fd).collect();
+    assert_eq!(
+        numbers,
+        vec![0, 1, 2, 3],
+        "Bash must inherit only its PTY standard streams and the CVB control channel; got {descriptors:?}"
+    );
+
+    for (fd, target) in &descriptors[..3] {
+        assert!(
+            target.starts_with("/dev/pts/"),
+            "standard descriptor {fd} must refer to the controlling PTY, got {target:?}"
+        );
+    }
+
+    assert!(
+        descriptors[3].1.starts_with("socket:["),
+        "descriptor 3 must be the CVB control socket, got {:?}",
+        descriptors[3].1
+    );
+
+    proxy.send_sentinel();
+    proxy.exit_normally();
+}
+
+#[test]
 fn real_proxy_sessions_survive_peer_exit_and_master_restart_without_losing_the_pty() {
     let root = TestRoot::new();
     let runtime = root.runtime();
