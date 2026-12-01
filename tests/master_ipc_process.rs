@@ -366,14 +366,22 @@ fn unsupported_operations_and_bad_requests_do_not_poison_sessions() {
         STATUS_UNSUPPORTED,
     );
 
+    // The configured maximum is inclusive: a full 64 KiB payload is valid,
+    // while the oversized-header case is rejected before its body is read.
+    let maximum_payload = vec![0xa5; MAX_FRAME_SIZE];
+    assert_status(
+        request(&mut registered, 0x7fff, 3, &maximum_payload),
+        STATUS_UNSUPPORTED,
+    );
+
     // REGISTER with a payload is a recoverable bad request. It must not
     // replace or revoke the already-issued token.
     assert_status(
-        request(&mut registered, REGISTER, 3, &[0xaa]),
+        request(&mut registered, REGISTER, 4, &[0xaa]),
         STATUS_BAD_REQUEST,
     );
     assert_status(
-        request(&mut registered, PING, 4, &registration.token),
+        request(&mut registered, PING, 5, &registration.token),
         STATUS_OK,
     );
 
