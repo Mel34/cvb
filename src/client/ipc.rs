@@ -178,6 +178,33 @@ fn status_error(status: Status, operation: &str) -> String {
     }
 }
 
+/// Write as much as the nonblocking socket currently accepts, preserving the
+/// caller's offset when the descriptor would block.
+fn write_pending<W: Write>(
+    writer: &mut W,
+    buffer: &[u8],
+    offset: &mut usize,
+) -> io::Result<bool> {
+    if *offset > buffer.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CVB master IPC write offset exceeds buffer length",
+        ));
+    }
+
+    while *offset < buffer.len() {
+        match writer.write(&buffer[*offset..]) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "write returned zero bytes")),
+            Ok(count) => *offset += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
+
+    Ok(true)
+}
+
 /// An authenticated connection to cvb-service, advanced only by the owning
 /// proxy's readiness loop. The socket and token must never be passed to Bash.
 pub(crate) struct SessionClient {
@@ -395,19 +422,17 @@ impl SessionClient {
     }
 
     fn flush_write(&mut self) -> Result<(), String> {
-        while self.write_offset < self.write_buffer.len() {
-            match self.stream.write(&self.write_buffer[self.write_offset..]) {
-                Ok(0) => return Err("CVB master IPC write returned zero bytes".into()),
-                Ok(count) => self.write_offset += count,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-                Err(error) => {
-                    return Err(format!("CVB master IPC request write failed: {error}"));
-                }
-            }
+        let complete = write_pending(
+            &mut self.stream,
+            &self.write_buffer,
+            &mut self.write_offset,
+        )
+        .map_err(|error| format!("CVB master IPC request write failed: {error}"))?;
+
+        if complete {
+            self.write_buffer.clear();
+            self.write_offset = 0;
         }
-        self.write_buffer.clear();
-        self.write_offset = 0;
         Ok(())
     }
 
@@ -708,6 +733,43 @@ mod tests {
         backoff.reset();
         assert_eq!(backoff.failures(), 0);
         assert!(backoff.next_delay() <= Duration::from_millis(300));
+    }
+
+    #[test]
+    fn nonblocking_writer_preserves_offset_across_partial_write_and_would_block() {
+        struct ScriptedWriter {
+            output: Vec<u8>,
+            block_once: bool,
+        }
+
+        impl Write for ScriptedWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.block_once {
+                    self.block_once = false;
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                let count = bytes.len().min(3);
+                self.output.extend_from_slice(&bytes[..count]);
+                Ok(count)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let expected = b"fragmented request frame";
+        let mut writer = ScriptedWriter {
+            output: Vec::new(),
+            block_once: true,
+        };
+        let mut offset = 0;
+
+        assert!(!write_pending(&mut writer, expected, &mut offset).unwrap());
+        assert_eq!(offset, 0);
+        assert!(write_pending(&mut writer, expected, &mut offset).unwrap());
+        assert_eq!(offset, expected.len());
+        assert_eq!(writer.output, expected);
     }
 
     #[test]
