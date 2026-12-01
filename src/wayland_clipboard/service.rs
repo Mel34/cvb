@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
@@ -779,6 +779,7 @@ enum SupervisorRequest {
 pub(super) struct Supervisor {
     shutdown: Arc<AtomicBool>,
     sender: SyncSender<SupervisorRequest>,
+    ready: Arc<Mutex<bool>>,
     thread: Option<JoinHandle<Result<(), String>>>,
 }
 
@@ -787,24 +788,32 @@ impl Supervisor {
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
         let (sender, receiver) = mpsc::sync_channel(TRANSFER_QUEUE_CAPACITY);
+        let ready = Arc::new(Mutex::new(false));
+        let thread_ready = Arc::clone(&ready);
         let thread = thread::Builder::new()
             .name("cvb-wayland-supervisor".into())
-            .spawn(move || run_managed(thread_shutdown, receiver))
+            .spawn(move || run_managed(thread_shutdown, receiver, thread_ready))
             .map_err(|error| format!("clipboard supervisor startup failed: {error}"))?;
 
         Ok(Self {
             shutdown,
             sender,
+            ready,
             thread: Some(thread),
         })
     }
 
     pub(super) fn read_text(&self) -> Result<Option<Vec<u8>>, String> {
         let (reply, response) = mpsc::sync_channel(1);
+        let ready = self.ready.lock().map_err(|_| "clipboard readiness lock poisoned".to_string())?;
+        if !*ready {
+            return Err("clipboard owner is unavailable".into());
+        }
         self.sender.try_send(SupervisorRequest::ReadText(reply)).map_err(|error| match error {
             mpsc::TrySendError::Full(_) => "clipboard service busy".to_string(),
             mpsc::TrySendError::Disconnected(_) => "clipboard supervisor is stopping".to_string(),
         })?;
+        drop(ready);
         response.recv_timeout(Duration::from_secs(TRANSFER_TIMEOUT_SECS))
             .map_err(|error| format!("clipboard read request timed out: {error}"))?
     }
@@ -814,10 +823,15 @@ impl Supervisor {
             return Err("clipboard transfer exceeds maximum size".into());
         }
         let (reply, response) = mpsc::sync_channel(1);
+        let ready = self.ready.lock().map_err(|_| "clipboard readiness lock poisoned".to_string())?;
+        if !*ready {
+            return Err("clipboard owner is unavailable".into());
+        }
         self.sender.try_send(SupervisorRequest::WriteText(bytes, reply)).map_err(|error| match error {
             mpsc::TrySendError::Full(_) => "clipboard service busy".to_string(),
             mpsc::TrySendError::Disconnected(_) => "clipboard supervisor is stopping".to_string(),
         })?;
+        drop(ready);
         response.recv_timeout(Duration::from_secs(TRANSFER_TIMEOUT_SECS))
             .map_err(|error| format!("clipboard write request timed out: {error}"))?
     }
@@ -917,10 +931,12 @@ impl ManagedClipboard for Service {
 fn run_managed(
     shutdown: Arc<AtomicBool>,
     requests: Receiver<SupervisorRequest>,
+    ready: Arc<Mutex<bool>>,
 ) -> Result<(), String> {
     run_managed_with(
         shutdown,
         requests,
+        ready,
         || Service::start(Preference::Auto),
         MIN_RETRY,
         MAX_RETRY,
@@ -931,6 +947,7 @@ fn run_managed(
 fn run_managed_with<S, F>(
     shutdown: Arc<AtomicBool>,
     requests: Receiver<SupervisorRequest>,
+    ready: Arc<Mutex<bool>>,
     mut start: F,
     minimum_retry: Duration,
     maximum_retry: Duration,
@@ -945,6 +962,7 @@ where
     while !shutdown.load(Ordering::Acquire) {
         match start() {
             Ok(mut service) => {
+                *ready.lock().map_err(|_| "clipboard readiness lock poisoned".to_string())? = true;
                 eprintln!("CVB_SERVICE event=clipboard_ready protocol=auto");
                 retry.reset();
 
@@ -965,6 +983,7 @@ where
                     }
                 }
 
+                *ready.lock().map_err(|_| "clipboard readiness lock poisoned".to_string())? = false;
                 if shutdown.load(Ordering::Acquire) {
                     if let Err(error) = service.shutdown() {
                         // A compositor may disappear at the same moment as
@@ -980,6 +999,18 @@ where
                     eprintln!("CVB_SERVICE event=clipboard_disconnected error={error}");
                 } else {
                     eprintln!("CVB_SERVICE event=clipboard_stopped reason=owner_exited");
+                }
+                // Requests admitted just before readiness was revoked must
+                // fail here, never survive a compositor reconnect.
+                while let Ok(request) = requests.try_recv() {
+                    match request {
+                        SupervisorRequest::ReadText(reply) => {
+                            let _ = reply.send(Err("clipboard owner disconnected".into()));
+                        }
+                        SupervisorRequest::WriteText(_, reply) => {
+                            let _ = reply.send(Err("clipboard owner disconnected".into()));
+                        }
+                    }
                 }
             }
             Err(error) => {
@@ -1158,9 +1189,11 @@ mod tests {
         let service_shutdowns = Arc::clone(&shutdowns);
 
         let (_request_sender, request_receiver) = mpsc::sync_channel(1);
+        let ready = Arc::new(Mutex::new(false));
         run_managed_with(
             Arc::clone(&shutdown),
             request_receiver,
+            ready,
             move || {
                 let attempt = start_attempts.fetch_add(1, Ordering::AcqRel);
                 if attempt == 0 {
