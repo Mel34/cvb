@@ -72,8 +72,10 @@ pub(super) trait ClipboardOperations: Send + Sync {
     fn write_text(&self, bytes: Vec<u8>) -> Result<(), String>;
 }
 
+#[cfg(test)]
 struct UnavailableClipboard;
 
+#[cfg(test)]
 impl ClipboardOperations for UnavailableClipboard {
     fn read_text(&self) -> Result<Option<Vec<u8>>, String> {
         Err("clipboard owner is unavailable".into())
@@ -588,6 +590,7 @@ fn run_listener(
     )
 }
 
+#[cfg(test)]
 fn run_listener_with_registry(
     listener: UnixListener,
     shutdown: Arc<AtomicBool>,
