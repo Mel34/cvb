@@ -728,6 +728,39 @@ mod tests {
     }
 
     #[test]
+    fn registration_rejects_mismatched_operation_request_id_status_and_length() {
+        for corruption in 0..4 {
+            let path = socket_path();
+            let listener = UnixListener::bind(&path).unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                assert_eq!(request.operation, REGISTER);
+
+                let mut response = registration_frame(request.request_id, 42);
+                match corruption {
+                    0 => response[6..8].copy_from_slice(&(PING | RESPONSE_BIT).to_be_bytes()),
+                    1 => response[8..16].copy_from_slice(&u64::MAX.to_be_bytes()),
+                    2 => response[HEADER_SIZE..HEADER_SIZE + 2]
+                        .copy_from_slice(&STATUS_INVALID_TOKEN.to_be_bytes()),
+                    3 => response[16..20].copy_from_slice(&43u32.to_be_bytes()),
+                    _ => unreachable!(),
+                }
+                stream.write_all(&response).unwrap();
+            });
+
+            let mut client = SessionClient::connect_at(&path).unwrap();
+            assert!(
+                drive_until_registered(&mut client).is_err(),
+                "corrupted registration response {corruption} must be rejected"
+            );
+            assert_ne!(client.state(), ConnectionState::Registered);
+            server.join().unwrap();
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
     fn reconnect_backoff_is_capped_jittered_and_resettable() {
         let mut backoff = ReconnectBackoff::default();
         let mut delays = Vec::new();
