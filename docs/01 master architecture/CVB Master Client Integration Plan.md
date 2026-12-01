@@ -1,0 +1,247 @@
+# CVB Master Client Integration Plan
+
+Status: planned
+Branch context: `feat/session-registry`
+Scope: connect the existing CVB terminal proxy to the implemented master session registry.
+
+## 1. Purpose
+
+The master service now has a versioned Unix-socket IPC endpoint and a session registry. The next step is to make each ordinary CVB terminal session register with that service.
+
+This phase establishes authenticated session identity and connection lifecycle only. It does not move capture, clipboard, focus, transcript, or command execution responsibilities into the master.
+
+The existing terminal workflow must remain usable when the service is absent or temporarily unavailable.
+
+## 2. Current implementation baseline
+
+The implementation has been inspected at the `feat/session-registry` branch head when this plan was written.
+
+Existing service-side pieces:
+
+- `cvb-service` is a separate binary.
+- A systemd user unit is provided at `systemd/cvb.service`.
+- The service listens at `$XDG_RUNTIME_DIR/cvb/service/cvb.sock`.
+- The service creates and verifies private runtime directories (0700) and protects socket ownership.
+- IPC protocol v1 uses a 20-byte binary header: magic `CVBI`, version, operation, request ID, and payload length, all multibyte header fields big-endian.
+- Maximum IPC payload is 64 KiB.
+- Operations currently implemented are REGISTER, UNREGISTER, and PING.
+- REGISTER returns a status, protocol version, 64-bit session ID, and 32-byte random authentication token.
+- PING and UNREGISTER authenticate the connection using the token plus the peer UID and PID obtained by the service.
+- The server uses `SO_PEERCRED` and `SO_PEERPIDFD`. The latter requires Linux 6.5 or newer; the current server rejects connections if a kernel-bound peer pidfd cannot be obtained.
+- A connection-scoped revocation guard removes its session when the client connection handler exits, including unwinding through a panic.
+- The service currently handles registration and authentication only. It does not yet maintain focus, clipboard, capture, transcript, or heartbeat-expiry state.
+
+Existing client-side pieces:
+
+- `src/pty.rs::run_pty()` creates the PTY and forks the shell.
+- The parent branch owns the terminal proxy and its poll loop.
+- The child branch execs Bash.
+- The existing Bash control channel is a separate socketpair installed as descriptor 3 and exposed through `CVB_CONTROL_FD`.
+- The proxy already polls that control descriptor alongside stdin, PTY output, signals, keyboard input, and keybind changes.
+
+The master connection must remain separate from the Bash control channel.
+
+## 3. Target architecture
+
+One CVB terminal proxy process corresponds to one master session.
+
+```text
+Terminal emulator
+      |
+      v
+CVB parent proxy  <---- Unix socket ---->  cvb-service
+      |
+      +---- PTY master
+      |
+      +---- Bash child
+                 |
+                 +---- existing descriptor-3 control socket
+```
+
+The parent proxy is the registering peer. The Bash child must not inherit the master socket or session token.
+
+The master session represents the lifetime of the proxy connection. When the connection closes, the server revokes the registration. No separate server-side timeout is needed to detect ordinary process exit because the kernel-bound peer pidfd and socket lifecycle provide that signal.
+
+## 4. Design decisions
+
+### 4.1 Integration seam
+
+Implement the client transport in a dedicated module, proposed path `src/client/ipc.rs` (or the repository's established client-module location if inspection during implementation shows a better fit).
+
+Integrate it in the parent branch of `src/pty.rs::run_pty()`, after the fork. Do not establish the master connection before `forkpty()`: doing so risks inheriting the connected descriptor into the Bash child and makes the service observe the wrong process lifecycle.
+
+The child branch must never receive the master connection, session ID, or token.
+
+### 4.2 Protocol ownership
+
+The client must implement the protocol that exists in `src/master/ipc.rs`. Do not implement the older JSON/hello protocol described in the historical Master Protocol drafts as part of this integration.
+
+Keep the protocol definition and wire encoding compatible with the service's existing constants and tests:
+
+- Magic: `CVBI`
+- Version: 1
+- Header size: 20 bytes
+- Maximum payload: 64 KiB
+- Operations: REGISTER (1), UNREGISTER (2), PING (3)
+- Response operation: request operation ORed with `0x8000`
+- Status values: OK, BAD_REQUEST, NOT_REGISTERED, INVALID_TOKEN, UNSUPPORTED
+
+Use bounded frame parsing and exact request-ID matching. Reject malformed headers, unsupported versions, oversized payloads, truncated frames, unexpected response operations, and mismatched request IDs. Handle partial reads/writes and interrupted system calls correctly.
+
+The 32-byte token is secret session material. Keep it in process memory only, never log it, never pass it through environment variables, and do not write it to disk.
+
+### 4.3 Session lifecycle
+
+On successful connection:
+
+1. Connect to the service socket.
+2. Send REGISTER with an empty payload.
+3. Validate the response operation, request ID, status, protocol version, exact response length, and nonzero/valid session identity as appropriate.
+4. Retain the session ID and token in the parent proxy's client state.
+5. Treat the connection as registered only after all response checks pass.
+
+For an authenticated PING, send the token as the payload and validate the matching response. UNREGISTER is a best-effort graceful close; socket close remains the authoritative cleanup path.
+
+Do not assume that a successful local write means the service accepted a request. Only a validated response confirms it.
+
+### 4.4 Poll-loop integration
+
+Integrate the master descriptor into the existing parent proxy poll loop. Do not create a second terminal-reading loop or block the proxy waiting synchronously for service responses.
+
+The poll loop must:
+- Notice readable responses and validate them.
+- Notice EOF, HUP, and socket errors.
+- Keep terminal stdin and PTY processing responsive if the service stalls.
+- Avoid spinning on a permanently readable failed descriptor.
+- Bound any connect, registration, write, and response wait so service failure cannot freeze the terminal.
+
+Keep the current terminal control socket (descriptor 3) and its message format unchanged.
+
+### 4.5 Availability and reconnect policy
+
+The master is initially an optional coordination service, not a prerequisite for ordinary CVB shell operation.
+
+- If the service is not running, CVB starts and operates normally in standalone mode.
+- Emit a concise diagnostic through the existing logging/diagnostic path; do not flood the terminal.
+- Retry connection with bounded backoff while the terminal session remains alive.
+- After reconnect, REGISTER a new session. Do not reuse an old session ID or token.
+- A service restart invalidates the old connection and registration. Treat the new connection as a new registration.
+- A failed registration must not leave the client in a partially registered state.
+- Do not queue capture, clipboard, or other future master operations in this phase.
+
+The initial retry policy should use capped exponential backoff with jitter. Exact values should be constants with unit tests; tune them during implementation rather than making the terminal proxy wait on an arbitrary long timeout.
+
+PING is available in protocol v1. Use it only as a bounded connection/authentication check or diagnostic heartbeat if it adds value. Do not mistake PING for a server-enforced lease: the current registry does not expire sessions based on missed PINGs. Process death is detected through the connection and pidfd lifecycle.
+
+### 4.6 Shutdown
+
+On normal proxy shutdown, attempt authenticated UNREGISTER with a short deadline, then close the socket regardless of the outcome.
+
+On abnormal termination, rely on socket closure and the service's peer-pidfd monitoring to revoke the session.
+
+Cleanup must not delay terminal restoration or child reaping indefinitely. Preserve the current terminal-mode restoration and PTY child lifecycle guarantees.
+
+## 5. Explicit non-goals
+
+This integration must not:
+
+- Change clipboard capture, ownership, publication, or paste behavior.
+- Change the Bash descriptor-3 control protocol.
+- Move the PTY capture engine into the service.
+- Add focus reporting or focus arbitration.
+- Add capture requests, transcript transfer, browser APIs, or persistent transcript storage.
+- Make ordinary CVB startup fail because the master is unavailable.
+- Add a separate daemon-side keyboard listener.
+- Introduce JSON framing or replace the existing binary protocol.
+- Persist session tokens or session state across service restarts.
+
+Those are separate design and implementation decisions for later phases.
+
+## 6. Implementation phases
+
+### Phase 1 — Client IPC module
+
+Create the client-side protocol implementation.
+
+Deliverables:
+- Unix socket connection using the established runtime socket path.
+- Version-1 frame encoder and bounded decoder.
+- Monotonic request-ID allocation.
+- REGISTER response validation.
+- Authenticated PING and UNREGISTER.
+- Explicit registered/disconnected state.
+- Bounded I/O and clear error classification.
+- Unit tests for framing, partial I/O, malformed responses, authentication payloads, and request correlation.
+
+Do not modify clipboard or capture behavior.
+
+### Phase 2 — PTY proxy integration
+
+Connect the client module to the parent proxy lifecycle.
+
+Deliverables:
+- Connect/register only in the post-fork parent.
+- Add the service descriptor to the existing poll loop.
+- Handle service disconnect and reconnect without interrupting the shell.
+- Best-effort unregister on orderly shutdown.
+- Ensure no master descriptor or token is inherited by Bash.
+- Preserve terminal restoration, PTY child reaping, and descriptor-3 control behavior.
+
+### Phase 3 — Lifecycle and regression coverage
+
+Add integration tests using the real service process and temporary runtime directory/socket.
+
+Required scenarios:
+- One terminal registers and receives a session ID.
+- Two concurrent terminals receive distinct session IDs.
+- Each connection can authenticate only with its own token.
+- Normal shell/proxy exit revokes its session.
+- Abrupt proxy termination revokes its session.
+- Closing an inherited duplicate descriptor cannot keep a session alive after the original peer exits (service-side pidfd behavior).
+- Service unavailable at CVB startup does not prevent a usable shell.
+- Service becomes available later and the client registers.
+- Service restarts while CVB remains open; the client registers a fresh session.
+- Failed or malformed registration responses never create a locally authenticated session.
+- Bash child has no master socket descriptor and receives no master token.
+- Existing control-channel, PTY, clipboard, and command lifecycle tests remain green.
+
+## 7. Acceptance criteria
+
+The integration is complete when:
+
+1. A normal CVB terminal proxy registers exactly one session with the running service.
+2. Two independent CVB terminals register as distinct sessions.
+3. The service can authenticate PING and UNREGISTER only for the matching connection credentials and token.
+4. Session revocation occurs on normal and abnormal proxy exit.
+5. Service absence or restart never makes the interactive shell unusable.
+6. Reconnection always creates a fresh registration.
+7. The Bash child does not inherit the master IPC connection or token.
+8. The existing descriptor-3 Bash control protocol is unchanged.
+9. No clipboard/capture behavior changes are included in the integration commits.
+10. Unit, service/client integration, PTY lifecycle, and existing regression tests pass.
+
+## 8. Risks and implementation notes
+
+- **Linux requirement:** `SO_PEERPIDFD` is required by the current service. On kernels that do not support it, the service currently rejects clients. Preserve that explicit failure; do not silently weaken peer identity to PID-only checks as part of client integration.
+- **Socket path security:** use the exact runtime path and private-directory assumptions enforced by the service. Do not invent a fallback socket in `/tmp`.
+- **Fork safety:** create/connect the master socket only in the parent branch. Keep the child branch free of master client state.
+- **Poll-loop correctness:** service EOF/HUP handling must remove or disable the failed descriptor before retrying, avoiding a busy loop.
+- **Shutdown ordering:** terminal restoration and child reaping take priority over a best-effort UNREGISTER.
+- **Protocol drift:** client and service constants should be tested against shared golden frames or equivalent cross-module tests so changes cannot silently desynchronize them.
+
+## 9. Relationship to existing design documents
+
+This plan describes the immediate implementation step for the already-started master service and session registry.
+
+The documents in this directory titled **CVB Master Protocol — Draft 0.2** and **Draft 0.3** describe a broader proposed capture/transcript architecture and contain an earlier JSON-based control protocol. They remain historical design material; their message framing must not be mistaken for the binary protocol currently implemented in `src/master/ipc.rs`.
+
+Before implementing future focus, capture, clipboard, or transcript features, reconcile those drafts with the actual service protocol and the decisions recorded in this plan. Do not expand this client-integration change to resolve those broader design questions.
+
+## 10. Execution order
+
+1. Review this plan against the current service implementation and agree on any corrections.
+2. Implement and test Phase 1 in isolation.
+3. Review the client module before changing the PTY proxy.
+4. Implement and test Phase 2.
+5. Run Phase 3 lifecycle tests and the existing regression suite.
+6. Commit/push each phase separately so failures can be isolated and reviewed.
