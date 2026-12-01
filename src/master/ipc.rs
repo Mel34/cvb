@@ -166,6 +166,51 @@ struct Frame {
     payload: Vec<u8>,
 }
 
+fn ensure_private_directory(path: &Path) -> Result<(), String> {
+    match fs::create_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(format!("cannot create service directory: {error}"));
+        }
+    }
+
+    // Open the directory itself without following a symlink. Permission
+    // changes below operate on this descriptor, not on the pathname.
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|error| format!("cannot safely open service directory: {error}"))?;
+
+    let metadata = directory
+        .metadata()
+        .map_err(|error| format!("cannot inspect service directory: {error}"))?;
+    if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
+        return Err("service directory has invalid ownership or type".into());
+    }
+
+    if unsafe { libc::fchmod(directory.as_raw_fd(), 0o700) } != 0 {
+        return Err(format!(
+            "cannot secure service directory: {}",
+            io::Error::last_os_error()
+        ));
+    }
+
+    let metadata = directory
+        .metadata()
+        .map_err(|error| format!("cannot verify service directory: {error}"))?;
+
+    if !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err("service directory is not private".into());
+    }
+
+    Ok(())
+}
+
 fn socket_path() -> Result<PathBuf, String> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .ok_or_else(|| "XDG_RUNTIME_DIR is not set".to_string())?;
@@ -182,24 +227,13 @@ fn socket_path() -> Result<PathBuf, String> {
         return Err("runtime directory has invalid ownership or type".into());
     }
 
-    let directory = runtime.join("cvb").join("service");
-    fs::create_dir_all(&directory)
-        .map_err(|error| format!("cannot create service runtime directory: {error}"))?;
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
-        .map_err(|error| format!("cannot secure service runtime directory: {error}"))?;
+    let cvb_directory = runtime.join("cvb");
+    ensure_private_directory(&cvb_directory)?;
 
-    let metadata = fs::symlink_metadata(&directory)
-        .map_err(|error| format!("cannot inspect service runtime directory: {error}"))?;
+    let service_directory = cvb_directory.join("service");
+    ensure_private_directory(&service_directory)?;
 
-    if !metadata.is_dir()
-        || metadata.file_type().is_symlink()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o077 != 0
-    {
-        return Err("service runtime directory is not private".into());
-    }
-
-    Ok(directory.join("cvb.sock"))
+    Ok(service_directory.join("cvb.sock"))
 }
 
 fn acquire_instance_lock(path: &Path) -> Result<File, String> {
@@ -1057,6 +1091,68 @@ mod tests {
         assert!(reserve_connection(&active));
         assert!(!reserve_connection(&active));
         assert_eq!(active.load(Ordering::Acquire), MAX_CONNECTIONS);
+    }
+
+    #[test]
+    fn private_directory_rejects_symlinks_without_changing_targets() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "cvb-ipc-directory-test-{}-{}",
+            std::process::id(),
+            NEXT_TEST_SOCKET.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir(&root).unwrap();
+
+        let target = root.join("target");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cvb = root.join("cvb");
+        symlink(&target, &cvb).unwrap();
+
+        assert!(ensure_private_directory(&cvb).is_err());
+        assert_eq!(
+            fs::metadata(&target).unwrap().mode() & 0o777,
+            0o755,
+            "symlink target permissions must remain unchanged"
+        );
+
+        fs::remove_file(&cvb).unwrap();
+        fs::create_dir(&cvb).unwrap();
+
+        let service_target = root.join("service-target");
+        fs::create_dir(&service_target).unwrap();
+        fs::set_permissions(&service_target, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let service = cvb.join("service");
+        symlink(&service_target, &service).unwrap();
+
+        assert!(ensure_private_directory(&service).is_err());
+        assert_eq!(
+            fs::metadata(&service_target).unwrap().mode() & 0o777,
+            0o755,
+            "service symlink target permissions must remain unchanged"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn private_directory_repairs_unsafe_permissions() {
+        let root = std::env::temp_dir().join(format!(
+            "cvb-ipc-directory-mode-test-{}-{}",
+            std::process::id(),
+            NEXT_TEST_SOCKET.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+
+        ensure_private_directory(&root).unwrap();
+
+        assert_eq!(fs::metadata(&root).unwrap().mode() & 0o777, 0o700);
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
