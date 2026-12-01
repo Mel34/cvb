@@ -1,5 +1,8 @@
 #[path = "../master/mod.rs"]
 mod master;
+// The shared module also contains probe-only entry points; the service binary
+// intentionally uses only the managed supervisor and its production engine.
+#[allow(dead_code)]
 #[path = "../wayland_clipboard/mod.rs"]
 mod wayland_clipboard;
 
