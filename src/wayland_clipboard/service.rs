@@ -823,6 +823,7 @@ const CHECK_INTERVAL: Duration = Duration::from_millis(100);
 #[derive(Debug)]
 struct RetryBackoff {
     next: Duration,
+    minimum: Duration,
     maximum: Duration,
 }
 
@@ -836,6 +837,7 @@ impl RetryBackoff {
     fn new(minimum: Duration, maximum: Duration) -> Self {
         Self {
             next: minimum,
+            minimum,
             maximum,
         }
     }
@@ -846,8 +848,8 @@ impl RetryBackoff {
         delay
     }
 
-    fn reset(&mut self, minimum: Duration) {
-        self.next = minimum;
+    fn reset(&mut self) {
+        self.next = self.minimum;
     }
 }
 
@@ -898,7 +900,7 @@ where
         match start() {
             Ok(mut service) => {
                 eprintln!("CVB_SERVICE event=clipboard_ready protocol=auto");
-                retry.reset(minimum_retry);
+                retry.reset();
 
                 while !shutdown.load(Ordering::Acquire) && !service.is_finished() {
                     thread::sleep(check_interval);
