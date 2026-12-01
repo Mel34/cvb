@@ -395,7 +395,6 @@ fn unsupported_operations_and_bad_requests_do_not_poison_sessions() {
     service.stop();
 }
 
-
 #[test]
 fn invalid_tokens_and_duplicate_registration_preserve_the_original_session() {
     let mut service = ServiceProcess::start();
