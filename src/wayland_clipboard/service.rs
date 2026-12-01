@@ -771,8 +771,14 @@ impl Drop for Service {
     }
 }
 
+enum SupervisorRequest {
+    ReadText(SyncSender<Result<Option<Vec<u8>>, String>>),
+    WriteText(Vec<u8>, SyncSender<Result<(), String>>),
+}
+
 pub(super) struct Supervisor {
     shutdown: Arc<AtomicBool>,
+    sender: SyncSender<SupervisorRequest>,
     thread: Option<JoinHandle<Result<(), String>>>,
 }
 
@@ -780,15 +786,40 @@ impl Supervisor {
     pub(super) fn start() -> Result<Self, String> {
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
+        let (sender, receiver) = mpsc::sync_channel(TRANSFER_QUEUE_CAPACITY);
         let thread = thread::Builder::new()
             .name("cvb-wayland-supervisor".into())
-            .spawn(move || run_managed(thread_shutdown))
+            .spawn(move || run_managed(thread_shutdown, receiver))
             .map_err(|error| format!("clipboard supervisor startup failed: {error}"))?;
 
         Ok(Self {
             shutdown,
+            sender,
             thread: Some(thread),
         })
+    }
+
+    pub(super) fn read_text(&self) -> Result<Option<Vec<u8>>, String> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.sender.try_send(SupervisorRequest::ReadText(reply)).map_err(|error| match error {
+            mpsc::TrySendError::Full(_) => "clipboard service busy".to_string(),
+            mpsc::TrySendError::Disconnected(_) => "clipboard supervisor is stopping".to_string(),
+        })?;
+        response.recv_timeout(Duration::from_secs(TRANSFER_TIMEOUT_SECS))
+            .map_err(|error| format!("clipboard read request timed out: {error}"))?
+    }
+
+    pub(super) fn write_text(&self, bytes: Vec<u8>) -> Result<(), String> {
+        if bytes.len() > crate::clipboard_ipc::MAX_TRANSFER_SIZE {
+            return Err("clipboard transfer exceeds maximum size".into());
+        }
+        let (reply, response) = mpsc::sync_channel(1);
+        self.sender.try_send(SupervisorRequest::WriteText(bytes, reply)).map_err(|error| match error {
+            mpsc::TrySendError::Full(_) => "clipboard service busy".to_string(),
+            mpsc::TrySendError::Disconnected(_) => "clipboard supervisor is stopping".to_string(),
+        })?;
+        response.recv_timeout(Duration::from_secs(TRANSFER_TIMEOUT_SECS))
+            .map_err(|error| format!("clipboard write request timed out: {error}"))?
     }
 
     pub(super) fn shutdown(mut self) -> Result<(), String> {
@@ -873,9 +904,13 @@ impl ManagedClipboard for Service {
     }
 }
 
-fn run_managed(shutdown: Arc<AtomicBool>) -> Result<(), String> {
+fn run_managed(
+    shutdown: Arc<AtomicBool>,
+    requests: Receiver<SupervisorRequest>,
+) -> Result<(), String> {
     run_managed_with(
         shutdown,
+        requests,
         || Service::start(Preference::Auto),
         MIN_RETRY,
         MAX_RETRY,
@@ -885,6 +920,7 @@ fn run_managed(shutdown: Arc<AtomicBool>) -> Result<(), String> {
 
 fn run_managed_with<S, F>(
     shutdown: Arc<AtomicBool>,
+    requests: Receiver<SupervisorRequest>,
     mut start: F,
     minimum_retry: Duration,
     maximum_retry: Duration,
@@ -903,7 +939,20 @@ where
                 retry.reset();
 
                 while !shutdown.load(Ordering::Acquire) && !service.is_finished() {
-                    thread::sleep(check_interval);
+                    match requests.recv_timeout(check_interval) {
+                        Ok(SupervisorRequest::ReadText(reply)) => {
+                            let _ = reply.send(service.read_text());
+                        }
+                        Ok(SupervisorRequest::WriteText(bytes, reply)) => {
+                            let _ = reply.send(service.write_text(bytes));
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            if shutdown.load(Ordering::Acquire) {
+                                break;
+                            }
+                        }
+                    }
                 }
 
                 if shutdown.load(Ordering::Acquire) {
@@ -929,11 +978,19 @@ where
         }
 
         let retry_delay = retry.next_delay();
-        let mut waited = Duration::ZERO;
-        while waited < retry_delay && !shutdown.load(Ordering::Acquire) {
-            let interval = check_interval.min(retry_delay - waited);
-            thread::sleep(interval);
-            waited += interval;
+        let deadline = std::time::Instant::now() + retry_delay;
+        while std::time::Instant::now() < deadline && !shutdown.load(Ordering::Acquire) {
+            let interval = check_interval.min(deadline.saturating_duration_since(std::time::Instant::now()));
+            match requests.recv_timeout(interval) {
+                Ok(SupervisorRequest::ReadText(reply)) => {
+                    let _ = reply.send(Err("clipboard owner is unavailable".into()));
+                }
+                Ok(SupervisorRequest::WriteText(_, reply)) => {
+                    let _ = reply.send(Err("clipboard owner is unavailable".into()));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            }
         }
     }
 
