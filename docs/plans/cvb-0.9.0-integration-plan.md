@@ -105,6 +105,51 @@ Only `cvb-service` owns a Wayland data-control connection/source. CVB terminal c
 
 ### Phase 2 — Authenticated clipboard IPC
 
+Implementation contract (approved design baseline; wire implementation follows in small testable batches):
+
+**Authentication and compatibility**
+
+- Keep the existing Unix socket, peer UID/PID checks, registered connection identity and constant-time 32-byte session-token comparison.
+- Add clipboard operations only to an already registered connection. Authenticate the operation's initial request payload before reserving memory, accepting transfer chunks, or touching the Wayland clipboard.
+- Keep the existing protocol version and 20-byte frame header for this additive extension. Existing REGISTER, UNREGISTER and PING operation numbers and their payloads remain unchanged.
+- Assign dedicated operation numbers to clipboard read, clipboard write-begin, clipboard write-chunk and transfer cancellation. Reject unknown operations and malformed sequencing.
+- A connection may have at most one clipboard transfer in flight. A nonzero request ID identifies the complete transfer; every chunk and terminal response must use that same ID. A second begin while a transfer is active is rejected.
+
+**Bounded transfer framing**
+
+- Keep `MAX_FRAME_SIZE = 64 KiB` for every frame, including clipboard traffic. Use a conservative 60 KiB maximum chunk payload so headers and operation metadata never push a frame over the bound.
+- Reuse the native clipboard engine's existing 16 MiB maximum transfer size; reject larger lengths before allocation or clipboard access.
+- Clipboard read: client sends an authenticated read request. Server returns a fixed-size status/length metadata response, then zero or more bounded data frames with the same request ID. A distinct length sentinel represents “no clipboard offer”; length zero represents a present empty payload.
+- Clipboard write: client sends an authenticated begin request containing the declared total byte length. It then sends ordered chunk frames. Server validates request ID, operation, nonempty chunk size, cumulative length and exact final length before passing the completed buffer to the clipboard owner. The server acknowledges only after the native owner confirms publication.
+- Do not allocate the declared body until authentication and transfer admission succeed. Do not grow a buffer beyond the declared, validated size.
+
+**Admission, time and cancellation**
+
+- Limit clipboard transfers globally to two concurrent transfers per service (maximum 32 MiB of in-flight server-side clipboard payload buffers), and limit the supervisor request queue to four entries. Excess work receives a bounded BUSY response; it must not block session registration, PING or unrelated clients.
+- Apply a 15-second absolute deadline to each transfer, plus the existing five-second per-frame completion bound and two-second socket write bound. A peer that stalls between chunks cannot extend the absolute deadline by trickling bytes.
+- Client disconnect, peer process exit, service shutdown, malformed chunk sequence and deadline expiry abort the active transfer and release its admission permit and buffer.
+- Provide an explicit cancellation operation for a live request. Cancellation is scoped to the authenticated connection and active request ID; it cannot cancel another session's work.
+- Keep clipboard owner commands serialized by the existing native service queue. If Wayland is unavailable, return a clear unavailable status promptly; do not queue a write to publish unexpectedly after a later compositor reconnect.
+
+**Client readiness and response handling**
+
+- Preserve the existing readiness-driven proxy poll loop. No clipboard request may perform blocking socket I/O on the PTY/proxy thread.
+- Keep one in-flight transfer per session initially. The client state machine advances bounded frames on POLLIN/POLLOUT, validates every response operation and request ID, and applies the same absolute deadline.
+- A read result is accumulated only up to the validated 16 MiB maximum. Upload chunks are emitted incrementally; do not construct a second full-size framed copy of the body.
+- If the connection is lost or a transfer times out, fail that request exactly once, discard partial data, revoke/re-register through the existing reconnect path, and never replay an uncertain clipboard write automatically.
+- The Bash descriptor-3 control channel remains entirely separate. The IPC socket and token remain in the proxy process and are never inherited by Bash.
+
+**Test requirements before Phase 2 closes**
+
+- Authenticated read/write success; missing registration; wrong token; wrong UID/PID; request-ID mismatch; unsupported operation; malformed metadata and chunk order.
+- Boundary sizes: absent clipboard, empty clipboard, one byte, one full chunk, chunk boundary ±1, exactly 16 MiB and 16 MiB + 1.
+- Reject zero-length intermediate chunks, oversized chunks, declared/actual length mismatch, duplicate begin, interleaved request IDs and cancellation for the wrong ID.
+- Admission limit and bounded queue under concurrent sessions; verify memory reservations are released on success, error, timeout, cancellation and peer exit.
+- Absolute deadline against slow-trickle senders and blocked readers/writers.
+- Proxy responsiveness while large transfers progress; unrelated PTY input/output, signals and keyboard events must continue to be serviced.
+- Native service unavailable/reconnecting behaviour; no stale clipboard write is published after reconnect.
+- Preserve all existing session registry, descriptor isolation and Phase 1 lifecycle tests.
+
 - Extend the versioned IPC protocol with clipboard read/write operations, authenticated by the already registered connection's token, UID and PID.
 - Define exact payload limits, bounded concurrent transfers, per-request deadlines, cancellation/disconnect behaviour and response correlation before implementing the wire format.
 - Preserve the existing 64 KiB control-frame bound for ordinary messages. Use a bounded transfer mechanism for clipboard bodies rather than unbounded allocation or an unreviewed global frame-size increase.
