@@ -224,12 +224,14 @@ mod tests {
 
     #[test]
     fn read_metadata_rejects_invalid_status_length_combinations() {
-        assert!(ReadMetadata {
-            status: STATUS_UNAVAILABLE,
-            length: Some(1),
-        }
-        .encode()
-        .is_err());
+        assert!(
+            ReadMetadata {
+                status: STATUS_UNAVAILABLE,
+                length: Some(1),
+            }
+            .encode()
+            .is_err()
+        );
 
         let mut invalid = [0u8; READ_METADATA_SIZE];
         invalid[..2].copy_from_slice(&STATUS_UNAVAILABLE.to_be_bytes());
