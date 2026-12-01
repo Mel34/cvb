@@ -314,3 +314,59 @@ Before implementing future focus, capture, clipboard, or transcript features, re
 3. **Service restarted during an active CVB session:** the client logged `master_ipc_disconnected registered=true`, continued retrying while the service was absent, then connected and registered again after the service restarted. The user confirmed that shell commands remained usable during the outage.
 
 **Conclusion:** Phase 2 acceptance criteria concerning parent-side integration, optional service availability, PTY continuity, and automatic fresh registration after reconnect are validated. Phase 3 remains necessary for multi-terminal identity, token isolation, revocation edge cases, child descriptor inheritance, fragmented/partial I/O, malformed-frame handling, and broader service-backed regression coverage.
+
+
+## 12. Phase 3 batch execution and validation cadence
+
+Phase 3 is being executed in coherent implementation batches. Related changes may be committed directly to the feature branch in several logical commits, then pulled and validated together on the target Arch Linux machine. This reduces repeated full-suite runs without weakening review or acceptance criteria.
+
+Each batch must:
+- Stay within one cohesive failure or security domain.
+- Be reviewed against the protocol and current implementation before the next batch begins.
+- Include focused regression tests and update this plan with implementation status.
+- Receive static/source review before being handed over for local validation.
+- Remain explicitly marked **validation pending** until the user runs the requested checks on the target machine.
+
+### Batch 1 — Protocol fault injection
+
+**Implemented on `feat/session-registry`; local validation pending.**
+
+Added real-service-process fault-injection coverage for:
+- Invalid frame magic.
+- Unsupported protocol version.
+- Declared payload larger than the 64 KiB limit.
+- EOF during a frame header.
+- EOF during a frame payload.
+- Unknown operation handling before and after registration.
+- REGISTER with an invalid non-empty payload.
+- Continued operation of an unrelated authenticated session after malformed peers are disconnected.
+- Successful registration of a fresh client after malformed connections have been rejected.
+
+Expected behavior is connection-scoped containment: malformed framing closes only the offending connection; recoverable semantic errors receive their defined status and leave the connection state consistent; the service and unrelated sessions remain usable.
+
+The batch deliberately does not change wire format, status codes, payload limits, or production behavior. It first establishes process-boundary regression coverage for the existing protocol contract.
+
+### Batch 2 — Session authentication, isolation and resource limits
+
+Planned:
+- Extend real-process tests for invalid token lengths and contents, cross-connection token replay, duplicate REGISTER, and UNREGISTER behavior.
+- Exercise connection admission at and above the configured maximum, verifying excess peers are rejected without disturbing admitted sessions.
+- Verify malformed or unauthenticated traffic cannot revoke or mutate another connection's session.
+- Review per-connection worker and registry cleanup under concurrent disconnects.
+
+### Batch 3 — Descriptor lifecycle and process isolation
+
+Planned:
+- Expand process-level coverage for peer PID exit, inherited socket descriptors, descriptor close-on-exec, and service shutdown while clients are active.
+- Verify every rejection and disconnect releases the connection permit and revokes a registration exactly once.
+- Exercise worker shutdown and panic containment without leaving stale registry state or blocking service termination.
+
+### Batch 4 — Reconnection, recovery and regression hardening
+
+Planned:
+- Add adversarial reconnect sequences and repeated malformed-response/restart scenarios.
+- Verify each successful reconnect creates exactly one fresh registration and discards stale session credentials.
+- Check poll-loop error readiness cannot spin and that the PTY remains usable through repeated service failures.
+- Run the full regression suite and both release builds on Arch Linux.
+
+**Validation cadence:** after all four batches have been implemented and source-reviewed, run one consolidated validation pass on the target machine: formatting, focused IPC and process integration tests, the proxy lifecycle suite, the full locked test suite, both release builds, and `git diff --check`. Any failure returns to a focused repair batch before another full validation pass.
