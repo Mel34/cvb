@@ -2,15 +2,14 @@ use nix::pty::{Winsize, openpty};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
-use std::{os::fd::OwnedFd, os::unix::fs::PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 
 static NEXT_RUNTIME: AtomicU64 = AtomicU64::new(1);
 const READY_PROMPT: &str = "__CVB_PROXY_READY__";
@@ -109,7 +108,9 @@ impl ServiceProcess {
         // The old process has exited and released its lock. Start with a fresh
         // log so session IDs reused by a new service process remain attributable.
         fs::write(&self.log, "").unwrap();
-        *self = Self::start(&self.runtime, &self.log);
+        let runtime = self.runtime.clone();
+        let log = self.log.clone();
+        *self = Self::start(&runtime, &log);
     }
 
     fn log_text(&self) -> String {
@@ -149,6 +150,7 @@ struct ProxyProcess {
     master: File,
     debug_log: PathBuf,
     output: Vec<u8>,
+    sentinel: String,
 }
 
 impl ProxyProcess {
@@ -208,6 +210,7 @@ impl ProxyProcess {
             .env("CVB_BASH_SHA256", bash_hash)
             .env("CVB_CONTROL_BASH_SOURCE", &control_source)
             .env("CVB_DEBUG_LOG", &debug_log)
+            .env("CVB_TEST_SENTINEL", format!("CVB_PROXY_{label}_SENTINEL"))
             .env("TERM", "xterm-256color")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("WAYLAND_SOCKET")
@@ -232,6 +235,7 @@ impl ProxyProcess {
             master,
             debug_log,
             output: Vec::new(),
+            sentinel: format!("CVB_PROXY_{label}_SENTINEL"),
         };
         proxy.wait_for_output(READY_PROMPT, Duration::from_secs(10));
         proxy
@@ -292,9 +296,9 @@ impl ProxyProcess {
         }
     }
 
-    fn send_and_expect(&mut self, command: &str, output: &str) {
-        self.send_line(command);
-        self.wait_for_output(output, Duration::from_secs(5));
+    fn send_sentinel(&mut self) {
+        self.send_line("printf '%s\\n' \"$CVB_TEST_SENTINEL\"");
+        self.wait_for_output(&self.sentinel.clone(), Duration::from_secs(5));
     }
 
     fn session_ids(&self) -> Vec<u64> {
@@ -376,14 +380,8 @@ fn real_proxy_sessions_survive_peer_exit_and_master_restart_without_losing_the_p
         "concurrent CVB proxies must receive distinct live session IDs"
     );
 
-    first.send_and_expect(
-        "printf '%s\\n' CVB_PROXY_FIRST_BEFORE_KILL",
-        "CVB_PROXY_FIRST_BEFORE_KILL",
-    );
-    second.send_and_expect(
-        "printf '%s\\n' CVB_PROXY_SECOND_BEFORE_KILL",
-        "CVB_PROXY_SECOND_BEFORE_KILL",
-    );
+    first.send_sentinel();
+    second.send_sentinel();
 
     // An abrupt proxy death must revoke only that proxy's registration.
     first.kill_abruptly();
@@ -395,17 +393,11 @@ fn real_proxy_sessions_survive_peer_exit_and_master_restart_without_losing_the_p
         "killing one proxy must not revoke the other proxy's session"
     );
 
-    second.send_and_expect(
-        "printf '%s\\n' CVB_PROXY_SECOND_AFTER_PEER_KILL",
-        "CVB_PROXY_SECOND_AFTER_PEER_KILL",
-    );
+    second.send_sentinel();
 
     // Take the master down while the second proxy remains interactive.
     service.stop();
-    second.send_and_expect(
-        "printf '%s\\n' CVB_PROXY_DURING_MASTER_OUTAGE",
-        "CVB_PROXY_DURING_MASTER_OUTAGE",
-    );
+    second.send_sentinel();
 
     // Restart against the same runtime directory. The surviving proxy must
     // register again; session IDs may restart with the service process, so
@@ -414,10 +406,7 @@ fn real_proxy_sessions_survive_peer_exit_and_master_restart_without_losing_the_p
     let registrations = second.wait_for_registration_count(2, Duration::from_secs(40));
     assert_eq!(registrations.len(), 2, "expected exactly one fresh registration");
 
-    second.send_and_expect(
-        "printf '%s\\n' CVB_PROXY_AFTER_MASTER_RESTART",
-        "CVB_PROXY_AFTER_MASTER_RESTART",
-    );
+    second.send_sentinel();
 
     // Normal shell exit closes the proxy socket and revokes the new session.
     let restarted_id = registrations[1];
