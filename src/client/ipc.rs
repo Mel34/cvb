@@ -1,8 +1,10 @@
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAGIC: &[u8; 4] = b"CVBI";
 const VERSION: u16 = 1;
@@ -11,9 +13,6 @@ const MAX_FRAME_SIZE: usize = 64 * 1024;
 const RESPONSE_BIT: u16 = 0x8000;
 
 const REGISTER: u16 = 1;
-const UNREGISTER: u16 = 2;
-const PING: u16 = 3;
-
 const STATUS_OK: u16 = 0;
 const STATUS_BAD_REQUEST: u16 = 1;
 const STATUS_NOT_REGISTERED: u16 = 2;
@@ -22,15 +21,28 @@ const STATUS_UNSUPPORTED: u16 = 4;
 
 const TOKEN_SIZE: usize = 32;
 const REGISTER_RESPONSE_SIZE: usize = 44;
-const IO_TIMEOUT: Duration = Duration::from_secs(2);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const REGISTER_TIMEOUT: Duration = Duration::from_secs(2);
+
+const RECONNECT_INITIAL: Duration = Duration::from_millis(250);
+const RECONNECT_MAX: Duration = Duration::from_secs(30);
+const RECONNECT_JITTER_PERCENT: u64 = 20;
 
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_JITTER: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
 
 #[derive(Debug, PartialEq, Eq)]
 struct Frame {
     operation: u16,
     request_id: u64,
     payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectionState {
+    Connecting,
+    Registering,
+    Registered,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +70,7 @@ impl Status {
 
 fn next_request_id() -> Result<u64, String> {
     NEXT_REQUEST_ID
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             (value != 0 && value != u64::MAX).then_some(value + 1)
         })
         .map_err(|_| "CVB master IPC request identity space exhausted".to_string())
@@ -79,49 +91,54 @@ fn encode_frame(operation: u16, request_id: u64, payload: &[u8]) -> Result<Vec<u
     Ok(bytes)
 }
 
-fn read_frame(stream: &mut UnixStream) -> Result<Frame, String> {
-    let mut header = [0u8; HEADER_SIZE];
-    stream
-        .read_exact(&mut header)
-        .map_err(|error| format!("CVB master IPC response header failed: {error}"))?;
+/// Decode at most one complete frame while retaining an incomplete prefix.
+fn decode_frame(buffer: &mut Vec<u8>) -> Result<Option<Frame>, String> {
+    if buffer.len() < HEADER_SIZE {
+        return Ok(None);
+    }
 
-    if &header[0..4] != MAGIC {
+    if &buffer[0..4] != MAGIC {
         return Err("CVB master IPC response has invalid magic".into());
     }
 
-    let version = u16::from_be_bytes([header[4], header[5]]);
+    let version = u16::from_be_bytes([buffer[4], buffer[5]]);
     if version != VERSION {
         return Err(format!(
             "CVB master IPC protocol mismatch: server version {version}, client version {VERSION}"
         ));
     }
 
-    let operation = u16::from_be_bytes([header[6], header[7]]);
-    let request_id = u64::from_be_bytes(
-        header[8..16]
-            .try_into()
-            .map_err(|_| "CVB master IPC response has an invalid request ID".to_string())?,
-    );
     let length = u32::from_be_bytes(
-        header[16..20]
+        buffer[16..20]
             .try_into()
             .map_err(|_| "CVB master IPC response has an invalid payload length".to_string())?,
     ) as usize;
-
     if length > MAX_FRAME_SIZE {
         return Err("CVB master IPC response exceeds 64 KiB".into());
     }
 
-    let mut payload = vec![0; length];
-    stream
-        .read_exact(&mut payload)
-        .map_err(|error| format!("CVB master IPC response payload failed: {error}"))?;
+    let frame_length = HEADER_SIZE + length;
+    if buffer.len() < frame_length {
+        return Ok(None);
+    }
+    if buffer.len() > frame_length {
+        return Err("CVB master IPC response contains unexpected trailing data".into());
+    }
 
-    Ok(Frame {
+    let operation = u16::from_be_bytes([buffer[6], buffer[7]]);
+    let request_id = u64::from_be_bytes(
+        buffer[8..16]
+            .try_into()
+            .map_err(|_| "CVB master IPC response has an invalid request ID".to_string())?,
+    );
+    let payload = buffer[HEADER_SIZE..].to_vec();
+    buffer.clear();
+
+    Ok(Some(Frame {
         operation,
         request_id,
         payload,
-    })
+    }))
 }
 
 fn status_from_response(frame: Frame, operation: u16, request_id: u64) -> Result<Status, String> {
@@ -161,16 +178,22 @@ fn status_error(status: Status, operation: &str) -> String {
     }
 }
 
-/// An authenticated connection to cvb-service. The connection and token belong
-/// to the CVB parent proxy; callers must not pass either into the Bash child.
+/// An authenticated connection to cvb-service, advanced only by the owning
+/// proxy's readiness loop. The socket and token must never be passed to Bash.
 pub(crate) struct SessionClient {
     stream: UnixStream,
-    session_id: u64,
-    token: [u8; TOKEN_SIZE],
+    state: ConnectionState,
+    deadline: Instant,
+    request_id: u64,
+    write_buffer: Vec<u8>,
+    write_offset: usize,
+    read_buffer: Vec<u8>,
+    session_id: Option<u64>,
+    token: Option<[u8; TOKEN_SIZE]>,
 }
 
 impl SessionClient {
-    /// Connect using the service's canonical XDG runtime socket location.
+    /// Start a nonblocking connection to the canonical XDG runtime socket.
     pub(crate) fn connect() -> Result<Self, String> {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR")
             .ok_or_else(|| "XDG_RUNTIME_DIR is not set".to_string())?;
@@ -182,26 +205,220 @@ impl SessionClient {
     }
 
     fn connect_at(path: &Path) -> Result<Self, String> {
-        let mut stream = UnixStream::connect(path)
-            .map_err(|error| format!("CVB master service is unavailable: {error}"))?;
-        stream
-            .set_read_timeout(Some(IO_TIMEOUT))
-            .map_err(|error| format!("cannot configure CVB master IPC read timeout: {error}"))?;
-        stream
-            .set_write_timeout(Some(IO_TIMEOUT))
-            .map_err(|error| format!("cannot configure CVB master IPC write timeout: {error}"))?;
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.is_empty() || bytes.contains(&0) {
+            return Err("CVB master IPC socket path is empty or contains NUL".into());
+        }
+
+        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        if bytes.len() >= address.sun_path.len() {
+            return Err("CVB master IPC socket path is too long".into());
+        }
+        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                address.sun_path.as_mut_ptr().cast::<u8>(),
+                bytes.len(),
+            );
+        }
+
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "cannot create CVB master IPC socket: {}",
+                io::Error::last_os_error()
+            ));
+        }
+
+        let stream = unsafe { UnixStream::from_raw_fd(fd) };
+        let address_length = (std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1)
+            as libc::socklen_t;
+        let result = unsafe {
+            libc::connect(
+                stream.as_raw_fd(),
+                (&address as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                address_length,
+            )
+        };
+
+        let connecting = if result == 0 {
+            false
+        } else {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINPROGRESS)
+                || error.raw_os_error() == Some(libc::EAGAIN)
+            {
+                true
+            } else {
+                return Err(format!("CVB master service is unavailable: {error}"));
+            }
+        };
 
         let request_id = next_request_id()?;
-        let request = encode_frame(REGISTER, request_id, &[])?;
-        stream
-            .write_all(&request)
-            .map_err(|error| format!("CVB master IPC registration write failed: {error}"))?;
+        let mut client = Self {
+            stream,
+            state: ConnectionState::Connecting,
+            deadline: Instant::now() + CONNECT_TIMEOUT,
+            request_id,
+            write_buffer: Vec::new(),
+            write_offset: 0,
+            read_buffer: Vec::with_capacity(HEADER_SIZE + REGISTER_RESPONSE_SIZE),
+            session_id: None,
+            token: None,
+        };
 
-        let response = read_frame(&mut stream)?;
+        if !connecting {
+            client.begin_registration()?;
+        }
+
+        Ok(client)
+    }
+
+    pub(crate) fn fd(&self) -> RawFd {
+        self.stream.as_raw_fd()
+    }
+
+    pub(crate) fn state(&self) -> ConnectionState {
+        self.state
+    }
+
+    pub(crate) fn session_id(&self) -> Option<u64> {
+        self.session_id
+    }
+
+    /// Whether the poll loop should request POLLOUT for this socket.
+    pub(crate) fn wants_write(&self) -> bool {
+        self.state == ConnectionState::Connecting
+            || self.write_offset < self.write_buffer.len()
+    }
+
+    /// Absolute deadline for the current connect or registration stage.
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// Expire the current attempt. The caller should drop this client and retry.
+    pub(crate) fn check_deadline(&self, now: Instant) -> Result<(), String> {
+        if now >= self.deadline && self.state != ConnectionState::Registered {
+            return Err(match self.state {
+                ConnectionState::Connecting => "CVB master IPC connection timed out".into(),
+                ConnectionState::Registering => "CVB master IPC registration timed out".into(),
+                ConnectionState::Registered => unreachable!(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Advance connect completion and pending bytes after POLLOUT.
+    pub(crate) fn on_writable(&mut self, now: Instant) -> Result<(), String> {
+        self.check_deadline(now)?;
+        if self.state == ConnectionState::Connecting {
+            self.finish_connect()?;
+        }
+        self.flush_write()
+    }
+
+    /// Read available bytes after POLLIN and advance registration if complete.
+    pub(crate) fn on_readable(&mut self, now: Instant) -> Result<(), String> {
+        self.check_deadline(now)?;
+        if self.state == ConnectionState::Connecting {
+            self.finish_connect()?;
+        }
+
+        let mut chunk = [0u8; 4096];
+        loop {
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return Err("CVB master IPC connection closed by service".into()),
+                Ok(count) => {
+                    self.read_buffer.extend_from_slice(&chunk[..count]);
+                    if self.read_buffer.len() > HEADER_SIZE + MAX_FRAME_SIZE {
+                        return Err("CVB master IPC response exceeds 64 KiB".into());
+                    }
+                    if let Some(frame) = decode_frame(&mut self.read_buffer)? {
+                        self.accept_registration(frame)?;
+                        if !self.read_buffer.is_empty() {
+                            return Err("CVB master IPC received unexpected extra data".into());
+                        }
+                        return Ok(());
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) => {
+                    return Err(format!("CVB master IPC response read failed: {error}"));
+                }
+            }
+        }
+    }
+
+    fn finish_connect(&mut self) -> Result<(), String> {
+        let mut socket_error: libc::c_int = 0;
+        let mut length = std::mem::size_of_val(&socket_error) as libc::socklen_t;
+        let result = unsafe {
+            libc::getsockopt(
+                self.stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&mut socket_error as *mut libc::c_int).cast::<libc::c_void>(),
+                &mut length,
+            )
+        };
+        if result != 0 {
+            return Err(format!(
+                "cannot verify CVB master IPC connection: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        if socket_error != 0 {
+            return Err(format!(
+                "CVB master service connection failed: {}",
+                io::Error::from_raw_os_error(socket_error)
+            ));
+        }
+
+        self.begin_registration()
+    }
+
+    fn begin_registration(&mut self) -> Result<(), String> {
+        self.state = ConnectionState::Registering;
+        self.deadline = Instant::now() + REGISTER_TIMEOUT;
+        self.write_buffer = encode_frame(REGISTER, self.request_id, &[])?;
+        self.write_offset = 0;
+        Ok(())
+    }
+
+    fn flush_write(&mut self) -> Result<(), String> {
+        while self.write_offset < self.write_buffer.len() {
+            match self.stream.write(&self.write_buffer[self.write_offset..]) {
+                Ok(0) => return Err("CVB master IPC write returned zero bytes".into()),
+                Ok(count) => self.write_offset += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) => {
+                    return Err(format!("CVB master IPC request write failed: {error}"));
+                }
+            }
+        }
+        self.write_buffer.clear();
+        self.write_offset = 0;
+        Ok(())
+    }
+
+    fn accept_registration(&mut self, response: Frame) -> Result<(), String> {
+        if self.state != ConnectionState::Registering {
+            return Err("CVB master IPC received a response outside registration".into());
+        }
         if response.operation != REGISTER | RESPONSE_BIT {
             return Err("CVB master IPC registration response operation mismatch".into());
         }
-        if response.request_id != request_id {
+        if response.request_id != self.request_id {
             return Err("CVB master IPC registration response request ID mismatch".into());
         }
         if response.payload.len() != REGISTER_RESPONSE_SIZE {
@@ -236,43 +453,63 @@ impl SessionClient {
 
         let mut token = [0u8; TOKEN_SIZE];
         token.copy_from_slice(&response.payload[12..44]);
-
-        Ok(Self {
-            stream,
-            session_id,
-            token,
-        })
-    }
-
-    pub(crate) fn session_id(&self) -> u64 {
-        self.session_id
-    }
-
-    /// Verify the live connection and session token with the service.
-    pub(crate) fn ping(&mut self) -> Result<(), String> {
-        self.authenticated_request(PING, "ping")
-    }
-
-    /// Revoke the session explicitly. Socket closure also revokes it server-side.
-    pub(crate) fn unregister(mut self) -> Result<(), String> {
-        let result = self.authenticated_request(UNREGISTER, "unregister");
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
-        result
-    }
-
-    fn authenticated_request(&mut self, operation: u16, name: &str) -> Result<(), String> {
-        let request_id = next_request_id()?;
-        let request = encode_frame(operation, request_id, &self.token)?;
-        self.stream
-            .write_all(&request)
-            .map_err(|error| format!("CVB master IPC {name} write failed: {error}"))?;
-
-        let response = read_frame(&mut self.stream)?;
-        let status = status_from_response(response, operation, request_id)?;
-        if status != Status::Ok {
-            return Err(status_error(status, name));
+        if token.iter().all(|byte| *byte == 0) {
+            return Err("CVB master returned an invalid empty authentication token".into());
         }
+
+        self.session_id = Some(session_id);
+        self.token = Some(token);
+        self.state = ConnectionState::Registered;
         Ok(())
+    }
+}
+
+impl Drop for SessionClient {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.as_mut() {
+            token.fill(0);
+        }
+    }
+}
+
+/// Capped exponential retry delay with bounded jitter. Reset after a successful
+/// registration; callers own the retry timer and stop it when the proxy exits.
+#[derive(Debug, Default)]
+pub(crate) struct ReconnectBackoff {
+    failures: u32,
+}
+
+impl ReconnectBackoff {
+    pub(crate) fn next_delay(&mut self) -> Duration {
+        let shift = self.failures.min(16);
+        self.failures = self.failures.saturating_add(1);
+        let base_ms = RECONNECT_INITIAL
+            .as_millis()
+            .saturating_mul(1u128 << shift)
+            .min(RECONNECT_MAX.as_millis()) as u64;
+
+        let random = NEXT_JITTER
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                Some(value.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407))
+            })
+            .unwrap_or(0);
+        let spread = base_ms * RECONNECT_JITTER_PERCENT / 100;
+        let offset = if spread == 0 {
+            0
+        } else {
+            random % (spread * 2 + 1)
+        };
+        let jittered = base_ms.saturating_sub(spread).saturating_add(offset);
+        Duration::from_millis(jittered.min(RECONNECT_MAX.as_millis() as u64))
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.failures = 0;
+    }
+
+    #[cfg(test)]
+    fn failures(&self) -> u32 {
+        self.failures
     }
 }
 
@@ -296,125 +533,186 @@ mod tests {
     }
 
     fn read_request(stream: &mut UnixStream) -> Frame {
-        read_frame(stream).unwrap()
+        let mut header = [0u8; HEADER_SIZE];
+        stream.read_exact(&mut header).unwrap();
+        assert_eq!(&header[..4], MAGIC);
+        let length = u32::from_be_bytes(header[16..20].try_into().unwrap()) as usize;
+        assert!(length <= MAX_FRAME_SIZE);
+        let mut payload = vec![0; length];
+        stream.read_exact(&mut payload).unwrap();
+        Frame {
+            operation: u16::from_be_bytes(header[6..8].try_into().unwrap()),
+            request_id: u64::from_be_bytes(header[8..16].try_into().unwrap()),
+            payload,
+        }
     }
 
-    fn write_registration(stream: &mut UnixStream, request_id: u64, session_id: u64) {
+    fn registration_frame(request_id: u64, session_id: u64) -> Vec<u8> {
         let mut payload = [0u8; REGISTER_RESPONSE_SIZE];
         payload[0..2].copy_from_slice(&STATUS_OK.to_be_bytes());
         payload[2..4].copy_from_slice(&VERSION.to_be_bytes());
         payload[4..12].copy_from_slice(&session_id.to_be_bytes());
         payload[12..44].copy_from_slice(&[0x5a; TOKEN_SIZE]);
-        stream
-            .write_all(&encode_frame(REGISTER | RESPONSE_BIT, request_id, &payload).unwrap())
-            .unwrap();
+        encode_frame(REGISTER | RESPONSE_BIT, request_id, &payload).unwrap()
     }
 
-    fn write_status(stream: &mut UnixStream, operation: u16, request_id: u64, status: u16) {
-        stream
-            .write_all(
-                &encode_frame(operation | RESPONSE_BIT, request_id, &status.to_be_bytes()).unwrap(),
-            )
-            .unwrap();
+    fn drive_until_registered(client: &mut SessionClient) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while client.state() != ConnectionState::Registered {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("test client did not register before deadline".into());
+            }
+            let mut descriptor = libc::pollfd {
+                fd: client.fd(),
+                events: libc::POLLIN
+                    | if client.wants_write() { libc::POLLOUT } else { 0 },
+                revents: 0,
+            };
+            let timeout = remaining.as_millis().min(i32::MAX as u128) as i32;
+            let result = unsafe { libc::poll(&mut descriptor, 1, timeout) };
+            if result < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error.to_string());
+            }
+            if result == 0 {
+                continue;
+            }
+            if descriptor.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                if descriptor.revents & libc::POLLIN == 0 {
+                    return Err("test socket closed before registration".into());
+                }
+            }
+            if descriptor.revents & libc::POLLOUT != 0 {
+                client.on_writable(Instant::now())?;
+            }
+            if descriptor.revents & libc::POLLIN != 0 {
+                client.on_readable(Instant::now())?;
+            }
+        }
+        Ok(())
     }
 
     #[test]
     fn frame_encoding_matches_service_wire_layout() {
-        let encoded = encode_frame(PING, 0x0102_0304_0506_0708, &[0xaa, 0xbb]).unwrap();
+        let encoded = encode_frame(REGISTER, 0x0102_0304_0506_0708, &[]).unwrap();
         assert_eq!(&encoded[0..4], b"CVBI");
         assert_eq!(&encoded[4..6], &1u16.to_be_bytes());
-        assert_eq!(&encoded[6..8], &PING.to_be_bytes());
+        assert_eq!(&encoded[6..8], &REGISTER.to_be_bytes());
         assert_eq!(&encoded[8..16], &0x0102_0304_0506_0708u64.to_be_bytes());
-        assert_eq!(&encoded[16..20], &2u32.to_be_bytes());
-        assert_eq!(&encoded[20..], &[0xaa, 0xbb]);
+        assert_eq!(&encoded[16..20], &0u32.to_be_bytes());
     }
 
     #[test]
     fn frame_encoding_rejects_oversized_payload() {
-        assert!(encode_frame(PING, 1, &vec![0; MAX_FRAME_SIZE + 1]).is_err());
+        assert!(encode_frame(REGISTER, 1, &vec![0; MAX_FRAME_SIZE + 1]).is_err());
     }
 
     #[test]
-    fn decoder_rejects_bad_magic_and_unsupported_version() {
-        for (magic, version) in [(*b"NOPE", VERSION), (*MAGIC, VERSION + 1)] {
+    fn decoder_retains_fragmented_header_and_payload() {
+        let frame = registration_frame(9, 42);
+        let mut buffer = Vec::new();
+
+        for fragment in frame.chunks(3) {
+            buffer.extend_from_slice(fragment);
+            let decoded = decode_frame(&mut buffer).unwrap();
+            if buffer.is_empty() {
+                assert_eq!(decoded.unwrap().request_id, 9);
+            } else {
+                assert!(decoded.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn decoder_rejects_bad_magic_unsupported_version_and_oversized_length() {
+        let mut bad_magic = encode_frame(REGISTER | RESPONSE_BIT, 1, &[]).unwrap();
+        bad_magic[0..4].copy_from_slice(b"NOPE");
+        assert!(decode_frame(&mut bad_magic).is_err());
+
+        let mut bad_version = encode_frame(REGISTER | RESPONSE_BIT, 1, &[]).unwrap();
+        bad_version[4..6].copy_from_slice(&(VERSION + 1).to_be_bytes());
+        assert!(decode_frame(&mut bad_version).is_err());
+
+        let mut oversized = encode_frame(REGISTER | RESPONSE_BIT, 1, &[]).unwrap();
+        oversized[16..20].copy_from_slice(&((MAX_FRAME_SIZE + 1) as u32).to_be_bytes());
+        assert!(decode_frame(&mut oversized).is_err());
+    }
+
+    #[test]
+    fn nonblocking_registration_handles_fragmented_response() {
+        let path = socket_path();
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_request(&mut stream);
+            assert_eq!(request.operation, REGISTER);
+            assert!(request.payload.is_empty());
+            let response = registration_frame(request.request_id, 42);
+            for fragment in response.chunks(5) {
+                stream.write_all(fragment).unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+
+        let mut client = SessionClient::connect_at(&path).unwrap();
+        drive_until_registered(&mut client).unwrap();
+        assert_eq!(client.state(), ConnectionState::Registered);
+        assert_eq!(client.session_id(), Some(42));
+
+        drop(client);
+        server.join().unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn registration_rejects_zero_session_id_and_empty_token() {
+        for (session_id, empty_token) in [(0, false), (7, true)] {
             let path = socket_path();
             let listener = UnixListener::bind(&path).unwrap();
             let server = thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0u8; HEADER_SIZE + 0];
-                stream.read_exact(&mut request).unwrap();
-                let mut response =
-                    encode_frame(REGISTER | RESPONSE_BIT, 1, &[0; REGISTER_RESPONSE_SIZE]).unwrap();
-                response[0..4].copy_from_slice(&magic);
-                response[4..6].copy_from_slice(&version.to_be_bytes());
+                let request = read_request(&mut stream);
+                let mut response = registration_frame(request.request_id, session_id);
+                if empty_token {
+                    response[HEADER_SIZE + 12..HEADER_SIZE + 44].fill(0);
+                }
                 stream.write_all(&response).unwrap();
             });
 
-            assert!(SessionClient::connect_at(&path).is_err());
+            let mut client = SessionClient::connect_at(&path).unwrap();
+            assert!(drive_until_registered(&mut client).is_err());
+            assert_ne!(client.state(), ConnectionState::Registered);
             server.join().unwrap();
             fs::remove_file(path).unwrap();
         }
     }
 
     #[test]
-    fn registration_and_authenticated_ping_use_server_token() {
+    fn reconnect_backoff_is_capped_jittered_and_resettable() {
+        let mut backoff = ReconnectBackoff::default();
+        let mut delays = Vec::new();
+        for _ in 0..16 {
+            delays.push(backoff.next_delay());
+        }
+        assert_eq!(backoff.failures(), 16);
+        assert!(delays.iter().all(|delay| {
+            *delay >= Duration::from_millis(200) && *delay <= RECONNECT_MAX
+        }));
+        assert!(delays[0] < delays[1]);
+        assert_eq!(backoff.next_delay(), RECONNECT_MAX);
+        backoff.reset();
+        assert_eq!(backoff.failures(), 0);
+        assert!(backoff.next_delay() <= Duration::from_millis(300));
+    }
+
+    #[test]
+    fn nonblocking_connect_reports_unavailable_service() {
         let path = socket_path();
-        let listener = UnixListener::bind(&path).unwrap();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let register = read_request(&mut stream);
-            assert_eq!(register.operation, REGISTER);
-            assert!(register.payload.is_empty());
-            write_registration(&mut stream, register.request_id, 42);
-
-            let ping = read_request(&mut stream);
-            assert_eq!(ping.operation, PING);
-            assert_eq!(ping.payload, [0x5a; TOKEN_SIZE]);
-            write_status(&mut stream, PING, ping.request_id, STATUS_OK);
-
-            let unregister = read_request(&mut stream);
-            assert_eq!(unregister.operation, UNREGISTER);
-            assert_eq!(unregister.payload, [0x5a; TOKEN_SIZE]);
-            write_status(&mut stream, UNREGISTER, unregister.request_id, STATUS_OK);
-        });
-
         let mut client = SessionClient::connect_at(&path).unwrap();
-        assert_eq!(client.session_id(), 42);
-        client.ping().unwrap();
-        client.unregister().unwrap();
-        server.join().unwrap();
-        fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn status_response_rejects_mismatched_operation_and_request_id() {
-        let frame = Frame {
-            operation: PING | RESPONSE_BIT,
-            request_id: 7,
-            payload: STATUS_OK.to_be_bytes().to_vec(),
-        };
-        assert!(status_from_response(frame, UNREGISTER, 7).is_err());
-
-        let frame = Frame {
-            operation: PING | RESPONSE_BIT,
-            request_id: 8,
-            payload: STATUS_OK.to_be_bytes().to_vec(),
-        };
-        assert!(status_from_response(frame, PING, 7).is_err());
-    }
-
-    #[test]
-    fn registration_rejects_zero_session_id() {
-        let path = socket_path();
-        let listener = UnixListener::bind(&path).unwrap();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let register = read_request(&mut stream);
-            write_registration(&mut stream, register.request_id, 0);
-        });
-
-        assert!(SessionClient::connect_at(&path).is_err());
-        server.join().unwrap();
-        fs::remove_file(path).unwrap();
+        assert!(drive_until_registered(&mut client).is_err());
     }
 }
