@@ -1154,6 +1154,184 @@ mod tests {
         }
     }
 
+    fn registered_client_pair() -> (SessionClient, UnixStream) {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        (
+            SessionClient {
+                stream,
+                state: ConnectionState::Registered,
+                deadline: Instant::now() + Duration::from_secs(30),
+                request_id: 1,
+                write_buffer: Vec::new(),
+                write_offset: 0,
+                read_buffer: Vec::new(),
+                session_id: Some(7),
+                token: Some([0x5a; TOKEN_SIZE]),
+                transfer: None,
+                clipboard_result: None,
+            },
+            peer,
+        )
+    }
+
+    #[test]
+    fn clipboard_write_streams_authenticated_ordered_bounded_chunks() {
+        let (mut client, mut peer) = registered_client_pair();
+        let bytes = vec![0x37; clipboard_ipc::MAX_CHUNK_SIZE + 1];
+        client.start_clipboard_write(bytes).unwrap();
+
+        while client.wants_write() {
+            client.on_writable(Instant::now()).unwrap();
+        }
+
+        let begin = read_request(&mut peer);
+        assert_eq!(begin.operation, clipboard_ipc::CLIPBOARD_WRITE_BEGIN);
+        assert_eq!(&begin.payload[..TOKEN_SIZE], &[0x5a; TOKEN_SIZE]);
+        assert_eq!(
+            u32::from_be_bytes(begin.payload[TOKEN_SIZE..].try_into().unwrap()) as usize,
+            clipboard_ipc::MAX_CHUNK_SIZE + 1
+        );
+
+        let first = read_request(&mut peer);
+        assert_eq!(first.operation, clipboard_ipc::CLIPBOARD_WRITE_CHUNK);
+        assert_eq!(first.request_id, begin.request_id);
+        assert_eq!(u32::from_be_bytes(first.payload[..4].try_into().unwrap()), 0);
+        assert_eq!(first.payload.len(), 4 + clipboard_ipc::MAX_CHUNK_SIZE);
+
+        let second = read_request(&mut peer);
+        assert_eq!(second.operation, clipboard_ipc::CLIPBOARD_WRITE_CHUNK);
+        assert_eq!(second.request_id, begin.request_id);
+        assert_eq!(u32::from_be_bytes(second.payload[..4].try_into().unwrap()), 1);
+        assert_eq!(&second.payload[4..], &[0x37]);
+
+        peer.write_all(
+            &encode_frame(
+                clipboard_ipc::CLIPBOARD_WRITE_BEGIN | RESPONSE_BIT,
+                begin.request_id,
+                &clipboard_ipc::STATUS_OK.to_be_bytes(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        client.on_readable(Instant::now()).unwrap();
+        assert_eq!(
+            client.take_clipboard_result(),
+            Some(Ok(ClipboardResult::Write))
+        );
+        assert!(!client.has_clipboard_transfer());
+    }
+
+    #[test]
+    fn clipboard_read_reassembles_multiple_response_frames() {
+        let (mut client, mut peer) = registered_client_pair();
+        client.start_clipboard_read().unwrap();
+        client.on_writable(Instant::now()).unwrap();
+
+        let request = read_request(&mut peer);
+        assert_eq!(request.operation, clipboard_ipc::CLIPBOARD_READ);
+        assert_eq!(request.payload, [0x5a; TOKEN_SIZE]);
+
+        let metadata = ReadMetadata {
+            status: clipboard_ipc::STATUS_OK,
+            length: Some(5),
+        }
+        .encode()
+        .unwrap();
+        let mut chunk = 0u32.to_be_bytes().to_vec();
+        chunk.extend_from_slice(b"hello");
+        peer.write_all(
+            &encode_frame(
+                clipboard_ipc::CLIPBOARD_READ | RESPONSE_BIT,
+                request.request_id,
+                &metadata,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        peer.write_all(
+            &encode_frame(
+                clipboard_ipc::CLIPBOARD_READ | RESPONSE_BIT,
+                request.request_id,
+                &chunk,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        client.on_readable(Instant::now()).unwrap();
+        assert_eq!(
+            client.take_clipboard_result(),
+            Some(Ok(ClipboardResult::Read(Some(b"hello".to_vec()))))
+        );
+    }
+
+    #[test]
+    fn clipboard_read_preserves_absent_and_empty_offer_distinction() {
+        for length in [None, Some(0)] {
+            let (mut client, mut peer) = registered_client_pair();
+            client.start_clipboard_read().unwrap();
+            client.on_writable(Instant::now()).unwrap();
+            let request = read_request(&mut peer);
+            let metadata = ReadMetadata {
+                status: clipboard_ipc::STATUS_OK,
+                length,
+            }
+            .encode()
+            .unwrap();
+            peer.write_all(
+                &encode_frame(
+                    clipboard_ipc::CLIPBOARD_READ | RESPONSE_BIT,
+                    request.request_id,
+                    &metadata,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            client.on_readable(Instant::now()).unwrap();
+            let expected = match length {
+                None => ClipboardResult::Read(None),
+                Some(0) => ClipboardResult::Read(Some(Vec::new())),
+                _ => unreachable!(),
+            };
+            assert_eq!(client.take_clipboard_result(), Some(Ok(expected)));
+        }
+    }
+
+    #[test]
+    fn clipboard_transfer_rejects_mismatched_request_ids_and_expires() {
+        let (mut client, mut peer) = registered_client_pair();
+        client.start_clipboard_read().unwrap();
+        client.on_writable(Instant::now()).unwrap();
+        let request = read_request(&mut peer);
+        let metadata = ReadMetadata {
+            status: clipboard_ipc::STATUS_OK,
+            length: None,
+        }
+        .encode()
+        .unwrap();
+        peer.write_all(
+            &encode_frame(
+                clipboard_ipc::CLIPBOARD_READ | RESPONSE_BIT,
+                request.request_id + 1,
+                &metadata,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(client.on_readable(Instant::now()).is_err());
+
+        let (mut client, _peer) = registered_client_pair();
+        client.start_clipboard_read().unwrap();
+        if let Some(ClipboardTransfer::Read { deadline, .. }) = client.transfer.as_mut() {
+            *deadline = Instant::now() - Duration::from_millis(1);
+        }
+        assert_eq!(
+            client.check_deadline(Instant::now()).unwrap_err(),
+            "CVB clipboard transfer timed out"
+        );
+    }
+
     #[test]
     fn reconnect_backoff_is_capped_jittered_and_resettable() {
         let mut backoff = ReconnectBackoff::default();
