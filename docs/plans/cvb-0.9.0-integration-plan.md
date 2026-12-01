@@ -1,0 +1,106 @@
+# CVB 0.9.0 Integration Plan
+
+Status: design baseline; implementation not started
+Base: `feat/session-registry` (includes the native Wayland clipboard prototype and completed Phase 3 session-registry hardening)
+Target: CVB 0.9.0
+
+## Release boundary
+
+CVB 0.9.0 replaces all runtime dependence on `wl-copy` and `wl-paste` with one native Wayland clipboard authority owned by `cvb-service`. It also delivers two interaction/recovery improvements:
+
+1. Ctrl+C at an idle, empty **primary** Bash prompt republishes the session's saved CVB buffer. At every other terminal state, Ctrl+C retains normal interrupt/cancel behaviour.
+2. If a bracketed paste is identified as CVB's own published output, suppress it and restore the clipboard offer displaced by that publication automatically. Do not print the current warning.
+
+The 0.3 design work is historical and is not a release prerequisite.
+
+## Repository findings
+
+- `feat/native-wayland-clipboard` at `99313c5` is an ancestor of `feat/session-registry`; no cherry-pick is needed.
+- `src/wayland_clipboard/` contains the native EXT/WLR data-control implementation and a threaded clipboard owner, currently exposed through the standalone `clipboard_probe`.
+- `cvb-service` currently runs only the authenticated session registry. `src/master/mod.rs` does not instantiate the Wayland clipboard owner or route clipboard requests.
+- `src/clipboard.rs` still invokes `wl-paste` for snapshots and `wl-copy` for publication. Its displaced-offer recovery state is process-local.
+- The master IPC protocol currently supports REGISTER, UNREGISTER and PING, with a 64 KiB frame limit. Clipboard transfer sizing and concurrency must be designed explicitly; simply raising the frame limit without bounded admission would create an avoidable memory-amplification risk.
+- The native clipboard `Service::start` currently expects a Wayland connection at startup and reports startup failure if it cannot connect. The production service must instead start and serve session IPC without Wayland, then establish/re-establish the optional clipboard subsystem as a compositor becomes available.
+- The existing proxy already has a nonblocking, readiness-driven master IPC client. Clipboard requests must not turn the terminal proxy's poll loop into a blocking request/response path.
+- `ReportPasteGuard` already recognizes complete and fragmented CVB report pastes and suppresses them, but currently calls process-local recovery and the proxy prints a warning. This is the integration seam for silent recovery.
+- Bash integration emits a primary-prompt END marker and a continuation-prompt CONT marker. A Ctrl+C implementation must distinguish those states and must not mistake an empty continuation line for an empty primary prompt.
+
+## Target architecture
+
+```text
+CVB terminal proxy (one per terminal)
+  |-- PTY + Bash child
+  |-- existing descriptor-3 Bash control channel
+  |-- authenticated nonblocking IPC session -------------------+
+                                                                |
+systemd --user: cvb.service                                     |
+  cvb-service                                                   |
+    |-- session registry / authenticated IPC                    |
+    |-- one shared native Wayland clipboard owner                |
+    |-- serialized clipboard publication and recovery state     |
+    +------------------------------------------------------------+
+                              |
+                       EXT data-control
+                       WLR fallback
+                              |
+                         compositor
+```
+
+Only `cvb-service` owns a Wayland data-control connection/source. CVB terminal clients remain independent and continue to own their PTYs, capture/transcript logic, focus policy and per-session saved buffers. A terminal disconnect must not destroy a clipboard selection already published by the service.
+
+## Implementation phases
+
+### Phase 1 — Service-owned native clipboard lifecycle
+
+- Integrate the existing Wayland clipboard engine into `cvb-service`; the probe remains diagnostic/test tooling, not a second production owner.
+- Make Wayland availability optional. Service startup, session registration and health must work without `WAYLAND_DISPLAY`; compositor loss must not terminate the service.
+- Add bounded reconnect/backoff and cleanly replace stale Wayland objects on disconnect/reconnect.
+- Keep EXT preferred and WLR fallback, preserve current MIME offers and transfer limits, and retain the existing bounded reader/request queues.
+- Ensure service shutdown releases the clipboard owner and joins its worker within a bounded deadline.
+- Decide and test how one user service behaves if multiple compositor endpoints exist; do not silently connect to an arbitrary display.
+
+### Phase 2 — Authenticated clipboard IPC
+
+- Extend the versioned IPC protocol with clipboard read/write operations, authenticated by the already registered connection's token, UID and PID.
+- Define exact payload limits, bounded concurrent transfers, per-request deadlines, cancellation/disconnect behaviour and response correlation before implementing the wire format.
+- Preserve the existing 64 KiB control-frame bound for ordinary messages. Use a bounded transfer mechanism for clipboard bodies rather than unbounded allocation or an unreviewed global frame-size increase.
+- Extend the nonblocking client transport so clipboard operations cannot block terminal input/output. Preserve partial reads/writes, request IDs, timeouts and reconnect semantics.
+- Keep the Bash descriptor-3 control channel completely separate from master IPC.
+- Make the package build the production service with native Wayland support; remove runtime requirements on `wl-clipboard` only after every read/write/recovery path uses the service.
+
+### Phase 3 — Shared clipboard arbitration and silent recovery
+
+- Move published-content identity and displaced-offer recovery into the single service authority. Serialize snapshot/publish/recovery decisions so concurrent CVB sessions cannot race each other's clipboard ownership.
+- Preserve the safety rule: restore the displaced offer only when the current selection still matches the CVB publication being recovered. If the user has copied something else, never overwrite it.
+- Keep each terminal's last completed CVB buffer session-local for repaste. Do not confuse that saved buffer with the globally displaced external clipboard.
+- Adapt `ReportPasteGuard` to ask the service to restore the displaced offer when it suppresses CVB's own output. Suppression must work for fragmented bracketed pastes and timeout/oversize paths.
+- Remove the user-facing “Own report detected” warning. Keep structured debug diagnostics.
+- Cover races: another session publishes, the user copies new content, the original CVB report is pasted in fragments, restoration fails transiently, and the service reconnects.
+
+### Phase 4 — Ctrl+C repaste at an empty primary prompt
+
+- Use Bash's Readline context to determine whether the editable command buffer is empty; do not infer emptiness from selection state or a best-effort terminal screen scrape.
+- Track primary versus continuation prompt explicitly. The primary prompt's empty line may trigger repaste; an empty PS2/continuation line must not.
+- Only intercept Ctrl+C in the interactive Readline path. While a command/program is running, the normal terminal interrupt must remain untouched.
+- If the buffer is non-empty, preserve Bash's normal Ctrl+C line-cancel semantics. If no saved buffer exists, preserve normal Ctrl+C behaviour.
+- Reuse the existing repaste request path and session-local saved buffer; do not inject CVB's own report into the shell command line or history.
+- Test emacs and vi Readline modes, typed text, cursor edits, history recall, empty continuation prompts, running foreground commands, no saved buffer, and repeated repaste.
+
+### Phase 5 — Release hardening and 0.9.0 packaging
+
+- Remove all production calls and package dependencies on `wl-copy`/`wl-paste`; search the entire repository and packaging scripts to prove no fallback path remains.
+- Test four or more concurrent CVB terminals, service absent at startup, compositor absent, compositor restart, service restart, clipboard reads/writes, large transfers, user clipboard replacement, silent own-report suppression, and Ctrl+C behaviour.
+- Run `cargo fmt --check`, `cargo test --locked`, release builds for `cvb` and `cvb-service`, package build/install checks, `git diff --check`, and live Arch/Wayland tests.
+- Update the 0.9.0 release notes and user documentation only after the implementation and packaging pass.
+
+## Acceptance criteria
+
+CVB 0.9.0 is ready only when:
+
+1. Normal CVB operation and session registration work without a Wayland compositor.
+2. All production clipboard reads/writes use the one service-owned native Wayland connection; no `wl-copy`/`wl-paste` subprocess or dependency remains.
+3. Concurrent sessions cannot clobber one another's clipboard ownership or recovery state.
+4. Pasting CVB's own output into a CVB terminal is silently suppressed and restores the displaced clipboard only if the CVB selection is still current.
+5. Ctrl+C republishes the saved session buffer only at an empty primary prompt; elsewhere it retains expected Bash/foreground-process interrupt behaviour.
+6. Existing Phase 3 session identity, descriptor isolation, reconnect and lifecycle guarantees remain passing.
+7. The service owns clipboard publication beyond the lifetime of the terminal that created it.
