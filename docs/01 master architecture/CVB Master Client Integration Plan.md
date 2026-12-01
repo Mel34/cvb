@@ -1,6 +1,6 @@
 # CVB Master Client Integration Plan
 
-Status: Phase 2 implemented, committed, pushed, and validated on Arch Linux; Phase 3 lifecycle/regression coverage is next
+Status: Phase 2 validated on Arch Linux; Phase 3A real-service process integration tests added; local validation pending
 Branch context: `feat/session-registry`
 Scope: connect the existing CVB terminal proxy to the implemented master session registry.
 
@@ -198,6 +198,15 @@ Deliverables, in this order:
 
 Add integration tests using the real service process and temporary runtime directory/socket.
 
+**Phase 3A implementation checkpoint — committed, local validation pending:**
+
+- Added `tests/master_ipc_process.rs`, an integration test target that launches the actual `cvb-service` binary with an isolated, mode-0700 `XDG_RUNTIME_DIR`.
+- The first scenario registers two independent socket connections against the real service process, verifies distinct session IDs and tokens, authenticates each connection, rejects cross-session token use, confirms a failed authentication does not damage the legitimate session, explicitly unregisters one session, and verifies the other remains usable.
+- The second scenario stops and restarts the actual service process against the same runtime directory, then verifies that the restarted service accepts a fresh registration and authentication.
+- Existing service unit tests already cover four concurrent connections, token isolation, duplicate registration, explicit and abrupt revocation, and the inherited-descriptor/pidfd attack. Existing client unit tests cover fragmented registration responses and partial writes. Phase 3 will retain those focused tests and add process-boundary coverage where it materially improves confidence rather than duplicating unit-only assertions.
+- These new integration tests have been committed but have **not yet been compiled or run locally**. Validate them on the user's Arch Linux environment before treating Phase 3A as complete.
+
+
 Required scenarios:
 - One terminal registers and receives a session ID.
 - Two concurrent terminals receive distinct session IDs.
@@ -257,8 +266,9 @@ Before implementing future focus, capture, clipboard, or transcript features, re
 4. Validate PTY poll/retry tests, the complete Rust/service test suites, formatting, and both release builds — completed (2 focused PTY poll tests; 9 client IPC tests; 698 Rust tests; 21 service tests; both release binaries).
 5. Review the integration diff for parent-only ownership, service-unavailable behavior, reconnect handling, and shutdown ordering — completed by source review.
 6. Run live Arch Linux validation for service absence, continued PTY operation, late service availability, and service restart/re-registration — completed.
-7. Add and run Phase 3 service-backed lifecycle and regression tests — next.
-8. Commit/push each checkpoint separately so failures can be isolated and reviewed.
+7. Add a real-service-process integration harness for registration, token isolation, independent revocation, and service restart — implemented in `tests/master_ipc_process.rs`; local validation pending.
+8. Expand Phase 3 with actual client-process lifecycle, PTY child descriptor isolation, malformed-frame and poll/reconnect fault injection — next.
+9. Commit/push each checkpoint separately so failures can be isolated and reviewed.
 
 ## 11. Phase 2 validation record
 
