@@ -502,9 +502,9 @@ fn bash_child_inherits_only_standard_streams_and_the_control_channel() {
         .collect();
 
     for fd in 0..=2 {
-        let target = by_number
-            .get(&fd)
-            .unwrap_or_else(|| panic!("Bash is missing standard descriptor {fd}: {descriptors:?}"));
+        let target = by_number.get(&fd).unwrap_or_else(|| {
+            panic!("Bash is missing standard descriptor {fd}: {descriptors:?}")
+        });
         assert!(
             target.starts_with("/dev/pts/"),
             "standard descriptor {fd} must refer to the controlling PTY, got {target:?}"
