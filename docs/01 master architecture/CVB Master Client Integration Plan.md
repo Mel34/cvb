@@ -1,6 +1,6 @@
 # CVB Master Client Integration Plan
 
-Status: Phase 2 and Phase 3A validated on Arch Linux; real CVB proxy lifecycle integration test implemented, local validation pending
+Status: Phase 2 and Phase 3 validated on Arch Linux; Phase 3 review recorded with targeted test-strengthening follow-ups
 Branch context: `feat/session-registry`
 Scope: connect the existing CVB terminal proxy to the implemented master session registry.
 
@@ -198,7 +198,7 @@ Deliverables, in this order:
 
 Add integration tests using the real service process and temporary runtime directory/socket.
 
-**Phase 3A implementation checkpoint — committed, local validation pending:**
+**Phase 3A — real-service process coverage (implemented and validated):**
 
 - Added `tests/master_ipc_process.rs`, an integration test target that launches the actual `cvb-service` binary with an isolated, mode-0700 `XDG_RUNTIME_DIR`.
 - The first scenario registers two independent socket connections against the real service process, verifies distinct session IDs and tokens, authenticates each connection, rejects cross-session token use, confirms a failed authentication does not damage the legitimate session, explicitly unregisters one session, and verifies the other remains usable.
@@ -206,14 +206,14 @@ Add integration tests using the real service process and temporary runtime direc
 - Existing service unit tests already cover four concurrent connections, token isolation, duplicate registration, explicit and abrupt revocation, and the inherited-descriptor/pidfd attack. Existing client unit tests cover fragmented registration responses and partial writes. Phase 3 will retain those focused tests and add process-boundary coverage where it materially improves confidence rather than duplicating unit-only assertions.
 - Arch Linux validation completed: `cargo test --locked` passed (698 unit tests, 21 service tests, and 2 real-service-process integration tests); release builds for both binaries passed; `git diff --check` passed; the feature worktree was clean. Phase 3A is complete.
 
-**Phase 3B/3C hardening checkpoint — committed, local validation pending:**
+**Phase 3B/3C — protocol and descriptor hardening (implemented and validated):**
 
 - Added a client IPC unit test requiring the master socket descriptor to carry \`FD_CLOEXEC\`, so it cannot leak into an executed program if future refactoring changes process setup.
 - Added malformed REGISTER-response cases for wrong operation, mismatched request ID, non-OK status, and inconsistent payload length. Each must fail registration and leave the client outside \`Registered\`.
 - Code inspection confirms \`SessionClient::connect()\` is called from the proxy, which is entered only in the \`ForkptyResult::Parent\` branch. The Bash child branch drops the parent control endpoint and execs Bash before the proxy creates any master IPC connection. The close-on-exec test provides a descriptor-leak guard.
 - Existing service tests exercise inherited-socket duplication across fork: the original peer exits while a child retains the inherited descriptor, and the service must reject the child's attempt to reuse the dead peer's registration.
 
-**Real CVB proxy lifecycle test — implemented, local validation pending:**
+**Real CVB proxy lifecycle coverage — implemented and validated:**
 
 - Added \`tests/master_proxy_lifecycle.rs\`, which launches the actual \`cvb\` binary attached to a controlling PTY and launches the actual \`cvb-service\` binary with a private temporary runtime directory.
 - Starts a CVB proxy before the service exists, verifies an interactive shell command completes, then starts the service and waits for the proxy to register without restarting the shell.
@@ -223,7 +223,7 @@ Add integration tests using the real service process and temporary runtime direc
 - Executes another command after re-registration, exits the surviving shell normally, and verifies the restarted service revokes its session.
 - PTY output assertions use a per-process environment sentinel plus a changing sequence number. The expected output is not present in the echoed command line, avoiding a false positive from terminal input echo.
 - Service restart validation counts a new registration event rather than requiring a numerically different session ID: the service's process-local session ID counter can restart at its initial value after a daemon restart.
-- Local validation on Arch Linux is pending. The test must be run before treating these lifecycle scenarios as passed.
+- All four real-proxy lifecycle tests passed in the consolidated Arch Linux validation recorded in Section 13.
 
 
 Required scenarios:
@@ -329,7 +329,7 @@ Each batch must:
 
 ### Batch 1 — Protocol fault injection
 
-**Implemented on `feat/session-registry`; local validation pending.**
+**Implemented and validated on `feat/session-registry`.**
 
 Added real-service-process fault-injection coverage for:
 - Invalid frame magic.
@@ -361,7 +361,7 @@ Existing cross-session replay coverage remains in `real_service_process_isolates
 
 ### Batch 3 — Descriptor lifecycle and process isolation
 
-**Source audit and focused regression coverage implemented; local validation pending.**
+**Source audit and focused regression coverage implemented and validated.**
 
 The existing suite already covers the process-boundary cases without duplicating the fork harness:
 - `inherited_socket_does_not_keep_dead_peer_session_alive` forks a real helper process, lets the original socket-owning peer exit, and verifies the surviving child cannot authenticate through its inherited descriptor because the service monitors the original peer pidfd.
@@ -374,7 +374,7 @@ No production lifecycle code changed in this batch; it closes a direct unit-test
 
 ### Batch 4 — Reconnection, recovery and regression hardening
 
-**Implementation and source review complete; local validation pending.**
+**Implementation, source review and consolidated Arch validation complete.**
 
 - Added a client-side guard that rejects any unsolicited master IPC bytes after REGISTER has completed. Previously, a complete unexpected frame was rejected, but a partial unsolicited frame arriving in a later read could remain buffered without invalidating the connection.
 - Added `registered_client_rejects_unsolicited_server_data` to cover that delayed partial-data case.
@@ -382,6 +382,83 @@ No production lifecycle code changed in this batch; it closes a direct unit-test
 - Existing `proxy_exits_cleanly_while_master_is_offline` verifies the proxy can exit during an outage and a replacement proxy can register after service recovery.
 - Existing PTY poll handling removes a failed IPC client before reconnect; Phase 2's live Arch Linux checks confirmed continued shell operation through service outages.
 
-The final consolidated Arch Linux validation remains pending.
+The consolidated Arch Linux validation passed; see Section 13.
 
 **Validation cadence:** after all four batches have been implemented and source-reviewed, run one consolidated validation pass on the target machine: formatting, focused IPC and process integration tests, the proxy lifecycle suite, the full locked test suite, both release builds, and `git diff --check`. Any failure returns to a focused repair batch before another full validation pass.
+
+## 13. Phase 3 review and validation record
+
+**Validation environment:** Arch Linux, x86_64, Linux 7.3.6-zen1-1-zen, using the repository's locked dependencies and the system Rust/Cargo toolchain.
+
+**Validated branch head:** d59b232, following the truncated-header fixture correction in 7f9939d. Local and remote feature branches were synchronized before validation.
+
+### Consolidated validation results
+
+The user successfully ran cargo fmt --check, cargo test --locked, release builds for cvb-service and cvb, git diff --check, and git status --short --branch.
+
+| Test target / check | Result |
+| --- | ---: |
+| Main Rust unit-test target | 701 passed |
+| Service test target | 22 passed |
+| Real service IPC process tests (master_ipc_process) | 6 passed |
+| Real CVB proxy lifecycle tests (master_proxy_lifecycle) | 4 passed |
+| **Total automated tests** | **733 passed, 0 failed** |
+| cargo fmt --check | Passed |
+| Release build: cvb-service | Passed |
+| Release build: cvb | Passed |
+| git diff --check | Passed |
+| Git working tree | Clean |
+
+### Coverage review
+
+**Protocol framing and fault containment — validated**
+- The real service process rejects invalid magic, unsupported versions, oversized declared payloads, truncated headers, and truncated payloads by closing only the offending connection.
+- Recoverable unsupported operations and malformed semantic requests return their defined statuses without poisoning a registered session.
+- The inclusive 64 KiB payload boundary is exercised.
+- A healthy authenticated session remains usable while malformed peers are rejected, and a fresh client can register afterward.
+- The truncated-header fixture now constructs seven bytes of a 20-byte header rather than slicing seven bytes from the four-byte MAGIC constant.
+
+**Authentication, session isolation and admission limits — validated**
+- Independent connections receive distinct session IDs and random tokens.
+- Cross-session, empty, short, oversized, and same-length incorrect tokens are rejected; failed authentication does not damage the legitimate session.
+- Duplicate REGISTER does not replace the original session.
+- UNREGISTER is terminal for that connection; its token cannot authenticate a different connection.
+- The service admits the configured 64 concurrent connections and rejects the next peer without disturbing admitted sessions.
+
+**Descriptor and process lifecycle — implementation reviewed; regression coverage validated**
+- The service obtains peer UID/PID through SO_PEERCRED and requires the kernel-bound SO_PEERPIDFD; it does not fall back to PID-only identity.
+- The inherited-socket fork test proves that a child retaining a duplicated socket cannot keep the original peer's registration alive or authenticate after the original peer exits.
+- Registry revocation is idempotent and guarded during worker unwinding; connection admission capacity is released through RAII.
+- The client master socket is verified to carry FD_CLOEXEC.
+- Source review confirms the master client is created only when proxy() runs in the ForkptyResult::Parent branch. The Bash child executes before the proxy constructs the master connection, so the master socket and token do not exist at fork time in the child.
+
+**Real proxy lifecycle and recovery — validated**
+- A CVB proxy starts with no service and continues to execute shell commands; starting the service later causes registration without restarting the terminal.
+- Two concurrent proxies receive distinct live session IDs.
+- Abrupt proxy termination revokes only that proxy's session; the other proxy remains interactive. Normal shell exit revokes the remaining session.
+- Stopping the service while a proxy is active does not interrupt PTY command execution; the proxy registers again after service restart.
+- SIGKILL of the service exercises stale socket cleanup and successful recovery.
+- Three consecutive service restarts produce one fresh registration per service process, without duplicate registrations or revocation of the surviving proxy.
+- A proxy can exit cleanly while the service is offline; a replacement proxy can register after the service returns.
+
+**Client transport and poll integration — implementation and focused tests validated**
+- Client frame parsing retains fragmented headers and payloads; the nonblocking writer preserves its offset across partial writes and WouldBlock.
+- Registration rejects mismatched response operation, request ID, status, and payload length, as well as zero session IDs and empty tokens.
+- A registered client rejects unsolicited server data, including a partial unsolicited frame arriving after registration.
+- Reconnect backoff is bounded, jittered, and reset after successful registration.
+- PTY poll timeout tests verify that reconnect deadlines bound the poll wait. Source review confirms a failed IPC client is dropped before the next poll, removing the failed descriptor rather than repeatedly polling a persistent HUP.
+- Service-side registration and partial-frame reads have absolute deadlines.
+
+### Remaining test-strengthening items
+
+The implementation and consolidated test suite pass. These are coverage improvements, not known production failures:
+
+1. **Client connect/registration deadline expiry:** the client stores and checks absolute deadlines, and the PTY poll timeout is tested. The client test module does not yet directly force both Connecting and Registering states past their deadlines and assert expiry. Add deterministic unit tests for these transitions.
+2. **Child descriptor inventory:** source control flow establishes that the child cannot inherit a master socket because the socket is created only in the parent after forkpty(); FD_CLOEXEC covers exec leakage. There is not yet a dedicated child-side /proc/self/fd assertion. Add one if the process harness can expose it without complicating PTY setup.
+3. **Poll-spin assertion:** restart/recovery integration tests exercise HUP and reconnect behavior, and source review confirms the failed descriptor is removed before the next poll. There is no dedicated quantitative CPU/poll-iteration assertion for a persistent HUP. Consider a deterministic regression test if the poll loop is later factored to permit one.
+
+### Phase 3 conclusion
+
+Phase 3's four implementation batches and consolidated Arch Linux validation are complete. The real service, client transport, and real CVB proxy lifecycle tests all pass. The master remains optional to the interactive shell, registrations are connection-bound, malformed peers are contained, and service/proxy restarts recover without losing PTY usability.
+
+The three items above remain explicit test-strengthening follow-ups. They do not represent observed failures, and no production behavior change is required to record the validated Phase 3 result. This is a source review plus automated regression validation of the stated Phase 3 scope, not a complete security audit.
