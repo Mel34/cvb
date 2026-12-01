@@ -2062,9 +2062,7 @@ fn schedule_master_reconnect(
 
 #[cfg(test)]
 mod master_ipc_poll_tests {
-    use super::{
-        append_master_ipc_poll_fd, master_ipc_poll_timeout, schedule_master_reconnect,
-    };
+    use super::{append_master_ipc_poll_fd, master_ipc_poll_timeout, schedule_master_reconnect};
     use crate::client::ipc::{ReconnectBackoff, SessionClient};
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
