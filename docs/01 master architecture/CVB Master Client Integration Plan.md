@@ -348,25 +348,40 @@ The batch deliberately does not change wire format, status codes, payload limits
 
 ### Batch 2 — Session authentication, isolation and resource limits
 
-Planned:
-- Extend real-process tests for invalid token lengths and contents, cross-connection token replay, duplicate REGISTER, and UNREGISTER behavior.
-- Exercise connection admission at and above the configured maximum, verifying excess peers are rejected without disturbing admitted sessions.
-- Verify malformed or unauthenticated traffic cannot revoke or mutate another connection's session.
-- Review per-connection worker and registry cleanup under concurrent disconnects.
+**Implemented on `feat/session-registry`; local validation pending.**
+
+Added real-service-process coverage for:
+- Empty, short, oversized, and same-length-but-wrong authentication tokens.
+- Duplicate REGISTER rejection without replacing the original token or session.
+- UNREGISTER closing the connection and preventing token reuse on another connection.
+- Admission of exactly 64 concurrent registered clients and rejection of the 65th connection.
+- Continued successful authentication for every admitted client after excess-connection rejection.
+
+Existing cross-session replay coverage remains in `real_service_process_isolates_sessions_and_revokes_independently`.
 
 ### Batch 3 — Descriptor lifecycle and process isolation
 
-Planned:
-- Expand process-level coverage for peer PID exit, inherited socket descriptors, descriptor close-on-exec, and service shutdown while clients are active.
-- Verify every rejection and disconnect releases the connection permit and revokes a registration exactly once.
-- Exercise worker shutdown and panic containment without leaving stale registry state or blocking service termination.
+**Source audit and focused regression coverage implemented; local validation pending.**
+
+The existing suite already covers the process-boundary cases without duplicating the fork harness:
+- `inherited_socket_does_not_keep_dead_peer_session_alive` forks a real helper process, lets the original socket-owning peer exit, and verifies the surviving child cannot authenticate through its inherited descriptor because the service monitors the original peer pidfd.
+- `master_socket_descriptor_is_close_on_exec` verifies the client descriptor carries `FD_CLOEXEC`.
+- `session_guard_revokes_registration_during_unwinding` and `registry_revocation_is_idempotent` cover panic-safe, exactly-once registry cleanup.
+- Added `connection_permit_releases_capacity_on_drop` to verify RAII releases a reserved connection slot.
+- The real proxy lifecycle suite covers abrupt proxy death and service shutdown while another proxy remains interactive.
+
+No production lifecycle code changed in this batch; it closes a direct unit-test gap in connection admission cleanup.
 
 ### Batch 4 — Reconnection, recovery and regression hardening
 
-Planned:
-- Add adversarial reconnect sequences and repeated malformed-response/restart scenarios.
-- Verify each successful reconnect creates exactly one fresh registration and discards stale session credentials.
-- Check poll-loop error readiness cannot spin and that the PTY remains usable through repeated service failures.
-- Run the full regression suite and both release builds on Arch Linux.
+**Implementation and source review complete; local validation pending.**
+
+- Added a client-side guard that rejects any unsolicited master IPC bytes after REGISTER has completed. Previously, a complete unexpected frame was rejected, but a partial unsolicited frame arriving in a later read could remain buffered without invalidating the connection.
+- Added `registered_client_rejects_unsolicited_server_data` to cover that delayed partial-data case.
+- Existing `repeated_master_restarts_do_not_duplicate_proxy_registrations` exercises three consecutive service restarts and verifies one fresh registration per process.
+- Existing `proxy_exits_cleanly_while_master_is_offline` verifies the proxy can exit during an outage and a replacement proxy can register after service recovery.
+- Existing PTY poll handling removes a failed IPC client before reconnect; Phase 2's live Arch Linux checks confirmed continued shell operation through service outages.
+
+The final consolidated Arch Linux validation remains pending.
 
 **Validation cadence:** after all four batches have been implemented and source-reviewed, run one consolidated validation pass on the target machine: formatting, focused IPC and process integration tests, the proxy lifecycle suite, the full locked test suite, both release builds, and `git diff --check`. Any failure returns to a focused repair batch before another full validation pass.
