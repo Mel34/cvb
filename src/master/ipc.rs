@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::clipboard_ipc as clipboard_protocol;
+
 const MAGIC: &[u8; 4] = b"CVBI";
 const VERSION: u16 = 1;
 const HEADER_SIZE: usize = 20;
@@ -63,6 +65,23 @@ enum Authentication {
     Authenticated,
     NotRegistered,
     InvalidToken,
+}
+
+pub(super) trait ClipboardOperations: Send + Sync {
+    fn read_text(&self) -> Result<Option<Vec<u8>>, String>;
+    fn write_text(&self, bytes: Vec<u8>) -> Result<(), String>;
+}
+
+struct UnavailableClipboard;
+
+impl ClipboardOperations for UnavailableClipboard {
+    fn read_text(&self) -> Result<Option<Vec<u8>>, String> {
+        Err("clipboard owner is unavailable".into())
+    }
+
+    fn write_text(&self, _bytes: Vec<u8>) -> Result<(), String> {
+        Err("clipboard owner is unavailable".into())
+    }
 }
 
 impl SessionRegistry {
@@ -464,7 +483,7 @@ pub(super) struct Server {
 }
 
 impl Server {
-    pub(super) fn start() -> Result<Self, String> {
+    pub(super) fn start(clipboard: Arc<dyn ClipboardOperations>) -> Result<Self, String> {
         let service_directory = socket_location()?;
         let lock = acquire_instance_lock(&service_directory)?;
 
@@ -489,7 +508,7 @@ impl Server {
 
         let thread = match thread::Builder::new()
             .name("cvb-ipc-listener".into())
-            .spawn(move || run_listener(listener, thread_shutdown))
+            .spawn(move || run_listener(listener, thread_shutdown, clipboard))
         {
             Ok(thread) => thread,
             Err(error) => {
@@ -556,8 +575,17 @@ fn reserve_connection(active: &AtomicUsize) -> bool {
     }
 }
 
-fn run_listener(listener: UnixListener, shutdown: Arc<AtomicBool>) -> Result<(), String> {
-    run_listener_with_registry(listener, shutdown, Arc::new(SessionRegistry::default()))
+fn run_listener(
+    listener: UnixListener,
+    shutdown: Arc<AtomicBool>,
+    clipboard: Arc<dyn ClipboardOperations>,
+) -> Result<(), String> {
+    run_listener_with_services(
+        listener,
+        shutdown,
+        Arc::new(SessionRegistry::default()),
+        clipboard,
+    )
 }
 
 fn run_listener_with_registry(
@@ -565,7 +593,22 @@ fn run_listener_with_registry(
     shutdown: Arc<AtomicBool>,
     registry: Arc<SessionRegistry>,
 ) -> Result<(), String> {
+    run_listener_with_services(
+        listener,
+        shutdown,
+        registry,
+        Arc::new(UnavailableClipboard),
+    )
+}
+
+fn run_listener_with_services(
+    listener: UnixListener,
+    shutdown: Arc<AtomicBool>,
+    registry: Arc<SessionRegistry>,
+    clipboard: Arc<dyn ClipboardOperations>,
+) -> Result<(), String> {
     let active = Arc::new(AtomicUsize::new(0));
+    let active_transfers = Arc::new(AtomicUsize::new(0));
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     let mut accept_error = None;
     let mut worker_panicked = false;
@@ -591,6 +634,8 @@ fn run_listener_with_registry(
                 let worker_active = Arc::clone(&active);
                 let worker_shutdown = Arc::clone(&shutdown);
                 let worker_registry = Arc::clone(&registry);
+                let worker_clipboard = Arc::clone(&clipboard);
+                let worker_transfers = Arc::clone(&active_transfers);
                 let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
 
                 match thread::Builder::new()
@@ -598,7 +643,14 @@ fn run_listener_with_registry(
                     .spawn(move || {
                         let _permit = ConnectionPermit(worker_active);
                         if let Err(error) =
-                            handle_client(stream, worker_shutdown, worker_registry, connection_id)
+                            handle_client(
+                                stream,
+                                worker_shutdown,
+                                worker_registry,
+                                connection_id,
+                                worker_clipboard,
+                                worker_transfers,
+                            )
                         {
                             super::logging::event("ipc_client_closed", &error);
                         }
@@ -975,6 +1027,8 @@ fn handle_client(
     shutdown: Arc<AtomicBool>,
     registry: Arc<SessionRegistry>,
     connection_id: u64,
+    clipboard: Arc<dyn ClipboardOperations>,
+    active_transfers: Arc<AtomicUsize>,
 ) -> Result<(), String> {
     stream
         .set_read_timeout(Some(READ_POLL_INTERVAL))
