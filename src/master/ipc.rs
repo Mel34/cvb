@@ -593,12 +593,7 @@ fn run_listener_with_registry(
     shutdown: Arc<AtomicBool>,
     registry: Arc<SessionRegistry>,
 ) -> Result<(), String> {
-    run_listener_with_services(
-        listener,
-        shutdown,
-        registry,
-        Arc::new(UnavailableClipboard),
-    )
+    run_listener_with_services(listener, shutdown, registry, Arc::new(UnavailableClipboard))
 }
 
 fn run_listener_with_services(
@@ -642,16 +637,14 @@ fn run_listener_with_services(
                     .name("cvb-ipc-client".into())
                     .spawn(move || {
                         let _permit = ConnectionPermit(worker_active);
-                        if let Err(error) =
-                            handle_client(
-                                stream,
-                                worker_shutdown,
-                                worker_registry,
-                                connection_id,
-                                worker_clipboard,
-                                worker_transfers,
-                            )
-                        {
+                        if let Err(error) = handle_client(
+                            stream,
+                            worker_shutdown,
+                            worker_registry,
+                            connection_id,
+                            worker_clipboard,
+                            worker_transfers,
+                        ) {
                             super::logging::event("ipc_client_closed", &error);
                         }
                     }) {
@@ -1227,8 +1220,7 @@ fn handle_clipboard_write(
             return Ok(());
         };
 
-        if frame.operation == clipboard_protocol::CLIPBOARD_CANCEL
-            && frame.request_id == request_id
+        if frame.operation == clipboard_protocol::CLIPBOARD_CANCEL && frame.request_id == request_id
         {
             if frame.payload.len() != TOKEN_SIZE
                 || authenticate_clipboard_request(registry, connection_id, uid, pid, &frame.payload)
@@ -1424,7 +1416,11 @@ fn handle_client(
                         continue;
                     }
                     if let Err(status) = authenticate_clipboard_request(
-                        &registry, connection_id, uid, pid, &frame.payload,
+                        &registry,
+                        connection_id,
+                        uid,
+                        pid,
+                        &frame.payload,
                     ) {
                         send_status(&mut stream, operation, frame.request_id, status)?;
                         continue;
@@ -1455,9 +1451,9 @@ fn handle_client(
                         send_status(&mut stream, operation, frame.request_id, STATUS_BAD_REQUEST)?;
                         continue;
                     }
-                    let declared_length = u32::from_be_bytes(
-                        frame.payload[TOKEN_SIZE..].try_into().unwrap(),
-                    ) as usize;
+                    let declared_length =
+                        u32::from_be_bytes(frame.payload[TOKEN_SIZE..].try_into().unwrap())
+                            as usize;
                     handle_clipboard_write(
                         &mut stream,
                         frame.request_id,
@@ -1472,15 +1468,11 @@ fn handle_client(
                         pid,
                     )?;
                 }
-                operation if operation == clipboard_protocol::CLIPBOARD_CANCEL
-                    || operation == clipboard_protocol::CLIPBOARD_WRITE_CHUNK =>
+                operation
+                    if operation == clipboard_protocol::CLIPBOARD_CANCEL
+                        || operation == clipboard_protocol::CLIPBOARD_WRITE_CHUNK =>
                 {
-                    send_status(
-                        &mut stream,
-                        operation,
-                        frame.request_id,
-                        STATUS_BAD_REQUEST,
-                    )?;
+                    send_status(&mut stream, operation, frame.request_id, STATUS_BAD_REQUEST)?;
                 }
                 _ => {
                     send_status(
@@ -1544,12 +1536,7 @@ mod tests {
             let thread_registry = Arc::clone(&registry);
 
             let thread = thread::spawn(move || {
-                run_listener_with_services(
-                    listener,
-                    thread_shutdown,
-                    thread_registry,
-                    clipboard,
-                )
+                run_listener_with_services(listener, thread_shutdown, thread_registry, clipboard)
             });
 
             Self {
@@ -1672,13 +1659,7 @@ mod tests {
         let mut stream = UnixStream::connect(&server.path).unwrap();
         let (_, token) = register_test_client(&mut stream);
 
-        write_frame(
-            &mut stream,
-            clipboard_protocol::CLIPBOARD_READ,
-            22,
-            &token,
-        )
-        .unwrap();
+        write_frame(&mut stream, clipboard_protocol::CLIPBOARD_READ, 22, &token).unwrap();
 
         let metadata_frame = read_test_frame(&mut stream);
         assert_eq!(
@@ -1710,13 +1691,7 @@ mod tests {
             let server = TestServer::start_with_clipboard(Arc::new(TestClipboard::new(initial)));
             let mut stream = UnixStream::connect(&server.path).unwrap();
             let (_, token) = register_test_client(&mut stream);
-            write_frame(
-                &mut stream,
-                clipboard_protocol::CLIPBOARD_READ,
-                21,
-                &token,
-            )
-            .unwrap();
+            write_frame(&mut stream, clipboard_protocol::CLIPBOARD_READ, 21, &token).unwrap();
 
             let response = read_test_frame(&mut stream);
             let metadata = clipboard_protocol::ReadMetadata::decode(&response.payload).unwrap();
@@ -1805,13 +1780,7 @@ mod tests {
         );
         assert_eq!(*clipboard.bytes.lock().unwrap(), None);
 
-        write_frame(
-            &mut stream,
-            clipboard_protocol::CLIPBOARD_READ,
-            41,
-            &token,
-        )
-        .unwrap();
+        write_frame(&mut stream, clipboard_protocol::CLIPBOARD_READ, 41, &token).unwrap();
         let read_response = read_test_frame(&mut stream);
         assert_eq!(
             clipboard_protocol::ReadMetadata::decode(&read_response.payload)
@@ -1829,9 +1798,8 @@ mod tests {
         let (_, token) = register_test_client(&mut stream);
 
         let mut oversized = token.to_vec();
-        oversized.extend_from_slice(
-            &((clipboard_protocol::MAX_TRANSFER_SIZE + 1) as u32).to_be_bytes(),
-        );
+        oversized
+            .extend_from_slice(&((clipboard_protocol::MAX_TRANSFER_SIZE + 1) as u32).to_be_bytes());
         write_frame(
             &mut stream,
             clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
