@@ -7,6 +7,8 @@ mod cli;
 #[allow(dead_code)]
 mod client;
 pub(crate) mod clipboard;
+// Shared transfer primitives are integrated into the client and service in Phase 2.
+#[allow(dead_code)]
 pub(crate) mod clipboard_ipc;
 mod context;
 mod control;
