@@ -362,10 +362,11 @@ impl ProxyProcess {
             .expect("read Bash child descriptor inventory");
         inventory
             .lines()
+            .filter(|line| line.contains(" -> "))
             .map(|line| {
                 let (descriptor, target) = line
                     .split_once(" -> ")
-                    .expect("descriptor inventory line contains a symlink target");
+                    .expect("filtered descriptor line contains a symlink target");
                 let fd = descriptor
                     .split_whitespace()
                     .last()
