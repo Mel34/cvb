@@ -2299,9 +2299,7 @@ fn proxy(
                         }
                     }
 
-                    if failure.is_none()
-                        && ipc_events.contains(nix::poll::PollFlags::POLLIN)
-                    {
+                    if failure.is_none() && ipc_events.contains(nix::poll::PollFlags::POLLIN) {
                         if let Err(error) = client.on_readable(Instant::now()) {
                             failure = Some(error);
                         }
