@@ -2030,7 +2030,12 @@ fn master_ipc_poll_timeout(
     retry_at: Instant,
 ) -> Option<u16> {
     let deadline = match client {
-        Some(client) if client.state() != ConnectionState::Registered => client.deadline(),
+        Some(client)
+            if client.state() != ConnectionState::Registered
+                || client.has_clipboard_transfer() =>
+        {
+            client.deadline()
+        }
         Some(_) => return None,
         None => retry_at,
     };
