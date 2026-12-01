@@ -4,6 +4,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 pub(crate) mod cascade;
 mod cli;
+#[allow(dead_code)]
 mod client;
 pub(crate) mod clipboard;
 mod context;
