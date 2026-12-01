@@ -7,6 +7,7 @@ mod cli;
 #[allow(dead_code)]
 mod client;
 pub(crate) mod clipboard;
+pub(crate) mod clipboard_ipc;
 mod context;
 mod control;
 mod focus;
