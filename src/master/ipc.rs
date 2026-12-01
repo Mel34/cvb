@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -35,6 +35,8 @@ const STATUS_UNSUPPORTED: u16 = 4;
 
 const TOKEN_SIZE: usize = 32;
 const REGISTER_RESPONSE_SIZE: usize = 44;
+const SOCKET_NAME: &str = "cvb.sock";
+const LOCK_NAME: &str = "cvb.lock";
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
@@ -252,56 +254,98 @@ fn create_private_directory_at(parent: &File, name: &std::ffi::OsStr) -> Result<
     Ok(directory)
 }
 
-fn ensure_private_directory(path: &Path) -> Result<(), String> {
-    match fs::create_dir(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => {
-            return Err(format!("cannot create service directory: {error}"));
+fn descriptor_path(directory: &File, name: &str) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}/{}", directory.as_raw_fd(), name))
+}
+
+fn stat_at(directory: &File, name: &str) -> Result<Option<libc::stat>, String> {
+    let name = CString::new(name).map_err(|_| "invalid directory entry name".to_string())?;
+    let mut metadata = std::mem::MaybeUninit::<libc::stat>::zeroed();
+
+    let result = unsafe {
+        libc::fstatat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            metadata.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+
+    if result != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::NotFound {
+            return Ok(None);
         }
+        return Err(format!("cannot inspect service directory entry: {error}"));
     }
 
-    // Open the directory itself without following a symlink. Permission
-    // changes below operate on this descriptor, not on the pathname.
-    let directory = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|error| format!("cannot safely open service directory: {error}"))?;
+    Ok(Some(unsafe { metadata.assume_init() }))
+}
 
-    let metadata = directory
-        .metadata()
-        .map_err(|error| format!("cannot inspect service directory: {error}"))?;
-    if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
-        return Err("service directory has invalid ownership or type".into());
+fn socket_identity_at(directory: &File, name: &str) -> Result<(u64, u64), String> {
+    let metadata =
+        stat_at(directory, name)?.ok_or_else(|| "bound service socket disappeared".to_string())?;
+
+    if metadata.st_mode & libc::S_IFMT != libc::S_IFSOCK
+        || metadata.st_uid != unsafe { libc::geteuid() }
+    {
+        return Err("bound service socket has unexpected type or ownership".into());
     }
 
-    if unsafe { libc::fchmod(directory.as_raw_fd(), 0o700) } != 0 {
+    Ok((metadata.st_dev as u64, metadata.st_ino as u64))
+}
+
+fn remove_stale_socket_at(directory: &File, name: &str) -> Result<(), String> {
+    let Some(metadata) = stat_at(directory, name)? else {
+        return Ok(());
+    };
+
+    if metadata.st_mode & libc::S_IFMT != libc::S_IFSOCK
+        || metadata.st_uid != unsafe { libc::geteuid() }
+    {
+        return Err("refusing to remove an unexpected service socket entry".into());
+    }
+
+    let name = CString::new(name).map_err(|_| "invalid socket name".to_string())?;
+    if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
         return Err(format!(
-            "cannot secure service directory: {}",
+            "cannot remove stale service socket: {}",
             io::Error::last_os_error()
         ));
-    }
-
-    let metadata = directory
-        .metadata()
-        .map_err(|error| format!("cannot verify service directory: {error}"))?;
-
-    if !metadata.is_dir()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o077 != 0
-    {
-        return Err("service directory is not private".into());
     }
 
     Ok(())
 }
 
-fn socket_path() -> Result<PathBuf, String> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-        .ok_or_else(|| "XDG_RUNTIME_DIR is not set".to_string())?;
-    let runtime = PathBuf::from(runtime);
+fn remove_socket_if_identity_at(
+    directory: &File,
+    name: &str,
+    expected: (u64, u64),
+) -> Result<(), String> {
+    let Some(metadata) = stat_at(directory, name)? else {
+        return Ok(());
+    };
 
+    let actual = (metadata.st_dev as u64, metadata.st_ino as u64);
+    if actual != expected
+        || metadata.st_mode & libc::S_IFMT != libc::S_IFSOCK
+        || metadata.st_uid != unsafe { libc::geteuid() }
+    {
+        return Ok(());
+    }
+
+    let name = CString::new(name).map_err(|_| "invalid socket name".to_string())?;
+    if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::NotFound {
+            return Err(format!("cannot remove CVB service socket: {error}"));
+        }
+    }
+
+    Ok(())
+}
+
+fn open_service_directory(runtime: &Path) -> Result<File, String> {
     if !runtime.is_absolute() {
         return Err("XDG_RUNTIME_DIR must be an absolute path".into());
     }
@@ -312,36 +356,67 @@ fn socket_path() -> Result<PathBuf, String> {
         .metadata()
         .map_err(|error| format!("cannot inspect runtime directory: {error}"))?;
 
-    if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
+    if !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
         return Err("runtime directory has invalid ownership or type".into());
     }
 
     let cvb_directory =
         create_private_directory_at(&runtime_directory, std::ffi::OsStr::new("cvb"))?;
-    let _service_directory =
+    let service_directory =
         create_private_directory_at(&cvb_directory, std::ffi::OsStr::new("service"))?;
 
-    Ok(runtime.join("cvb").join("service").join("cvb.sock"))
+    Ok(service_directory)
 }
 
-fn acquire_instance_lock(path: &Path) -> Result<File, String> {
-    let lock_path = path.with_extension("lock");
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .open(&lock_path)
-        .map_err(|error| format!("cannot open service instance lock: {error}"))?;
+fn socket_location() -> Result<File, String> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .ok_or_else(|| "XDG_RUNTIME_DIR is not set".to_string())?;
+    open_service_directory(&PathBuf::from(runtime))
+}
 
+fn acquire_instance_lock(directory: &File) -> Result<File, String> {
+    let name = CString::new(LOCK_NAME).unwrap();
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            0o600,
+        )
+    };
+
+    if fd < 0 {
+        return Err(format!(
+            "cannot open service instance lock: {}",
+            io::Error::last_os_error()
+        ));
+    }
+
+    let file = unsafe { File::from_raw_fd(fd) };
     let metadata = file
         .metadata()
         .map_err(|error| format!("cannot inspect service instance lock: {error}"))?;
 
-    if !metadata.is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o077 != 0
+    if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } || metadata.nlink() != 1
     {
+        return Err("service instance lock has unsafe type or ownership".into());
+    }
+
+    if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+        return Err(format!(
+            "cannot secure service instance lock: {}",
+            io::Error::last_os_error()
+        ));
+    }
+
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot verify service instance lock: {error}"))?;
+
+    if metadata.mode() & 0o077 != 0 {
         return Err("service instance lock has unsafe permissions".into());
     }
 
@@ -355,55 +430,60 @@ fn acquire_instance_lock(path: &Path) -> Result<File, String> {
         return Err(format!("cannot acquire service instance lock: {error}"));
     }
 
+    verify_instance_lock_entry(directory, &file)?;
+
     Ok(file)
 }
 
-fn remove_stale_socket(path: &Path) -> Result<(), String> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("cannot inspect existing service socket: {error}")),
-    };
+fn verify_instance_lock_entry(directory: &File, file: &File) -> Result<(), String> {
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect locked service instance file: {error}"))?;
 
-    if !metadata.file_type().is_socket() || metadata.uid() != unsafe { libc::geteuid() } {
-        return Err("refusing to remove an unexpected service socket path".into());
+    let entry = stat_at(directory, LOCK_NAME)?
+        .ok_or_else(|| "service instance lock disappeared during acquisition".to_string())?;
+
+    if entry.st_dev as u64 != metadata.dev()
+        || entry.st_ino as u64 != metadata.ino()
+        || entry.st_mode & libc::S_IFMT != libc::S_IFREG
+        || entry.st_uid != unsafe { libc::geteuid() }
+        || entry.st_nlink != 1
+    {
+        return Err("service instance lock entry changed during acquisition".into());
     }
 
-    fs::remove_file(path).map_err(|error| format!("cannot remove stale service socket: {error}"))
-}
-
-fn socket_identity(path: &Path) -> Result<(u64, u64), String> {
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|error| format!("cannot inspect bound service socket: {error}"))?;
-    Ok((metadata.dev(), metadata.ino()))
+    Ok(())
 }
 
 pub(super) struct Server {
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<Result<(), String>>>,
-    socket_path: PathBuf,
     socket_identity: (u64, u64),
+    service_directory: File,
     _lock: File,
 }
 
 impl Server {
     pub(super) fn start() -> Result<Self, String> {
-        let path = socket_path()?;
-        let lock = acquire_instance_lock(&path)?;
+        let service_directory = socket_location()?;
+        let lock = acquire_instance_lock(&service_directory)?;
 
-        remove_stale_socket(&path)?;
+        remove_stale_socket_at(&service_directory, SOCKET_NAME)?;
 
-        let listener = UnixListener::bind(&path)
+        // /proc/self/fd anchors bind to the already-verified directory,
+        // even if its pathname is subsequently replaced.
+        let bind_path = descriptor_path(&service_directory, SOCKET_NAME);
+        let listener = UnixListener::bind(&bind_path)
             .map_err(|error| format!("cannot bind CVB service socket: {error}"))?;
 
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+        fs::set_permissions(&bind_path, fs::Permissions::from_mode(0o600))
             .map_err(|error| format!("cannot secure CVB service socket: {error}"))?;
 
         listener
             .set_nonblocking(true)
             .map_err(|error| format!("cannot configure CVB service socket: {error}"))?;
 
-        let identity = socket_identity(&path)?;
+        let identity = socket_identity_at(&service_directory, SOCKET_NAME)?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
 
@@ -413,7 +493,7 @@ impl Server {
         {
             Ok(thread) => thread,
             Err(error) => {
-                let _ = fs::remove_file(&path);
+                let _ = remove_socket_if_identity_at(&service_directory, SOCKET_NAME, identity);
                 return Err(format!("cannot start IPC listener: {error}"));
             }
         };
@@ -423,8 +503,8 @@ impl Server {
         Ok(Self {
             shutdown,
             thread: Some(thread),
-            socket_path: path,
             socket_identity: identity,
+            service_directory,
             _lock: lock,
         })
     }
@@ -442,10 +522,7 @@ impl Server {
                 .map_err(|_| "IPC listener thread panicked".to_string())??;
         }
 
-        if socket_identity(&self.socket_path).ok() == Some(self.socket_identity) {
-            fs::remove_file(&self.socket_path)
-                .map_err(|error| format!("cannot remove CVB service socket: {error}"))?;
-        }
+        remove_socket_if_identity_at(&self.service_directory, SOCKET_NAME, self.socket_identity)?;
 
         Ok(())
     }
@@ -1043,6 +1120,7 @@ mod tests {
     use std::collections::HashSet;
     use std::os::fd::AsRawFd;
     use std::os::fd::FromRawFd;
+    use std::os::unix::fs::FileTypeExt;
     use std::process::{Command, Stdio};
     use std::sync::Barrier;
     use std::time::Instant;
@@ -1191,6 +1269,7 @@ mod tests {
             NEXT_TEST_SOCKET.fetch_add(1, Ordering::Relaxed),
         ));
         fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
 
         let target = root.join("target");
         fs::create_dir(&target).unwrap();
@@ -1199,7 +1278,7 @@ mod tests {
         let cvb = root.join("cvb");
         symlink(&target, &cvb).unwrap();
 
-        assert!(ensure_private_directory(&cvb).is_err());
+        assert!(open_service_directory(&root).is_err());
         assert_eq!(
             fs::metadata(&target).unwrap().mode() & 0o777,
             0o755,
@@ -1208,6 +1287,7 @@ mod tests {
 
         fs::remove_file(&cvb).unwrap();
         fs::create_dir(&cvb).unwrap();
+        fs::set_permissions(&cvb, fs::Permissions::from_mode(0o700)).unwrap();
 
         let service_target = root.join("service-target");
         fs::create_dir(&service_target).unwrap();
@@ -1216,7 +1296,7 @@ mod tests {
         let service = cvb.join("service");
         symlink(&service_target, &service).unwrap();
 
-        assert!(ensure_private_directory(&service).is_err());
+        assert!(open_service_directory(&root).is_err());
         assert_eq!(
             fs::metadata(&service_target).unwrap().mode() & 0o777,
             0o755,
@@ -1234,11 +1314,197 @@ mod tests {
             NEXT_TEST_SOCKET.fetch_add(1, Ordering::Relaxed),
         ));
         fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let cvb = root.join("cvb");
+        fs::create_dir(&cvb).unwrap();
+        fs::set_permissions(&cvb, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let service = cvb.join("service");
+        fs::create_dir(&service).unwrap();
+        fs::set_permissions(&service, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let directory = open_service_directory(&root).unwrap();
+
+        assert_eq!(fs::metadata(&cvb).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&service).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(directory.metadata().unwrap().mode() & 0o777, 0o700);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn runtime_directory_rejects_symlink_components() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "cvb-ipc-runtime-symlink-test-{}-{}",
+            std::process::id(),
+            NEXT_TEST_SOCKET.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir(&root).unwrap();
+
+        let runtime = root.join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let alias = root.join("runtime-link");
+        symlink(&runtime, &alias).unwrap();
+
+        assert!(open_service_directory(&alias).is_err());
+        assert!(
+            !runtime.join("cvb").exists(),
+            "a symlinked runtime path must be rejected before creating service directories"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn descriptor_lock_rejects_symlink_without_changing_target() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "cvb-ipc-lock-symlink-test-{}-{}",
+            std::process::id(),
+            NEXT_TEST_SOCKET.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let target = root.join("target");
+        fs::write(&target, b"must remain untouched").unwrap();
+        symlink(&target, root.join(LOCK_NAME)).unwrap();
+
+        let directory = File::open(&root).unwrap();
+        assert!(acquire_instance_lock(&directory).is_err());
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"must remain untouched",
+            "opening a symlinked lock must not modify its target"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lock_entry_replacement_is_detected_after_acquisition() {
+        let root = std::env::temp_dir().join(format!(
+            "cvb-ipc-lock-replacement-test-{}-{}",
+            std::process::id(),
+            NEXT_TEST_SOCKET.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let directory = File::open(&root).unwrap();
+        let lock = acquire_instance_lock(&directory).unwrap();
+        verify_instance_lock_entry(&directory, &lock).unwrap();
+
+        fs::remove_file(root.join(LOCK_NAME)).unwrap();
+        fs::write(root.join(LOCK_NAME), b"replacement").unwrap();
+
+        assert!(
+            verify_instance_lock_entry(&directory, &lock).is_err(),
+            "a replaced lock directory entry must not be mistaken for the locked inode"
+        );
+
+        drop(lock);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn descriptor_socket_binding_survives_directory_path_replacement() {
+        let root = std::env::temp_dir().join(format!(
+            "cvb-ipc-directory-replacement-test-{}-{}",
+            std::process::id(),
+            NEXT_TEST_SOCKET.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir(&root).unwrap();
+
+        let original = root.join("original");
+        let replacement = root.join("replacement");
+        let moved = root.join("moved");
+        fs::create_dir(&original).unwrap();
+        fs::create_dir(&replacement).unwrap();
+
+        let directory = File::open(&original).unwrap();
+        fs::rename(&original, &moved).unwrap();
+        fs::rename(&replacement, &original).unwrap();
+
+        let socket_path = descriptor_path(&directory, "anchor.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+
+        assert!(
+            fs::symlink_metadata(moved.join("anchor.sock"))
+                .unwrap()
+                .file_type()
+                .is_socket(),
+            "socket must be created in the directory held by the descriptor"
+        );
+        assert!(
+            !original.join("anchor.sock").exists(),
+            "replacement directory must not receive the socket"
+        );
+
+        drop(listener);
+        fs::remove_file(moved.join("anchor.sock")).unwrap();
+        drop(directory);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn socket_cleanup_preserves_replacement_socket() {
+        let root = std::env::temp_dir().join(format!(
+            "cvb-ipc-socket-replacement-test-{}-{}",
+            std::process::id(),
+            NEXT_TEST_SOCKET.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let directory = File::open(&root).unwrap();
+        let socket_path = descriptor_path(&directory, SOCKET_NAME);
+
+        let original = UnixListener::bind(&socket_path).unwrap();
+        let original_identity = socket_identity_at(&directory, SOCKET_NAME).unwrap();
+        drop(original);
+
+        fs::remove_file(root.join(SOCKET_NAME)).unwrap();
+
+        let replacement = UnixListener::bind(&socket_path).unwrap();
+        let replacement_identity = socket_identity_at(&directory, SOCKET_NAME).unwrap();
+        assert_ne!(original_identity, replacement_identity);
+
+        remove_socket_if_identity_at(&directory, SOCKET_NAME, original_identity).unwrap();
+
+        assert_eq!(
+            socket_identity_at(&directory, SOCKET_NAME).unwrap(),
+            replacement_identity,
+            "cleanup must preserve a replacement socket"
+        );
+
+        drop(replacement);
+        fs::remove_file(root.join(SOCKET_NAME)).unwrap();
+        drop(directory);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unsafe_runtime_permissions_are_rejected_before_creation() {
+        let root = std::env::temp_dir().join(format!(
+            "cvb-ipc-runtime-mode-test-{}-{}",
+            std::process::id(),
+            NEXT_TEST_SOCKET.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
 
-        ensure_private_directory(&root).unwrap();
-
-        assert_eq!(fs::metadata(&root).unwrap().mode() & 0o777, 0o700);
+        assert!(open_service_directory(&root).is_err());
+        assert!(
+            !root.join("cvb").exists(),
+            "unsafe runtime directory must be rejected before creating service resources"
+        );
 
         fs::remove_dir_all(root).unwrap();
     }
