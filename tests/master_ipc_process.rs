@@ -202,7 +202,7 @@ fn assert_peer_closed(stream: &mut UnixStream, reason: &str) {
     let mut byte = [0u8; 1];
     let result = stream.read(&mut byte);
     assert!(
-        matches!(result, Ok(0)),
+        matches!(&result, Ok(0)),
         "{reason}: expected the service to close the malformed connection, got {result:?}"
     );
 }
@@ -296,7 +296,6 @@ fn real_service_process_can_restart_on_the_same_runtime_directory() {
     service.stop();
 }
 
-
 #[test]
 fn malformed_frames_close_only_the_offending_connection() {
     let mut service = ServiceProcess::start();
@@ -313,14 +312,7 @@ fn malformed_frames_close_only_the_offending_connection() {
         ("oversized frame", MAGIC, VERSION, (MAX_FRAME_SIZE + 1) as u32),
     ] {
         let mut malformed = service.connect();
-        write_raw_header(
-            &mut malformed,
-            magic,
-            version,
-            PING,
-            10,
-            declared_length,
-        );
+        write_raw_header(&mut malformed, magic, version, PING, 10, declared_length);
         assert_peer_closed(&mut malformed, label);
         assert_status(
             request(&mut healthy, PING, 10, &registration.token),
@@ -336,14 +328,7 @@ fn malformed_frames_close_only_the_offending_connection() {
     assert_peer_closed(&mut truncated_header, "truncated header");
 
     let mut truncated_payload = service.connect();
-    write_raw_header(
-        &mut truncated_payload,
-        MAGIC,
-        VERSION,
-        PING,
-        11,
-        8,
-    );
+    write_raw_header(&mut truncated_payload, MAGIC, VERSION, PING, 11, 8);
     truncated_payload.write_all(&[0x5a; 3]).unwrap();
     truncated_payload.shutdown(std::net::Shutdown::Write).unwrap();
     assert_peer_closed(&mut truncated_payload, "truncated payload");
