@@ -1,0 +1,427 @@
+use nix::pty::{Winsize, openpty};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::process::CommandExt;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+use std::{os::fd::OwnedFd, os::unix::fs::PermissionsExt};
+
+static NEXT_RUNTIME: AtomicU64 = AtomicU64::new(1);
+const READY_PROMPT: &str = "__CVB_PROXY_READY__";
+
+struct TestRoot(PathBuf);
+
+impl TestRoot {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "cvb-proxy-lifecycle-{}-{}",
+            std::process::id(),
+            NEXT_RUNTIME.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(path.join("runtime")).unwrap();
+        fs::set_permissions(path.join("runtime"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(path.join("home")).unwrap();
+        fs::create_dir(path.join("config")).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn runtime(&self) -> PathBuf {
+        self.0.join("runtime")
+    }
+}
+
+impl Drop for TestRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ServiceProcess {
+    runtime: PathBuf,
+    log: PathBuf,
+    child: Child,
+}
+
+impl ServiceProcess {
+    fn start(runtime: &Path, log: &Path) -> Self {
+        let child = Command::new(env!("CARGO_BIN_EXE_cvb-service"))
+            .env("XDG_RUNTIME_DIR", runtime)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(File::create(log).unwrap()))
+            .spawn()
+            .expect("start real cvb-service process");
+
+        let mut service = Self {
+            runtime: runtime.to_path_buf(),
+            log: log.to_path_buf(),
+            child,
+        };
+        service.wait_until_ready();
+        service
+    }
+
+    fn socket_path(&self) -> PathBuf {
+        self.runtime.join("cvb/service/cvb.sock")
+    }
+
+    fn wait_until_ready(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!("cvb-service exited before becoming ready: {status}");
+            }
+            if self.socket_path().exists() && std::os::unix::net::UnixStream::connect(self.socket_path()).is_ok() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "cvb-service did not become ready");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn stop(&mut self) {
+        if self.child.try_wait().unwrap().is_none() {
+            let result = unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
+            assert_eq!(result, 0, "send SIGTERM to cvb-service");
+            let status = self.child.wait().unwrap();
+            assert!(status.success(), "cvb-service shutdown failed: {status}");
+        }
+        assert!(
+            !self.socket_path().exists(),
+            "cvb-service must remove its socket on clean shutdown"
+        );
+    }
+
+    fn restart(&mut self) {
+        self.stop();
+        // The old process has exited and released its lock. Start with a fresh
+        // log so session IDs reused by a new service process remain attributable.
+        fs::write(&self.log, "").unwrap();
+        *self = Self::start(&self.runtime, &self.log);
+    }
+
+    fn log_text(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    fn wait_for_revocation(&self, session_id: u64) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let needle = format!("event=session_revoked session_id={session_id}");
+        loop {
+            let log = self.log_text();
+            if log.contains(&needle) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "service did not revoke session {session_id}; log:\n{log}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for ServiceProcess {
+    fn drop(&mut self) {
+        if self.child.try_wait().unwrap().is_none() {
+            unsafe {
+                libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
+            }
+            let _ = self.child.wait();
+        }
+    }
+}
+
+struct ProxyProcess {
+    child: Child,
+    master: File,
+    debug_log: PathBuf,
+    output: Vec<u8>,
+}
+
+impl ProxyProcess {
+    fn start(root: &TestRoot, label: &str) -> Self {
+        let home = root.path().join("home");
+        let runtime = root.runtime();
+        let config = root.path().join("config");
+        let init = root.path().join(format!("{label}-init.sh"));
+        let history = root.path().join(format!("{label}-history"));
+        let parent_history = root.path().join(format!("{label}-parent-history"));
+        let cwd = root.path().join(format!("{label}-cwd"));
+        let debug_log = root.path().join(format!("{label}-proxy.log"));
+
+        fs::write(&init, format!("PS1='{READY_PROMPT} '\n")).unwrap();
+        for path in [&history, &parent_history, &cwd] {
+            fs::write(path, "").unwrap();
+        }
+
+        let bash_source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/cvb.bash");
+        let control_source =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/cvb-control.bash");
+        let bash_hash = Sha256::digest(fs::read(&bash_source).unwrap());
+        let bash_hash = bash_hash.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+
+        let winsize = Winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let pty = openpty(Some(&winsize), None).expect("create controlling test PTY");
+        let master = File::from(pty.master);
+        let slave = File::from(pty.slave);
+        let stdin = slave.try_clone().unwrap();
+        let stdout = slave.try_clone().unwrap();
+
+        let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cvb"));
+        command
+            .stdin(Stdio::from(stdin))
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(slave))
+            .env("HOME", &home)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("XDG_CONFIG_HOME", &config)
+            .env("CVB_INIT_FILE", &init)
+            .env("CVB_PARENT_HISTORY_FILE", &parent_history)
+            .env("CVB_HISTORY_FILE", &history)
+            .env("CVB_CWD_FILE", &cwd)
+            .env("CVB_BASH_SOURCE", &bash_source)
+            .env("CVB_BASH_SHA256", bash_hash)
+            .env("CVB_CONTROL_BASH_SOURCE", &control_source)
+            .env("CVB_DEBUG_LOG", &debug_log)
+            .env("TERM", "xterm-256color")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("DISPLAY")
+            .env_remove("BASH_ENV");
+
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let child = command.spawn().expect("start real CVB proxy process");
+        let mut proxy = Self {
+            child,
+            master,
+            debug_log,
+            output: Vec::new(),
+        };
+        proxy.wait_for_output(READY_PROMPT, Duration::from_secs(10));
+        proxy
+    }
+
+    fn read_available(&mut self) {
+        let mut buffer = [0u8; 4096];
+        loop {
+            match self.master.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => self.output.extend_from_slice(&buffer[..count]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                // Linux PTY masters report EIO after the slave side closes.
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                Err(error) => panic!("read CVB test PTY: {error}"),
+            }
+        }
+    }
+
+    fn wait_for_output(&mut self, needle: &str, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.read_available();
+            if self.output.windows(needle.len()).any(|window| window == needle.as_bytes()) {
+                return;
+            }
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!(
+                    "CVB exited before output {needle:?}: {status}\n{}",
+                    String::from_utf8_lossy(&self.output)
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {needle:?}\n{}",
+                String::from_utf8_lossy(&self.output)
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn send_line(&mut self, line: &str) {
+        let bytes = format!("{line}\n");
+        let mut offset = 0;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while offset < bytes.len() {
+            match self.master.write(&bytes.as_bytes()[offset..]) {
+                Ok(0) => panic!("write to CVB test PTY returned zero"),
+                Ok(count) => offset += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "timed out writing to CVB test PTY");
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("write to CVB test PTY: {error}"),
+            }
+        }
+    }
+
+    fn send_and_expect(&mut self, command: &str, output: &str) {
+        self.send_line(command);
+        self.wait_for_output(output, Duration::from_secs(5));
+    }
+
+    fn session_ids(&self) -> Vec<u64> {
+        fs::read_to_string(&self.debug_log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let value = line.split("event=master_ipc_registered session_id=Some(").nth(1)?;
+                value.split(')').next()?.parse().ok()
+            })
+            .collect()
+    }
+
+    fn wait_for_registration_count(&self, count: usize, timeout: Duration) -> Vec<u64> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let ids = self.session_ids();
+            if ids.len() >= count {
+                return ids;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "CVB did not reach registration {count}; observed {ids:?}\n{}",
+                fs::read_to_string(&self.debug_log).unwrap_or_default()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn kill_abruptly(&mut self) {
+        if self.child.try_wait().unwrap().is_none() {
+            let result = unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGKILL) };
+            assert_eq!(result, 0, "send SIGKILL to CVB proxy");
+            let _ = self.child.wait().unwrap();
+        }
+    }
+
+    fn exit_normally(&mut self) {
+        self.send_line("exit");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(0), "CVB proxy exited unexpectedly: {status}");
+                return;
+            }
+            assert!(Instant::now() < deadline, "CVB proxy did not exit after Bash exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for ProxyProcess {
+    fn drop(&mut self) {
+        if self.child.try_wait().unwrap().is_none() {
+            unsafe {
+                libc::kill(self.child.id() as libc::pid_t, libc::SIGKILL);
+            }
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[test]
+fn real_proxy_sessions_survive_peer_exit_and_master_restart_without_losing_the_pty() {
+    let root = TestRoot::new();
+    let runtime = root.runtime();
+    let service_log = root.path().join("service.log");
+    let mut service = ServiceProcess::start(&runtime, &service_log);
+
+    let mut first = ProxyProcess::start(&root, "first");
+    let mut second = ProxyProcess::start(&root, "second");
+    let first_ids = first.wait_for_registration_count(1, Duration::from_secs(8));
+    let second_ids = second.wait_for_registration_count(1, Duration::from_secs(8));
+    let first_id = first_ids[0];
+    let second_id = second_ids[0];
+
+    assert_ne!(
+        first_id, second_id,
+        "concurrent CVB proxies must receive distinct live session IDs"
+    );
+
+    first.send_and_expect(
+        "printf '%s\\n' CVB_PROXY_FIRST_BEFORE_KILL",
+        "CVB_PROXY_FIRST_BEFORE_KILL",
+    );
+    second.send_and_expect(
+        "printf '%s\\n' CVB_PROXY_SECOND_BEFORE_KILL",
+        "CVB_PROXY_SECOND_BEFORE_KILL",
+    );
+
+    // An abrupt proxy death must revoke only that proxy's registration.
+    first.kill_abruptly();
+    service.wait_for_revocation(first_id);
+    assert!(
+        !service
+            .log_text()
+            .contains(&format!("event=session_revoked session_id={second_id}")),
+        "killing one proxy must not revoke the other proxy's session"
+    );
+
+    second.send_and_expect(
+        "printf '%s\\n' CVB_PROXY_SECOND_AFTER_PEER_KILL",
+        "CVB_PROXY_SECOND_AFTER_PEER_KILL",
+    );
+
+    // Take the master down while the second proxy remains interactive.
+    service.stop();
+    second.send_and_expect(
+        "printf '%s\\n' CVB_PROXY_DURING_MASTER_OUTAGE",
+        "CVB_PROXY_DURING_MASTER_OUTAGE",
+    );
+
+    // Restart against the same runtime directory. The surviving proxy must
+    // register again; session IDs may restart with the service process, so
+    // registration count, not numeric inequality, proves a fresh handshake.
+    service.restart();
+    let registrations = second.wait_for_registration_count(2, Duration::from_secs(40));
+    assert_eq!(registrations.len(), 2, "expected exactly one fresh registration");
+
+    second.send_and_expect(
+        "printf '%s\\n' CVB_PROXY_AFTER_MASTER_RESTART",
+        "CVB_PROXY_AFTER_MASTER_RESTART",
+    );
+
+    // Normal shell exit closes the proxy socket and revokes the new session.
+    let restarted_id = registrations[1];
+    second.exit_normally();
+    service.wait_for_revocation(restarted_id);
+    service.stop();
+}
