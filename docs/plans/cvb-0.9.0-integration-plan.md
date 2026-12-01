@@ -1,6 +1,6 @@
 # CVB 0.9.0 Integration Plan
 
-Status: design baseline; implementation not started
+Status: Phase 1 implementation in progress; initial build and live lifecycle checks passed
 Base: `feat/session-registry` (includes the native Wayland clipboard prototype and completed Phase 3 session-registry hardening)
 Target: CVB 0.9.0
 
@@ -24,6 +24,30 @@ The 0.3 design work is historical and is not a release prerequisite.
 - The existing proxy already has a nonblocking, readiness-driven master IPC client. Clipboard requests must not turn the terminal proxy's poll loop into a blocking request/response path.
 - `ReportPasteGuard` already recognizes complete and fragmented CVB report pastes and suppresses them, but currently calls process-local recovery and the proxy prints a warning. This is the integration seam for silent recovery.
 - Bash integration emits a primary-prompt END marker and a continuation-prompt CONT marker. A Ctrl+C implementation must distinguish those states and must not mistake an empty continuation line for an empty primary prompt.
+
+## Phase 1 implementation progress
+
+Implemented on `feat/cvb-0.9-native-clipboard-integration`:
+
+- The production `cvb-service` binary now starts the native clipboard supervisor alongside authenticated session IPC.
+- The supervisor owns the existing native Wayland clipboard service and prefers EXT data-control with the existing WLR fallback.
+- Wayland connection failure is isolated from service startup; IPC remains available while the compositor is absent.
+- Clipboard owner thread failure is detected and retried with exponential backoff from 1 to 8 seconds. A successful connection resets the retry delay.
+- Service shutdown signals and joins the supervisor; the supervisor shuts down and joins its clipboard owner.
+- The standalone `clipboard_probe` remains available for diagnostics.
+- Added deterministic tests for retry backoff growth, cap and reset, plus supervisor startup/shutdown.
+
+Validated manually on the user's Arch/Wayland system:
+
+- With `WAYLAND_DISPLAY` and `WAYLAND_SOCKET` unset, the service reached `ipc_ready` and `started status=ready`, logged clipboard unavailability, and created its Unix IPC socket.
+- With the live compositor socket supplied, the service reached `clipboard_ready protocol=auto`.
+- SIGTERM exited cleanly and removed the IPC socket in both cases.
+
+Still outstanding before Phase 1 can close:
+
+- Rebuild and rerun the complete test suite after the latest retry-policy and warning-scope commits.
+- Exercise compositor disconnect/reconnect while the service remains running, or add an equivalent deterministic lifecycle test.
+- Inspect the actual Arch packaging recipe and remove `wl-clipboard` from runtime dependencies only after all production clipboard paths have moved to the service in later phases. The packaging recipe is not currently present at the repository root under the conventional `PKGBUILD` name.
 
 ## Target architecture
 
