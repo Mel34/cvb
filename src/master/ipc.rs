@@ -535,7 +535,18 @@ fn read_exact_interruptible(
         match stream.read(&mut bytes[offset..]) {
             Ok(0) if offset == 0 && allow_clean_eof => return Ok(false),
             Ok(0) => return Err("truncated IPC frame".into()),
-            Ok(count) => offset += count,
+            Ok(count) => {
+                offset += count;
+
+                // The peer may have exited while read() was blocked.
+                // An inherited socket descriptor must not let another
+                // process submit data after the original peer has died.
+                if let Some(pidfd) = peer_pidfd {
+                    if peer_process_exited(pidfd)? {
+                        return Ok(false);
+                    }
+                }
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error)
                 if error.kind() == io::ErrorKind::WouldBlock
@@ -1201,6 +1212,10 @@ mod tests {
             }
         }
 
+        // Give the server time to enter its next blocking socket read
+        // while the original peer is still alive.
+        thread::sleep(Duration::from_millis(50));
+
         // Report the child PID through the dedicated pipe. The original
         // process then exits without closing the inherited socket itself.
         let report = format!("INHERITED_PID={child_pid}\n");
@@ -1304,7 +1319,6 @@ mod tests {
         // The original connecting process exits, while its child retains
         // the inherited socket descriptor.
         assert!(helper.wait().unwrap().success());
-        wait_for_session_count(&server.registry, 0);
 
         // Only now allow the surviving process to attempt authentication.
         assert_eq!(
