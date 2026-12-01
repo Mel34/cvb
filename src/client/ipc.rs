@@ -205,7 +205,9 @@ impl SessionClient {
             return Err("CVB master IPC registration response request ID mismatch".into());
         }
         if response.payload.len() != REGISTER_RESPONSE_SIZE {
-            return Err("CVB master IPC registration response has an invalid payload length".into());
+            return Err(
+                "CVB master IPC registration response has an invalid payload length".into(),
+            );
         }
 
         let status = Status::from_wire(u16::from_be_bytes([
@@ -346,7 +348,8 @@ mod tests {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut request = [0u8; HEADER_SIZE + 0];
                 stream.read_exact(&mut request).unwrap();
-                let mut response = encode_frame(REGISTER | RESPONSE_BIT, 1, &[0; REGISTER_RESPONSE_SIZE]).unwrap();
+                let mut response =
+                    encode_frame(REGISTER | RESPONSE_BIT, 1, &[0; REGISTER_RESPONSE_SIZE]).unwrap();
                 response[0..4].copy_from_slice(&magic);
                 response[4..6].copy_from_slice(&version.to_be_bytes());
                 stream.write_all(&response).unwrap();
