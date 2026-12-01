@@ -179,6 +179,7 @@ struct ProxyProcess {
     child: Child,
     master: File,
     debug_log: PathBuf,
+    descriptor_inventory: PathBuf,
     output: Vec<u8>,
     sentinel: String,
     sentinel_sequence: usize,
@@ -194,6 +195,7 @@ impl ProxyProcess {
         let parent_history = root.path().join(format!("{label}-parent-history"));
         let cwd = root.path().join(format!("{label}-cwd"));
         let debug_log = root.path().join(format!("{label}-proxy.log"));
+        let descriptor_inventory = root.path().join(format!("{label}-child-fds"));
 
         fs::write(&init, format!("PS1='{READY_PROMPT} '\n")).unwrap();
         for path in [&history, &parent_history, &cwd] {
@@ -244,6 +246,7 @@ impl ProxyProcess {
             .env("CVB_BASH_SHA256", bash_hash)
             .env("CVB_CONTROL_BASH_SOURCE", &control_source)
             .env("CVB_DEBUG_LOG", &debug_log)
+            .env("CVB_FD_INVENTORY_FILE", &descriptor_inventory)
             .env("CVB_TEST_SENTINEL", format!("CVB_PROXY_{label}_SENTINEL"))
             .env("TERM", "xterm-256color")
             .env_remove("WAYLAND_DISPLAY")
@@ -268,6 +271,7 @@ impl ProxyProcess {
             child,
             master,
             debug_log,
+            descriptor_inventory,
             output: Vec::new(),
             sentinel: format!("CVB_PROXY_{label}_SENTINEL"),
             sentinel_sequence: 0,
@@ -346,6 +350,31 @@ impl ProxyProcess {
             self.sentinel_sequence
         ));
         self.wait_for_output(&expected, Duration::from_secs(5));
+    }
+
+    fn capture_child_descriptors(&mut self) -> Vec<(u32, String)> {
+        let marker = format!("CVB_FD_INVENTORY_READY_{}", self.sentinel_sequence);
+        self.send_line(&format!(
+            "ls -l /proc/$/fd > \"$CVB_FD_INVENTORY_FILE\"; printf '%s\\n' '{marker}'"
+        ));
+        self.wait_for_output(&marker, Duration::from_secs(5));
+        let inventory = fs::read_to_string(&self.descriptor_inventory)
+            .expect("read Bash child descriptor inventory");
+        inventory
+            .lines()
+            .map(|line| {
+                let (descriptor, target) = line
+                    .split_once(" -> ")
+                    .expect("descriptor inventory line contains a symlink target");
+                let fd = descriptor
+                    .split_whitespace()
+                    .last()
+                    .expect("descriptor inventory line contains a number")
+                    .parse()
+                    .expect("descriptor number is numeric");
+                (fd, target.to_string())
+            })
+            .collect()
     }
 
     fn session_ids(&self) -> Vec<u64> {
