@@ -67,7 +67,10 @@ impl ServiceProcess {
                     return;
                 }
             }
-            assert!(Instant::now() < deadline, "cvb-service did not become ready");
+            assert!(
+                Instant::now() < deadline,
+                "cvb-service did not become ready"
+            );
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -163,12 +166,7 @@ fn read_frame(stream: &mut UnixStream) -> (u16, u64, Vec<u8>) {
     )
 }
 
-fn request(
-    stream: &mut UnixStream,
-    operation: u16,
-    request_id: u64,
-    payload: &[u8],
-) -> Vec<u8> {
+fn request(stream: &mut UnixStream, operation: u16, request_id: u64, payload: &[u8]) -> Vec<u8> {
     write_frame(stream, operation, request_id, payload);
     let (response_operation, response_id, response_payload) = read_frame(stream);
     assert_eq!(response_operation, operation | RESPONSE_BIT);
@@ -179,7 +177,10 @@ fn request(
 fn register(stream: &mut UnixStream, request_id: u64) -> Registration {
     let payload = request(stream, REGISTER, request_id, &[]);
     assert_eq!(payload.len(), REGISTER_RESPONSE_SIZE);
-    assert_eq!(u16::from_be_bytes(payload[0..2].try_into().unwrap()), STATUS_OK);
+    assert_eq!(
+        u16::from_be_bytes(payload[0..2].try_into().unwrap()),
+        STATUS_OK
+    );
     assert_eq!(
         u16::from_be_bytes(payload[2..4].try_into().unwrap()),
         VERSION
@@ -209,7 +210,10 @@ fn real_service_process_isolates_sessions_and_revokes_independently() {
     assert_ne!(first.token, second.token);
 
     assert_status(request(&mut first_stream, PING, 2, &first.token), STATUS_OK);
-    assert_status(request(&mut second_stream, PING, 2, &second.token), STATUS_OK);
+    assert_status(
+        request(&mut second_stream, PING, 2, &second.token),
+        STATUS_OK,
+    );
 
     // A token issued to another connection must not authenticate here.
     assert_status(
