@@ -281,6 +281,7 @@ impl SessionClient {
             let error = io::Error::last_os_error();
             if error.raw_os_error() == Some(libc::EINPROGRESS)
                 || error.raw_os_error() == Some(libc::EAGAIN)
+                || error.raw_os_error() == Some(libc::EINTR)
             {
                 true
             } else {
@@ -387,20 +388,27 @@ impl SessionClient {
 
     fn finish_connect(&mut self) -> Result<(), String> {
         let mut socket_error: libc::c_int = 0;
-        let mut length = std::mem::size_of_val(&socket_error) as libc::socklen_t;
-        let result = unsafe {
-            libc::getsockopt(
-                self.stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_ERROR,
-                (&mut socket_error as *mut libc::c_int).cast::<libc::c_void>(),
-                &mut length,
-            )
-        };
-        if result != 0 {
+        loop {
+            let mut length = std::mem::size_of_val(&socket_error) as libc::socklen_t;
+            let result = unsafe {
+                libc::getsockopt(
+                    self.stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_ERROR,
+                    (&mut socket_error as *mut libc::c_int).cast::<libc::c_void>(),
+                    &mut length,
+                )
+            };
+            if result == 0 {
+                break;
+            }
+
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
             return Err(format!(
-                "cannot verify CVB master IPC connection: {}",
-                io::Error::last_os_error()
+                "cannot verify CVB master IPC connection: {error}"
             ));
         }
         if socket_error != 0 {
