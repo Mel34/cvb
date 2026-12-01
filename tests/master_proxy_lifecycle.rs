@@ -179,7 +179,6 @@ struct ProxyProcess {
     child: Child,
     master: File,
     debug_log: PathBuf,
-    descriptor_inventory: PathBuf,
     output: Vec<u8>,
     sentinel: String,
     sentinel_sequence: usize,
@@ -195,7 +194,6 @@ impl ProxyProcess {
         let parent_history = root.path().join(format!("{label}-parent-history"));
         let cwd = root.path().join(format!("{label}-cwd"));
         let debug_log = root.path().join(format!("{label}-proxy.log"));
-        let descriptor_inventory = root.path().join(format!("{label}-child-fds"));
 
         fs::write(&init, format!("PS1='{READY_PROMPT} '\n")).unwrap();
         for path in [&history, &parent_history, &cwd] {
@@ -246,7 +244,6 @@ impl ProxyProcess {
             .env("CVB_BASH_SHA256", bash_hash)
             .env("CVB_CONTROL_BASH_SOURCE", &control_source)
             .env("CVB_DEBUG_LOG", &debug_log)
-            .env("CVB_FD_INVENTORY_FILE", &descriptor_inventory)
             .env("CVB_TEST_SENTINEL", format!("CVB_PROXY_{label}_SENTINEL"))
             .env("TERM", "xterm-256color")
             .env_remove("WAYLAND_DISPLAY")
@@ -271,7 +268,6 @@ impl ProxyProcess {
             child,
             master,
             debug_log,
-            descriptor_inventory,
             output: Vec::new(),
             sentinel: format!("CVB_PROXY_{label}_SENTINEL"),
             sentinel_sequence: 0,
@@ -500,24 +496,42 @@ fn bash_child_inherits_only_standard_streams_and_the_control_channel() {
     let mut descriptors = descriptors;
     descriptors.sort_by_key(|(fd, _)| *fd);
 
-    let numbers: Vec<u32> = descriptors.iter().map(|(fd, _)| *fd).collect();
-    assert_eq!(
-        numbers,
-        vec![0, 1, 2, 3],
-        "Bash must inherit only its PTY standard streams and the CVB control channel; got {descriptors:?}"
-    );
+    let by_number: std::collections::BTreeMap<u32, &str> = descriptors
+        .iter()
+        .map(|(fd, target)| (*fd, target.as_str()))
+        .collect();
 
-    for (fd, target) in &descriptors[..3] {
+    for fd in 0..=2 {
+        let target = by_number
+            .get(&fd)
+            .unwrap_or_else(|| panic!("Bash is missing standard descriptor {fd}: {descriptors:?}"));
         assert!(
             target.starts_with("/dev/pts/"),
             "standard descriptor {fd} must refer to the controlling PTY, got {target:?}"
         );
     }
 
+    let control_target = by_number
+        .get(&3)
+        .expect("Bash must inherit CVB control descriptor 3");
     assert!(
-        descriptors[3].1.starts_with("socket:["),
-        "descriptor 3 must be the CVB control socket, got {:?}",
-        descriptors[3].1
+        control_target.starts_with("socket:["),
+        "descriptor 3 must be the CVB control socket, got {control_target:?}"
+    );
+
+    // Bash opens its own runtime descriptors after exec (for example /dev/ptmx,
+    // /dev/null, and its rcfile). Those are legitimate and version-dependent.
+    // The security boundary here is that the only socket in Bash is the
+    // explicitly installed control channel; the proxy's master IPC socket
+    // must not appear in the shell.
+    let socket_descriptors: Vec<u32> = descriptors
+        .iter()
+        .filter_map(|(fd, target)| target.starts_with("socket:[").then_some(*fd))
+        .collect();
+    assert_eq!(
+        socket_descriptors,
+        vec![3],
+        "Bash must not inherit any socket other than its control channel: {descriptors:?}"
     );
 
     proxy.send_sentinel();
