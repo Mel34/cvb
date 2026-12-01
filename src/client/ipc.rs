@@ -507,7 +507,7 @@ impl SessionClient {
                 }
                 WritePhase::ChunkQueued { end_offset } => {
                     *offset = *end_offset;
-                    *next_index = next_index.saturating_add(1);
+                    *next_index = (*next_index).saturating_add(1);
                     *phase = if *offset == bytes.len() {
                         WritePhase::AwaitingResponse
                     } else {
@@ -575,8 +575,7 @@ impl SessionClient {
                         .try_into()
                         .map_err(|_| "CVB clipboard read chunk index is invalid".to_string())?,
                 );
-                let assembler = assembler
-                    .as_mut()
+                let mut assembler = assembler
                     .ok_or_else(|| "CVB clipboard read metadata is missing".to_string())?;
                 assembler.push(index, &frame.payload[4..])?;
                 if assembler.remaining() == 0 {
@@ -587,7 +586,7 @@ impl SessionClient {
                         request_id,
                         deadline,
                         metadata_received: true,
-                        assembler,
+                        assembler: Some(assembler),
                     });
                 }
             }
