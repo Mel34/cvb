@@ -206,6 +206,15 @@ Add integration tests using the real service process and temporary runtime direc
 - Existing service unit tests already cover four concurrent connections, token isolation, duplicate registration, explicit and abrupt revocation, and the inherited-descriptor/pidfd attack. Existing client unit tests cover fragmented registration responses and partial writes. Phase 3 will retain those focused tests and add process-boundary coverage where it materially improves confidence rather than duplicating unit-only assertions.
 - Arch Linux validation completed: `cargo test --locked` passed (698 unit tests, 21 service tests, and 2 real-service-process integration tests); release builds for both binaries passed; `git diff --check` passed; the feature worktree was clean. Phase 3A is complete.
 
+**Phase 3B/3C hardening checkpoint — committed, local validation pending:**
+
+- Added a client IPC unit test requiring the master socket descriptor to carry `FD_CLOEXEC`, so it cannot leak into an executed program if future refactoring changes process setup.
+- Added malformed REGISTER-response cases for wrong operation, mismatched request ID, non-OK status, and inconsistent payload length. Each must fail registration and leave the client outside `Registered`.
+- Code inspection confirms `SessionClient::connect()` is called from the proxy, which is entered only in the `ForkptyResult::Parent` branch. The Bash child branch drops the parent control endpoint and execs Bash before the proxy creates any master IPC connection. The new close-on-exec test provides a second descriptor-leak guard.
+- Existing service tests already exercise inherited-socket duplication across fork: the original peer exits while a child retains the inherited descriptor, and the service must reject the child's attempt to reuse the dead peer's registration.
+- These additions are committed but not yet validated on Arch Linux. Next, add real CVB-proxy process coverage for registration and shell usability during service loss, then run the full suite.
+
+
 
 Required scenarios:
 - One terminal registers and receives a session ID.
@@ -267,8 +276,9 @@ Before implementing future focus, capture, clipboard, or transcript features, re
 5. Review the integration diff for parent-only ownership, service-unavailable behavior, reconnect handling, and shutdown ordering — completed by source review.
 6. Run live Arch Linux validation for service absence, continued PTY operation, late service availability, and service restart/re-registration — completed.
 7. Add a real-service-process integration harness for registration, token isolation, independent revocation, and service restart — implemented in `tests/master_ipc_process.rs`; local validation pending.
-8. Expand Phase 3 with actual client-process lifecycle, PTY child descriptor isolation, malformed-frame and poll/reconnect fault injection — next.
-9. Commit/push each checkpoint separately so failures can be isolated and reviewed.
+8. Add client-side close-on-exec and malformed-registration response regressions — implemented; local validation pending.
+9. Add real CVB proxy/PTY process coverage for service registration, service loss/restart, and continued shell usability — next.
+10. Commit/push each checkpoint separately so failures can be isolated and reviewed.
 
 ## 11. Phase 2 validation record
 
