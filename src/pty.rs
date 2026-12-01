@@ -2063,7 +2063,7 @@ mod master_ipc_poll_tests {
     }
 
     #[test]
-    fn failed_master_connection_schedules_bounded_retry_without_failing_proxy() {
+    fn master_ipc_failure_schedules_a_bounded_retry() {
         let started = Instant::now();
         let mut client: Option<SessionClient> = None;
         let mut backoff = ReconnectBackoff::default();
