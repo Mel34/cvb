@@ -1260,6 +1260,20 @@ mod tests {
     }
 
     #[test]
+    fn connection_permit_releases_capacity_on_drop() {
+        let active = Arc::new(AtomicUsize::new(0));
+        assert!(reserve_connection(&active));
+        assert_eq!(active.load(Ordering::Acquire), 1);
+
+        let permit = ConnectionPermit(Arc::clone(&active));
+        assert_eq!(active.load(Ordering::Acquire), 1);
+
+        drop(permit);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        assert!(reserve_connection(&active));
+    }
+
+    #[test]
     fn private_directory_rejects_symlinks_without_changing_targets() {
         use std::os::unix::fs::symlink;
 
