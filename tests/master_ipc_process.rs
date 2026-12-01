@@ -68,7 +68,11 @@ impl ServiceProcess {
             if self.socket_path().exists() {
                 // A bound socket can become visible just before the listener
                 // worker is accepting, so verify it with a real connection.
-                if UnixStream::connect(self.socket_path()).is_ok() {
+                if let Ok(probe) = UnixStream::connect(self.socket_path()) {
+                    drop(probe);
+                    // Let the accept worker consume the short-lived readiness
+                    // probe before tests begin filling the connection limit.
+                    thread::sleep(Duration::from_millis(20));
                     return;
                 }
             }
