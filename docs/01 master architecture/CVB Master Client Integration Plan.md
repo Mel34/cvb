@@ -1,6 +1,6 @@
 # CVB Master Client Integration Plan
 
-Status: planned
+Status: Phase 1 client module implemented; Phase 2 planned
 Branch context: `feat/session-registry`
 Scope: connect the existing CVB terminal proxy to the implemented master session registry.
 
@@ -159,33 +159,21 @@ Those are separate design and implementation decisions for later phases.
 
 ## 6. Implementation phases
 
-### Phase 1 — Client IPC module
+### Phase 1 — Client IPC module (implemented baseline)
 
-Create the client-side protocol implementation.
+The initial client module is present at `src/client/ipc.rs`, registered through `src/client/mod.rs`, and included from `src/main.rs`. It implements the v1 binary frame format, request IDs, REGISTER validation, authenticated PING/UNREGISTER, and a session ID/token held in `SessionClient`. The module has six focused unit tests, and the branch validation reported 693 Rust tests plus 21 service tests passing at the time of the integration handoff.
 
-Deliverables:
-- Unix socket connection using the established runtime socket path.
-- Version-1 frame encoder and bounded decoder.
-- Monotonic request-ID allocation.
-- REGISTER response validation.
-- Authenticated PING and UNREGISTER.
-- Explicit registered/disconnected state.
-- Bounded I/O and clear error classification.
-- Unit tests for framing, partial I/O, malformed responses, authentication payloads, and request correlation.
+**Important limitation:** this first implementation is synchronous. `UnixStream::connect`, `read_exact`, `write_all`, and socket read/write timeouts can block for up to two seconds. It is not safe to call from the PTY proxy's interactive poll loop as-is. Phase 2 must first refactor this transport into a nonblocking, readiness-driven state machine; do not simply call `SessionClient::connect()` from `proxy()`.
 
-Do not modify clipboard or capture behavior.
+### Phase 2 — Nonblocking transport and PTY proxy integration
 
-### Phase 2 — PTY proxy integration
+Deliverables, in this order:
 
-Connect the client module to the parent proxy lifecycle.
-
-Deliverables:
-- Connect/register only in the post-fork parent.
-- Add the service descriptor to the existing poll loop.
-- Handle service disconnect and reconnect without interrupting the shell.
-- Best-effort unregister on orderly shutdown.
-- Ensure no master descriptor or token is inherited by Bash.
-- Preserve terminal restoration, PTY child reaping, and descriptor-3 control behavior.
+1. **Refactor the client transport.** Replace synchronous connect/register/PING/UNREGISTER operations with nonblocking socket operations. Represent connection progress explicitly (`Disconnected`, `Connecting`, `Registering`, `Registered`, and terminal/failed state as appropriate). Preserve partial write offsets and partial frame reads across poll iterations. Handle `EINPROGRESS`, `EAGAIN`, `EWOULDBLOCK`, and `EINTR`; verify connect completion with `SO_ERROR`. Keep absolute deadlines for connect/registration/frame completion and capped exponential reconnect backoff with jitter. Do not add a background thread unless implementation inspection demonstrates that the existing poll loop cannot support the required state machine cleanly.
+2. **Integrate only in the post-fork parent.** In `src/pty.rs::run_pty()`, initialize the IPC client in `ForkptyResult::Parent`, after `forkpty()` has returned. The `Child` branch must not construct, receive, or inherit a master socket, session ID, or token. Keep the existing descriptor-3 control socketpair independent and unchanged.
+3. **Extend the existing proxy poll loop.** `proxy()` currently polls six descriptors: stdin, PTY master, signal pipe, descriptor-3 control socket, keyboard monitor, and keybind watcher. Add the master IPC descriptor when present, with requested events derived from client state. Process connect completion, partial writes, and readable response bytes without blocking. Handle `POLLERR`, `POLLHUP`, and `POLLNVAL` deliberately; remove/disable a failed descriptor before retrying so it cannot cause a busy loop. Include the next reconnect/deadline instant in the poll timeout calculation.
+4. **Degrade gracefully.** Service absence, restart, malformed response, or connection loss must never make `proxy()` fail or interrupt terminal input/output. Close the failed connection, discard its old token/session identity, and reconnect with a fresh REGISTER and fresh session ID. Do not queue future capture or clipboard operations in this phase.
+5. **Shutdown.** Stop retries when the proxy is exiting. An authenticated UNREGISTER may be attempted only as a bounded best-effort operation if it can be completed without delaying terminal restoration or child reaping. Closing the socket is authoritative and already causes server-side revocation; never block shutdown waiting for UNREGISTER.
 
 ### Phase 3 — Lifecycle and regression coverage
 
@@ -201,8 +189,12 @@ Required scenarios:
 - Service unavailable at CVB startup does not prevent a usable shell.
 - Service becomes available later and the client registers.
 - Service restarts while CVB remains open; the client registers a fresh session.
-- Failed or malformed registration responses never create a locally authenticated session.
-- Bash child has no master socket descriptor and receives no master token.
+- Registration and frame responses fragmented across arbitrary reads are reconstructed correctly.
+- Partial writes resume correctly after `EAGAIN`.
+- Connect, registration, and frame deadlines expire without stalling the PTY proxy.
+- Invalid magic/version/operation/request ID/status/payload length never creates a locally authenticated session.
+- Bash child has no master socket descriptor and receives no master token (inspect descriptors in the child-side test, not merely parent bookkeeping).
+- Master IPC `POLLHUP`/`POLLERR` is removed before reconnect and cannot cause a poll spin.
 - Existing control-channel, PTY, clipboard, and command lifecycle tests remain green.
 
 ## 7. Acceptance criteria
@@ -225,7 +217,8 @@ The integration is complete when:
 - **Linux requirement:** `SO_PEERPIDFD` is required by the current service. On kernels that do not support it, the service currently rejects clients. Preserve that explicit failure; do not silently weaken peer identity to PID-only checks as part of client integration.
 - **Socket path security:** use the exact runtime path and private-directory assumptions enforced by the service. Do not invent a fallback socket in `/tmp`.
 - **Fork safety:** create/connect the master socket only in the parent branch. Keep the child branch free of master client state.
-- **Poll-loop correctness:** service EOF/HUP handling must remove or disable the failed descriptor before retrying, avoiding a busy loop.
+- **Poll-loop correctness:** service EOF/HUP handling must remove or disable the failed descriptor before retrying, avoiding a busy loop. The current proxy has six polled descriptors; master IPC becomes an optional seventh.
+- **Current client limitation:** the initial `SessionClient` is blocking and must be refactored before PTY integration. Its current two-second socket timeouts are not an acceptable substitute for nonblocking poll integration.
 - **Shutdown ordering:** terminal restoration and child reaping take priority over a best-effort UNREGISTER.
 - **Protocol drift:** client and service constants should be tested against shared golden frames or equivalent cross-module tests so changes cannot silently desynchronize them.
 
@@ -240,8 +233,9 @@ Before implementing future focus, capture, clipboard, or transcript features, re
 ## 10. Execution order
 
 1. Review this plan against the current service implementation and agree on any corrections.
-2. Implement and test Phase 1 in isolation.
-3. Review the client module before changing the PTY proxy.
-4. Implement and test Phase 2.
-5. Run Phase 3 lifecycle tests and the existing regression suite.
-6. Commit/push each phase separately so failures can be isolated and reviewed.
+2. Review the implemented synchronous client module and its six focused tests.
+3. Refactor it into a nonblocking, readiness-driven transport and test partial I/O and deadlines independently.
+4. Review the transport before changing the PTY proxy.
+5. Integrate it into the post-fork parent and existing poll loop.
+6. Run Phase 3 lifecycle tests and the existing regression suite.
+7. Commit/push each checkpoint separately so failures can be isolated and reviewed.
