@@ -658,7 +658,8 @@ mod tests {
     fn connecting_deadline_expires_without_registering() {
         let client = client_in_state_with_expired_deadline(ConnectionState::Connecting);
 
-        let error = client.check_deadline(Instant::now()).unwrap_err();
+        let mut client = client;
+        let error = client.on_writable(Instant::now()).unwrap_err();
 
         assert_eq!(error, "CVB master IPC connection timed out");
         assert_eq!(client.state(), ConnectionState::Connecting);
@@ -669,7 +670,8 @@ mod tests {
     fn registration_deadline_expires_without_registering() {
         let client = client_in_state_with_expired_deadline(ConnectionState::Registering);
 
-        let error = client.check_deadline(Instant::now()).unwrap_err();
+        let mut client = client;
+        let error = client.on_readable(Instant::now()).unwrap_err();
 
         assert_eq!(error, "CVB master IPC registration timed out");
         assert_eq!(client.state(), ConnectionState::Registering);
