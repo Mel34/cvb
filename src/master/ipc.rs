@@ -1073,49 +1073,51 @@ fn handle_clipboard_read(
     request_id: u64,
     clipboard: &dyn ClipboardOperations,
 ) -> Result<(), String> {
-    let metadata = match clipboard.read_text() {
-        Ok(Some(bytes)) if bytes.len() <= clipboard_protocol::MAX_TRANSFER_SIZE => {
+    let bytes = match clipboard.read_text() {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            let metadata = clipboard_protocol::ReadMetadata {
+                status: clipboard_protocol::STATUS_UNAVAILABLE,
+                length: None,
+            };
+            return write_frame(
+                stream,
+                clipboard_protocol::CLIPBOARD_READ | RESPONSE_BIT,
+                request_id,
+                &metadata.encode()?,
+            );
+        }
+    };
+
+    let metadata = match bytes.as_ref() {
+        Some(bytes) if bytes.len() <= clipboard_protocol::MAX_TRANSFER_SIZE => {
             clipboard_protocol::ReadMetadata {
                 status: clipboard_protocol::STATUS_OK,
                 length: Some(bytes.len()),
             }
         }
-        Ok(None) => clipboard_protocol::ReadMetadata {
-            status: clipboard_protocol::STATUS_OK,
-            length: None,
-        },
-        Ok(Some(_)) => clipboard_protocol::ReadMetadata {
+        Some(_) => clipboard_protocol::ReadMetadata {
             status: clipboard_protocol::STATUS_TOO_LARGE,
             length: None,
         },
-        Err(_) => clipboard_protocol::ReadMetadata {
-            status: clipboard_protocol::STATUS_UNAVAILABLE,
+        None => clipboard_protocol::ReadMetadata {
+            status: clipboard_protocol::STATUS_OK,
             length: None,
         },
     };
-    let encoded = metadata.encode()?;
     write_frame(
         stream,
         clipboard_protocol::CLIPBOARD_READ | RESPONSE_BIT,
         request_id,
-        &encoded,
+        &metadata.encode()?,
     )?;
 
     if metadata.status != clipboard_protocol::STATUS_OK {
         return Ok(());
     }
-    let Some(bytes) = clipboard.read_text().ok().flatten() else {
-        // The first read established metadata; a clipboard owner can change
-        // between requests, so an absent second snapshot is a protocol error.
-        return if metadata.length == Some(0) {
-            Ok(())
-        } else {
-            Err("clipboard changed while preparing read response".into())
-        };
+    let Some(bytes) = bytes else {
+        return Ok(());
     };
-    if metadata.length != Some(bytes.len()) {
-        return Err("clipboard changed while preparing read response".into());
-    }
 
     let mut chunks = clipboard_protocol::ChunkCursor::new(&bytes)?;
     while let Some((index, chunk)) = chunks.next() {
