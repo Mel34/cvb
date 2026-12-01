@@ -1,5 +1,7 @@
 #[path = "../master/mod.rs"]
 mod master;
+#[path = "../clipboard_ipc.rs"]
+mod clipboard_ipc;
 // The shared module also contains probe-only entry points; the service binary
 // intentionally uses only the managed supervisor and its production engine.
 #[allow(dead_code)]
