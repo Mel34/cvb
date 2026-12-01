@@ -739,13 +739,13 @@ mod tests {
     fn nonblocking_writer_preserves_offset_across_partial_write_and_would_block() {
         struct ScriptedWriter {
             output: Vec<u8>,
-            block_once: bool,
+            calls: usize,
         }
 
         impl Write for ScriptedWriter {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                if self.block_once {
-                    self.block_once = false;
+                self.calls += 1;
+                if self.calls == 2 {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
                 let count = bytes.len().min(3);
@@ -761,12 +761,13 @@ mod tests {
         let expected = b"fragmented request frame";
         let mut writer = ScriptedWriter {
             output: Vec::new(),
-            block_once: true,
+            calls: 0,
         };
         let mut offset = 0;
 
         assert!(!write_pending(&mut writer, expected, &mut offset).unwrap());
-        assert_eq!(offset, 0);
+        assert_eq!(offset, 3);
+        assert_eq!(writer.output, expected[..3]);
         assert!(write_pending(&mut writer, expected, &mut offset).unwrap());
         assert_eq!(offset, expected.len());
         assert_eq!(writer.output, expected);
