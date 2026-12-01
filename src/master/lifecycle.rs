@@ -12,6 +12,9 @@ pub(super) fn run() -> Result<(), String> {
     pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&signals), None)
         .map_err(|error| format!("unable to block shutdown signals: {error}"))?;
 
+    // Clipboard availability is optional: its supervisor reconnects in the
+    // background and must never prevent authenticated session IPC startup.
+    let clipboard = crate::wayland_clipboard::start_supervisor()?;
     let service = super::ipc::Server::start()?;
 
     logging::event(
