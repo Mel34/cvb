@@ -107,6 +107,16 @@ Only `cvb-service` owns a Wayland data-control connection/source. CVB terminal c
 
 Implementation contract (approved design baseline; wire implementation follows in small testable batches):
 
+Phase 2 batch 1 is now pushed:
+
+- Added `src/clipboard_ipc.rs`, shared by the client and service binaries.
+- Defined the additive clipboard operation IDs and bounded status vocabulary without changing REGISTER/UNREGISTER/PING or the existing protocol version.
+- Centralized the 64 KiB frame ceiling, 16 MiB transfer ceiling, 60 KiB canonical chunk size, two-transfer admission target, four-entry request queue target and transfer deadlines.
+- Added explicit read metadata that distinguishes no clipboard offer from an empty clipboard payload.
+- Added borrowed chunk production and bounded ordered chunk assembly, including exact declared-length validation.
+- Added tests for absent/empty/nonempty metadata, invalid metadata, zero-length payloads, exact 16 MiB boundary, chunk ordering, duplicate/empty/oversized/short chunks and incomplete transfers.
+- These are protocol primitives only: server dispatch, authenticated service bridge, nonblocking client state machine and end-to-end IPC tests remain to be implemented. The temporary module-level dead-code allowances are limited to this in-progress integration and should be removed when the primitives are wired into both sides.
+
 **Authentication and compatibility**
 
 - Keep the existing Unix socket, peer UID/PID checks, registered connection identity and constant-time 32-byte session-token comparison.
