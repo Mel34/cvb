@@ -888,6 +888,8 @@ trait ManagedClipboard {
     fn is_finished(&self) -> bool;
     fn join_finished(&mut self) -> Result<(), String>;
     fn shutdown(&mut self) -> Result<(), String>;
+    fn read_text(&self) -> Result<Option<Vec<u8>>, String>;
+    fn write_text(&self, bytes: Vec<u8>) -> Result<(), String>;
 }
 
 impl ManagedClipboard for Service {
@@ -901,6 +903,14 @@ impl ManagedClipboard for Service {
 
     fn shutdown(&mut self) -> Result<(), String> {
         self.stop()
+    }
+
+    fn read_text(&self) -> Result<Option<Vec<u8>>, String> {
+        Service::read_text(self)
+    }
+
+    fn write_text(&self, bytes: Vec<u8>) -> Result<(), String> {
+        Service::write_text(self, bytes)
     }
 }
 
@@ -1128,6 +1138,14 @@ mod tests {
             self.shutdowns.fetch_add(1, Ordering::AcqRel);
             Ok(())
         }
+
+        fn read_text(&self) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+
+        fn write_text(&self, _bytes: Vec<u8>) -> Result<(), String> {
+            Ok(())
+        }
     }
 
     #[test]
@@ -1139,8 +1157,10 @@ mod tests {
         let start_attempts = Arc::clone(&attempts);
         let service_shutdowns = Arc::clone(&shutdowns);
 
+        let (_request_sender, request_receiver) = mpsc::sync_channel(1);
         run_managed_with(
             Arc::clone(&shutdown),
+            request_receiver,
             move || {
                 let attempt = start_attempts.fetch_add(1, Ordering::AcqRel);
                 if attempt == 0 {
