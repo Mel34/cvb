@@ -523,7 +523,12 @@ impl ReconnectBackoff {
 
         let random = NEXT_JITTER
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                Some(value.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407))
+                Some(
+                    value
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407)
+                        .wrapping_add(std::process::id() as u64),
+                )
             })
             .unwrap_or(0);
         let spread = base_ms * RECONNECT_JITTER_PERCENT / 100;
