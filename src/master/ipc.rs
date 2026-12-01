@@ -1474,6 +1474,10 @@ mod tests {
 
     impl TestServer {
         fn start() -> Self {
+            Self::start_with_clipboard(Arc::new(UnavailableClipboard))
+        }
+
+        fn start_with_clipboard(clipboard: Arc<dyn ClipboardOperations>) -> Self {
             let path = std::env::temp_dir().join(format!(
                 "cvb-ipc-test-{}-{}.sock",
                 std::process::id(),
@@ -1489,7 +1493,12 @@ mod tests {
             let thread_registry = Arc::clone(&registry);
 
             let thread = thread::spawn(move || {
-                run_listener_with_registry(listener, thread_shutdown, thread_registry)
+                run_listener_with_services(
+                    listener,
+                    thread_shutdown,
+                    thread_registry,
+                    clipboard,
+                )
             });
 
             Self {
@@ -1569,6 +1578,151 @@ mod tests {
         }
 
         assert_eq!(registry.session_count(), expected);
+    }
+
+    struct TestClipboard {
+        bytes: Mutex<Option<Vec<u8>>>,
+    }
+
+    impl TestClipboard {
+        fn new(bytes: Option<Vec<u8>>) -> Self {
+            Self {
+                bytes: Mutex::new(bytes),
+            }
+        }
+    }
+
+    impl ClipboardOperations for TestClipboard {
+        fn read_text(&self) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.bytes.lock().unwrap().clone())
+        }
+
+        fn write_text(&self, bytes: Vec<u8>) -> Result<(), String> {
+            *self.bytes.lock().unwrap() = Some(bytes);
+            Ok(())
+        }
+    }
+
+    fn read_test_frame(stream: &mut UnixStream) -> Frame {
+        let shutdown = AtomicBool::new(false);
+        read_frame(stream, &shutdown, None, None, FRAME_TIMEOUT)
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn authenticated_clipboard_read_returns_metadata_and_ordered_chunks() {
+        let expected = vec![0x6d; clipboard_protocol::MAX_CHUNK_SIZE + 17];
+        let clipboard = Arc::new(TestClipboard::new(Some(expected.clone())));
+        let server = TestServer::start_with_clipboard(clipboard);
+        let mut stream = UnixStream::connect(&server.path).unwrap();
+        let (_, token) = register_test_client(&mut stream);
+
+        write_frame(
+            &mut stream,
+            clipboard_protocol::CLIPBOARD_READ,
+            22,
+            &token,
+        )
+        .unwrap();
+
+        let metadata_frame = read_test_frame(&mut stream);
+        assert_eq!(
+            metadata_frame.operation,
+            clipboard_protocol::CLIPBOARD_READ | RESPONSE_BIT
+        );
+        assert_eq!(metadata_frame.request_id, 22);
+        let metadata = clipboard_protocol::ReadMetadata::decode(&metadata_frame.payload).unwrap();
+        assert_eq!(metadata.status, clipboard_protocol::STATUS_OK);
+        assert_eq!(metadata.length, Some(expected.len()));
+
+        let mut assembler = clipboard_protocol::ChunkAssembler::new(expected.len()).unwrap();
+        while assembler.remaining() > 0 {
+            let frame = read_test_frame(&mut stream);
+            assert_eq!(
+                frame.operation,
+                clipboard_protocol::CLIPBOARD_READ | RESPONSE_BIT
+            );
+            assert_eq!(frame.request_id, 22);
+            let index = u32::from_be_bytes(frame.payload[..4].try_into().unwrap());
+            assembler.push(index, &frame.payload[4..]).unwrap();
+        }
+        assert_eq!(assembler.finish().unwrap(), expected);
+    }
+
+    #[test]
+    fn authenticated_clipboard_write_assembles_chunks_before_publication() {
+        let clipboard = Arc::new(TestClipboard::new(None));
+        let server = TestServer::start_with_clipboard(clipboard.clone());
+        let mut stream = UnixStream::connect(&server.path).unwrap();
+        let (_, token) = register_test_client(&mut stream);
+        let expected = vec![0x3c; clipboard_protocol::MAX_CHUNK_SIZE + 31];
+
+        let mut begin = token.to_vec();
+        begin.extend_from_slice(&(expected.len() as u32).to_be_bytes());
+        write_frame(
+            &mut stream,
+            clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
+            23,
+            &begin,
+        )
+        .unwrap();
+
+        let mut cursor = clipboard_protocol::ChunkCursor::new(&expected).unwrap();
+        while let Some((index, chunk)) = cursor.next() {
+            let mut payload = Vec::with_capacity(4 + chunk.len());
+            payload.extend_from_slice(&index.to_be_bytes());
+            payload.extend_from_slice(chunk);
+            write_frame(
+                &mut stream,
+                clipboard_protocol::CLIPBOARD_WRITE_CHUNK,
+                23,
+                &payload,
+            )
+            .unwrap();
+        }
+
+        let response = read_test_frame(&mut stream);
+        assert_eq!(
+            response.operation,
+            clipboard_protocol::CLIPBOARD_WRITE_BEGIN | RESPONSE_BIT
+        );
+        assert_eq!(response.request_id, 23);
+        assert_eq!(
+            u16::from_be_bytes(response.payload[..2].try_into().unwrap()),
+            clipboard_protocol::STATUS_OK
+        );
+        assert_eq!(*clipboard.bytes.lock().unwrap(), Some(expected));
+    }
+
+    #[test]
+    fn clipboard_operations_reject_unregistered_and_wrong_token_clients() {
+        let server = TestServer::start_with_clipboard(Arc::new(TestClipboard::new(None)));
+        let mut unregistered = UnixStream::connect(&server.path).unwrap();
+        let response = test_request(
+            &mut unregistered,
+            clipboard_protocol::CLIPBOARD_READ,
+            30,
+            &[0; TOKEN_SIZE],
+        );
+        assert_eq!(
+            u16::from_be_bytes(response.payload[..2].try_into().unwrap()),
+            STATUS_NOT_REGISTERED
+        );
+
+        let mut registered = UnixStream::connect(&server.path).unwrap();
+        let (_, mut token) = register_test_client(&mut registered);
+        token[0] ^= 0x80;
+        let response = test_request(
+            &mut registered,
+            clipboard_protocol::CLIPBOARD_READ,
+            31,
+            &token,
+        );
+        assert_eq!(
+            u16::from_be_bytes(response.payload[..2].try_into().unwrap()),
+            STATUS_INVALID_TOKEN
+        );
     }
 
     #[test]
