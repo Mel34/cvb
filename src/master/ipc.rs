@@ -368,16 +368,25 @@ fn run_listener_with_registry(
 ) -> Result<(), String> {
     let active = Arc::new(AtomicUsize::new(0));
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    let mut accept_error = None;
+    let mut worker_panicked = false;
 
     while !shutdown.load(Ordering::Acquire) {
-        workers.retain(|worker| {
-            if worker.is_finished() {
-                let _ = worker.thread().id();
-                false
+        let mut index = 0;
+        while index < workers.len() {
+            if workers[index].is_finished() {
+                let worker = workers.swap_remove(index);
+                if worker.join().is_err() {
+                    worker_panicked = true;
+                    super::logging::event(
+                        "ipc_client_worker_panicked",
+                        "client worker panicked during execution",
+                    );
+                }
             } else {
-                true
+                index += 1;
             }
-        });
+        }
 
         match listener.accept() {
             Ok((stream, _)) => {
@@ -411,18 +420,57 @@ fn run_listener_with_registry(
                 thread::sleep(Duration::from_millis(10));
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(format!("IPC accept failed: {error}")),
+            Err(error) => {
+                accept_error = Some(format!("IPC accept failed: {error}"));
+                shutdown.store(true, Ordering::Release);
+                break;
+            }
         }
     }
 
     for worker in workers {
-        let _ = worker.join();
+        if worker.join().is_err() {
+            worker_panicked = true;
+            super::logging::event(
+                "ipc_client_worker_panicked",
+                "client worker panicked during shutdown",
+            );
+        }
     }
 
-    Ok(())
+    match accept_error {
+        Some(error) if worker_panicked => {
+            Err(format!("{error}; one or more IPC client workers panicked"))
+        }
+        Some(error) => Err(error),
+        None if worker_panicked => Err("one or more IPC client workers panicked".into()),
+        None => Ok(()),
+    }
 }
 
 struct ConnectionPermit(Arc<AtomicUsize>);
+
+struct SessionRevocationGuard {
+    registry: Arc<SessionRegistry>,
+    connection_id: u64,
+}
+
+impl Drop for SessionRevocationGuard {
+    fn drop(&mut self) {
+        match self.registry.revoke(self.connection_id) {
+            Ok(Some(id)) => {
+                super::logging::event("session_revoked", &format!("session_id={id}"));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                super::logging::event(
+                    "session_revocation_error",
+                    &format!("connection_id={} {error}", self.connection_id),
+                );
+            }
+        }
+    }
+}
 
 impl Drop for ConnectionPermit {
     fn drop(&mut self) {
@@ -746,6 +794,12 @@ fn handle_client(
     // cannot keep the original process's session alive.
     let peer_pidfd = peer_pidfd(&stream)?;
 
+    // Revocation must also happen if client handling unwinds through a panic.
+    let _session_guard = SessionRevocationGuard {
+        registry: Arc::clone(&registry),
+        connection_id,
+    };
+
     let result = (|| -> Result<(), String> {
         let registration_deadline = Instant::now() + REGISTRATION_TIMEOUT;
         let mut registered = false;
@@ -857,10 +911,6 @@ fn handle_client(
 
         Ok(())
     })();
-
-    if let Some(id) = registry.revoke(connection_id)? {
-        super::logging::event("session_revoked", &format!("session_id={id}"));
-    }
 
     result
 }
