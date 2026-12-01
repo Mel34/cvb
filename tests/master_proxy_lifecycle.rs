@@ -303,7 +303,7 @@ impl ProxyProcess {
         let expected = format!("{}_{}", self.sentinel, self.sentinel_sequence);
         self.send_line(&format!(
             "printf '%s_%s\\n' \"$CVB_TEST_SENTINEL\" {}",
-            self.sentinel_sequence, self.sentinel_sequence
+            self.sentinel_sequence
         ));
         self.wait_for_output(&expected, Duration::from_secs(5));
     }
