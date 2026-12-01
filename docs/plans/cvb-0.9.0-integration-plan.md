@@ -1,6 +1,6 @@
 # CVB 0.9.0 Integration Plan
 
-Status: Phase 1 complete; Phase 2 ready to begin
+Status: Phase 1 complete; Phase 2 in progress
 Base: `feat/session-registry` (includes the native Wayland clipboard prototype and completed Phase 3 session-registry hardening)
 Target: CVB 0.9.0
 
@@ -45,7 +45,7 @@ Validated manually on the user's Arch/Wayland system:
 - With the live compositor socket supplied, the service reached `clipboard_ready protocol=auto`.
 - SIGTERM exited cleanly and removed the IPC socket in both cases.
 
-Latest local validation (reported 2026-12-01):
+Latest local validation (reported 2026-12-01, before client transport batch 3):
 
 - `cargo fmt --check`: passed.
 - `cargo test --locked`: all 789 tests passed across the reported test binaries (26 + 704 + 48 + 6 + 5).
@@ -107,8 +107,7 @@ Only `cvb-service` owns a Wayland data-control connection/source. CVB terminal c
 
 Implementation contract (approved design baseline; wire implementation follows in small testable batches):
 
-Phase 2 batch 1 is now pushed:
-Phase 2 batch 2 is now pushed:
+Server-side batches 1–2 are implemented and validated. Client transport batch 3 is pushed; local validation is pending.
 
 - Added an authenticated clipboard backend interface to the IPC server and connected the production server to the native clipboard supervisor.
 - The supervisor now exposes a bounded four-entry request queue for clipboard reads and writes. It accepts requests only while a Wayland owner is ready; requests admitted just before owner loss are failed and drained rather than replayed after reconnect.
@@ -119,7 +118,10 @@ Phase 2 batch 2 is now pushed:
 - Read and write transfers share the two-slot global admission counter. Reads use one clipboard snapshot and deadline-bounded response writes; writes enforce an absolute receive deadline and do not publish partial or malformed data.
 - The supervisor request queue is bounded at four. A readiness gate prevents requests from being queued while the owner is unavailable; requests racing with owner loss are rejected and drained rather than replayed after reconnect.
 - Added the shared transfer module to the diagnostic `clipboard_probe` binary as well as both production binaries, so every target compiling the native supervisor sees the same limits.
-- Client-side nonblocking transfer state machine and end-to-end production client integration remain outstanding. These server operations are not yet reachable through the normal CVB CLI.
+- Added a nonblocking client-side clipboard transfer state machine to the existing authenticated `SessionClient`: read metadata and ordered chunks are validated and assembled under the 16 MiB cap; writes stream one bounded chunk frame at a time without building a second full-size framed copy.
+- Client transfer responses validate operation and request IDs, distinguish absent from empty offers, retain an absolute transfer deadline, and surface completion through a result API. The proxy poll timeout now accounts for active transfer deadlines.
+- Added client tests for multi-frame reads, absent/empty offers, authenticated ordered multi-chunk writes, mismatched request IDs and transfer expiry. These changes are pushed but have not yet been validated on the user's build.
+- The client transfer API is not yet connected to the proxy's capture/publication flow. End-to-end production client integration remains outstanding.
 
 
 - Added `src/clipboard_ipc.rs`, shared by the client and service binaries.
@@ -128,7 +130,7 @@ Phase 2 batch 2 is now pushed:
 - Added explicit read metadata that distinguishes no clipboard offer from an empty clipboard payload.
 - Added borrowed chunk production and bounded ordered chunk assembly, including exact declared-length validation.
 - Added tests for absent/empty/nonempty metadata, invalid metadata, zero-length payloads, exact 16 MiB boundary, chunk ordering, duplicate/empty/oversized/short chunks and incomplete transfers.
-- These are protocol primitives only: server dispatch, authenticated service bridge, nonblocking client state machine and end-to-end IPC tests remain to be implemented. The temporary module-level dead-code allowances are limited to this in-progress integration and should be removed when the primitives are wired into both sides.
+- The protocol primitives are now consumed by both server dispatch and the client transfer state machine. Proxy capture/publication integration, end-to-end production tests and final removal of transitional dead-code allowances remain outstanding.
 
 **Authentication and compatibility**
 
