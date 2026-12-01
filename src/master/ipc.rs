@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAGIC: &[u8; 4] = b"CVBI";
 const VERSION: u16 = 1;
@@ -17,6 +17,8 @@ const MAX_FRAME_SIZE: usize = 64 * 1024;
 const MAX_CONNECTIONS: usize = 64;
 const READ_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(5);
+const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 const REGISTER: u16 = 1;
 const UNREGISTER: u16 = 2;
@@ -518,12 +520,17 @@ fn read_exact_interruptible(
     shutdown: &AtomicBool,
     allow_clean_eof: bool,
     peer_pidfd: Option<std::os::fd::RawFd>,
+    deadline: Option<Instant>,
 ) -> Result<bool, String> {
     let mut offset = 0;
 
     while offset < bytes.len() {
         if shutdown.load(Ordering::Acquire) {
             return Ok(false);
+        }
+
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err("IPC read deadline exceeded".into());
         }
 
         if let Some(pidfd) = peer_pidfd {
@@ -565,10 +572,39 @@ fn read_frame(
     stream: &mut UnixStream,
     shutdown: &AtomicBool,
     peer_pidfd: Option<std::os::fd::RawFd>,
+    registration_deadline: Option<Instant>,
+    frame_timeout: Duration,
 ) -> Result<Option<Frame>, String> {
     let mut header = [0u8; HEADER_SIZE];
 
-    if !read_exact_interruptible(stream, &mut header, shutdown, true, peer_pidfd)? {
+    // Registered clients may remain idle indefinitely. For unregistered
+    // clients, the first byte must arrive before the registration deadline.
+    if !read_exact_interruptible(
+        stream,
+        &mut header[..1],
+        shutdown,
+        true,
+        peer_pidfd,
+        registration_deadline,
+    )? {
+        return Ok(None);
+    }
+
+    // Once a frame starts, its completion deadline is absolute. Slow
+    // incremental writes cannot keep a connection occupied indefinitely.
+    let frame_deadline = Instant::now() + frame_timeout;
+    let deadline = registration_deadline
+        .map(|registration| registration.min(frame_deadline))
+        .unwrap_or(frame_deadline);
+
+    if !read_exact_interruptible(
+        stream,
+        &mut header[1..],
+        shutdown,
+        false,
+        peer_pidfd,
+        Some(deadline),
+    )? {
         return Ok(None);
     }
 
@@ -590,7 +626,16 @@ fn read_frame(
     }
 
     let mut payload = vec![0u8; length];
-    if length > 0 && !read_exact_interruptible(stream, &mut payload, shutdown, false, peer_pidfd)? {
+    if length > 0
+        && !read_exact_interruptible(
+            stream,
+            &mut payload,
+            shutdown,
+            false,
+            peer_pidfd,
+            Some(deadline),
+        )?
+    {
         return Ok(None);
     }
 
@@ -702,8 +747,21 @@ fn handle_client(
     let peer_pidfd = peer_pidfd(&stream)?;
 
     let result = (|| -> Result<(), String> {
+        let registration_deadline = Instant::now() + REGISTRATION_TIMEOUT;
+        let mut registered = false;
+
         while !shutdown.load(Ordering::Acquire) {
-            let Some(frame) = read_frame(&mut stream, &shutdown, Some(peer_pidfd.as_raw_fd()))?
+            let Some(frame) = read_frame(
+                &mut stream,
+                &shutdown,
+                Some(peer_pidfd.as_raw_fd()),
+                if registered {
+                    None
+                } else {
+                    Some(registration_deadline)
+                },
+                FRAME_TIMEOUT,
+            )?
             else {
                 break;
             };
@@ -732,6 +790,8 @@ fn handle_client(
                             continue;
                         }
                     };
+
+                    registered = true;
 
                     let mut response = [0u8; REGISTER_RESPONSE_SIZE];
                     response[0..2].copy_from_slice(&STATUS_OK.to_be_bytes());
@@ -888,7 +948,9 @@ mod tests {
         write_frame(stream, operation, request_id, payload).unwrap();
 
         let shutdown = AtomicBool::new(false);
-        read_frame(stream, &shutdown, None).unwrap().unwrap()
+        read_frame(stream, &shutdown, None, None, FRAME_TIMEOUT)
+            .unwrap()
+            .unwrap()
     }
 
     fn register_test_client(stream: &mut UnixStream) -> (u64, [u8; TOKEN_SIZE]) {
@@ -960,6 +1022,45 @@ mod tests {
         assert_eq!(&header[6..8], &REGISTER.to_be_bytes());
         assert_eq!(&header[8..16], &0x0102030405060708u64.to_be_bytes());
         assert_eq!(&header[16..20], &3u32.to_be_bytes());
+    }
+
+    #[test]
+    fn read_frame_deadlines_bound_registration_and_partial_frames() {
+        let timeout = Duration::from_millis(60);
+
+        // An unregistered client that sends nothing must be disconnected.
+        let mut idle = UnixStream::pair().unwrap();
+        idle.0
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+
+        let started = Instant::now();
+        let result = read_frame(
+            &mut idle.0,
+            &AtomicBool::new(false),
+            None,
+            Some(started + timeout),
+            Duration::from_secs(1),
+        );
+
+        assert!(result.is_err());
+        assert!(started.elapsed() >= timeout);
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // Sending the beginning of a frame must not reset its deadline.
+        let mut partial = UnixStream::pair().unwrap();
+        partial
+            .0
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        partial.1.write_all(&MAGIC[..1]).unwrap();
+
+        let started = Instant::now();
+        let result = read_frame(&mut partial.0, &AtomicBool::new(false), None, None, timeout);
+
+        assert!(result.is_err());
+        assert!(started.elapsed() >= timeout);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
