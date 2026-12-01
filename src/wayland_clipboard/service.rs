@@ -823,37 +823,85 @@ const CHECK_INTERVAL: Duration = Duration::from_millis(100);
 #[derive(Debug)]
 struct RetryBackoff {
     next: Duration,
+    maximum: Duration,
 }
 
 impl Default for RetryBackoff {
     fn default() -> Self {
-        Self { next: MIN_RETRY }
+        Self::new(MIN_RETRY, MAX_RETRY)
     }
 }
 
 impl RetryBackoff {
+    fn new(minimum: Duration, maximum: Duration) -> Self {
+        Self {
+            next: minimum,
+            maximum,
+        }
+    }
+
     fn next_delay(&mut self) -> Duration {
         let delay = self.next;
-        self.next = (self.next * 2).min(MAX_RETRY);
+        self.next = (self.next * 2).min(self.maximum);
         delay
     }
 
-    fn reset(&mut self) {
-        self.next = MIN_RETRY;
+    fn reset(&mut self, minimum: Duration) {
+        self.next = minimum;
+    }
+}
+
+trait ManagedClipboard {
+    fn is_finished(&self) -> bool;
+    fn join_finished(&mut self) -> Result<(), String>;
+    fn shutdown(&mut self) -> Result<(), String>;
+}
+
+impl ManagedClipboard for Service {
+    fn is_finished(&self) -> bool {
+        self.is_finished()
+    }
+
+    fn join_finished(&mut self) -> Result<(), String> {
+        self.join_finished()
+    }
+
+    fn shutdown(&mut self) -> Result<(), String> {
+        self.stop()
     }
 }
 
 fn run_managed(shutdown: Arc<AtomicBool>) -> Result<(), String> {
-    let mut retry = RetryBackoff::default();
+    run_managed_with(
+        shutdown,
+        || Service::start(Preference::Auto),
+        MIN_RETRY,
+        MAX_RETRY,
+        CHECK_INTERVAL,
+    )
+}
+
+fn run_managed_with<S, F>(
+    shutdown: Arc<AtomicBool>,
+    mut start: F,
+    minimum_retry: Duration,
+    maximum_retry: Duration,
+    check_interval: Duration,
+) -> Result<(), String>
+where
+    S: ManagedClipboard,
+    F: FnMut() -> Result<S, String>,
+{
+    let mut retry = RetryBackoff::new(minimum_retry, maximum_retry);
 
     while !shutdown.load(Ordering::Acquire) {
-        match Service::start(Preference::Auto) {
+        match start() {
             Ok(mut service) => {
                 eprintln!("CVB_SERVICE event=clipboard_ready protocol=auto");
-                retry.reset();
+                retry.reset(minimum_retry);
 
                 while !shutdown.load(Ordering::Acquire) && !service.is_finished() {
-                    thread::sleep(CHECK_INTERVAL);
+                    thread::sleep(check_interval);
                 }
 
                 if shutdown.load(Ordering::Acquire) {
@@ -881,7 +929,7 @@ fn run_managed(shutdown: Arc<AtomicBool>) -> Result<(), String> {
         let retry_delay = retry.next_delay();
         let mut waited = Duration::ZERO;
         while waited < retry_delay && !shutdown.load(Ordering::Acquire) {
-            let interval = CHECK_INTERVAL.min(retry_delay - waited);
+            let interval = check_interval.min(retry_delay - waited);
             thread::sleep(interval);
             waited += interval;
         }
@@ -1001,6 +1049,64 @@ mod tests {
         retry.reset();
 
         assert_eq!(retry.next_delay(), Duration::from_secs(1));
+    }
+
+    struct FakeClipboard {
+        finished: bool,
+        shutdowns: Arc<AtomicUsize>,
+    }
+
+    impl ManagedClipboard for FakeClipboard {
+        fn is_finished(&self) -> bool {
+            self.finished
+        }
+
+        fn join_finished(&mut self) -> Result<(), String> {
+            Err("simulated compositor disconnect".into())
+        }
+
+        fn shutdown(&mut self) -> Result<(), String> {
+            self.shutdowns.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn supervisor_reconnects_after_clipboard_owner_disconnects() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let start_shutdown = Arc::clone(&shutdown);
+        let start_attempts = Arc::clone(&attempts);
+        let service_shutdowns = Arc::clone(&shutdowns);
+
+        run_managed_with(
+            Arc::clone(&shutdown),
+            move || {
+                let attempt = start_attempts.fetch_add(1, Ordering::AcqRel);
+                if attempt == 0 {
+                    Ok(FakeClipboard {
+                        finished: true,
+                        shutdowns: Arc::clone(&service_shutdowns),
+                    })
+                } else {
+                    // Model a successful reconnect, then request supervisor
+                    // shutdown while the replacement owner is healthy.
+                    start_shutdown.store(true, Ordering::Release);
+                    Ok(FakeClipboard {
+                        finished: false,
+                        shutdowns: Arc::clone(&service_shutdowns),
+                    })
+                }
+            },
+            Duration::from_millis(1),
+            Duration::from_millis(2),
+            Duration::from_millis(1),
+        )
+        .unwrap();
+
+        assert_eq!(attempts.load(Ordering::Acquire), 2);
+        assert_eq!(shutdowns.load(Ordering::Acquire), 1);
     }
 
     #[test]
