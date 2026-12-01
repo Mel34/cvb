@@ -314,7 +314,12 @@ fn malformed_frames_close_only_the_offending_connection() {
     for (label, magic, version, declared_length) in [
         ("invalid magic", b"NOPE", VERSION, 0),
         ("unsupported version", MAGIC, VERSION + 1, 0),
-        ("oversized frame", MAGIC, VERSION, (MAX_FRAME_SIZE + 1) as u32),
+        (
+            "oversized frame",
+            MAGIC,
+            VERSION,
+            (MAX_FRAME_SIZE + 1) as u32,
+        ),
     ] {
         let mut malformed = service.connect();
         write_raw_header(&mut malformed, magic, version, PING, 10, declared_length);
@@ -329,13 +334,17 @@ fn malformed_frames_close_only_the_offending_connection() {
     // failure. Half-close the client write side so the server observes it.
     let mut truncated_header = service.connect();
     truncated_header.write_all(&MAGIC[..7]).unwrap();
-    truncated_header.shutdown(std::net::Shutdown::Write).unwrap();
+    truncated_header
+        .shutdown(std::net::Shutdown::Write)
+        .unwrap();
     assert_peer_closed(&mut truncated_header, "truncated header");
 
     let mut truncated_payload = service.connect();
     write_raw_header(&mut truncated_payload, MAGIC, VERSION, PING, 11, 8);
     truncated_payload.write_all(&[0x5a; 3]).unwrap();
-    truncated_payload.shutdown(std::net::Shutdown::Write).unwrap();
+    truncated_payload
+        .shutdown(std::net::Shutdown::Write)
+        .unwrap();
     assert_peer_closed(&mut truncated_payload, "truncated payload");
 
     // The original session remains authenticated and a fresh connection can
@@ -397,10 +406,7 @@ fn unsupported_operations_and_bad_requests_do_not_poison_sessions() {
         STATUS_NOT_REGISTERED,
     );
     let fresh = register(&mut unregistered, 6);
-    assert_status(
-        request(&mut unregistered, PING, 7, &fresh.token),
-        STATUS_OK,
-    );
+    assert_status(request(&mut unregistered, PING, 7, &fresh.token), STATUS_OK);
 
     drop(unregistered);
     drop(registered);
@@ -418,7 +424,10 @@ fn invalid_tokens_and_duplicate_registration_preserve_the_original_session() {
         vec![0x5a; TOKEN_SIZE - 1],
         vec![0x5a; TOKEN_SIZE + 1],
     ] {
-        assert_status(request(&mut stream, PING, 2, &invalid), STATUS_INVALID_TOKEN);
+        assert_status(
+            request(&mut stream, PING, 2, &invalid),
+            STATUS_INVALID_TOKEN,
+        );
     }
 
     let mut wrong_token = registration.token;
@@ -430,10 +439,7 @@ fn invalid_tokens_and_duplicate_registration_preserve_the_original_session() {
 
     // A second REGISTER on the same connection must not replace its original
     // token or create a second session.
-    assert_status(
-        request(&mut stream, REGISTER, 4, &[]),
-        STATUS_BAD_REQUEST,
-    );
+    assert_status(request(&mut stream, REGISTER, 4, &[]), STATUS_BAD_REQUEST);
     assert_status(
         request(&mut stream, PING, 5, &registration.token),
         STATUS_OK,
@@ -453,10 +459,7 @@ fn invalid_tokens_and_duplicate_registration_preserve_the_original_session() {
         STATUS_NOT_REGISTERED,
     );
     let replacement = register(&mut fresh, 8);
-    assert_status(
-        request(&mut fresh, PING, 9, &replacement.token),
-        STATUS_OK,
-    );
+    assert_status(request(&mut fresh, PING, 9, &replacement.token), STATUS_OK);
 
     drop(fresh);
     service.stop();
