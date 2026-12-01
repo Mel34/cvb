@@ -787,7 +787,7 @@ impl Supervisor {
     pub(super) fn start() -> Result<Self, String> {
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
-        let (sender, receiver) = mpsc::sync_channel(TRANSFER_QUEUE_CAPACITY);
+        let (sender, receiver) = mpsc::sync_channel(crate::clipboard_ipc::TRANSFER_QUEUE_CAPACITY);
         let ready = Arc::new(Mutex::new(false));
         let thread_ready = Arc::clone(&ready);
         let thread = thread::Builder::new()
@@ -814,7 +814,7 @@ impl Supervisor {
             mpsc::TrySendError::Disconnected(_) => "clipboard supervisor is stopping".to_string(),
         })?;
         drop(ready);
-        response.recv_timeout(Duration::from_secs(TRANSFER_TIMEOUT_SECS))
+        response.recv_timeout(Duration::from_secs(crate::clipboard_ipc::TRANSFER_TIMEOUT_SECS))
             .map_err(|error| format!("clipboard read request timed out: {error}"))?
     }
 
