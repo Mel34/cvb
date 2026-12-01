@@ -1,6 +1,6 @@
 # CVB Master Client Integration Plan
 
-Status: Phase 2 validated on Arch Linux; Phase 3A real-service process integration tests added; local validation pending
+Status: Phase 2 and Phase 3A validated on Arch Linux; Phase 3B/3C lifecycle and adversarial coverage in progress
 Branch context: `feat/session-registry`
 Scope: connect the existing CVB terminal proxy to the implemented master session registry.
 
@@ -204,7 +204,7 @@ Add integration tests using the real service process and temporary runtime direc
 - The first scenario registers two independent socket connections against the real service process, verifies distinct session IDs and tokens, authenticates each connection, rejects cross-session token use, confirms a failed authentication does not damage the legitimate session, explicitly unregisters one session, and verifies the other remains usable.
 - The second scenario stops and restarts the actual service process against the same runtime directory, then verifies that the restarted service accepts a fresh registration and authentication.
 - Existing service unit tests already cover four concurrent connections, token isolation, duplicate registration, explicit and abrupt revocation, and the inherited-descriptor/pidfd attack. Existing client unit tests cover fragmented registration responses and partial writes. Phase 3 will retain those focused tests and add process-boundary coverage where it materially improves confidence rather than duplicating unit-only assertions.
-- These new integration tests have been committed but have **not yet been compiled or run locally**. Validate them on the user's Arch Linux environment before treating Phase 3A as complete.
+- Arch Linux validation completed: `cargo test --locked` passed (698 unit tests, 21 service tests, and 2 real-service-process integration tests); release builds for both binaries passed; `git diff --check` passed; the feature worktree was clean. Phase 3A is complete.
 
 
 Required scenarios:
