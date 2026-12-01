@@ -540,6 +540,11 @@ impl SessionClient {
                 }
 
                 if !metadata_received {
+                    if frame.payload.len() == 2 {
+                        let status = u16::from_be_bytes([frame.payload[0], frame.payload[1]]);
+                        self.clipboard_result = Some(Err(clipboard_status_error(status)));
+                        return Ok(());
+                    }
                     let metadata = ReadMetadata::decode(&frame.payload)?;
                     if metadata.status != clipboard_ipc::STATUS_OK {
                         self.clipboard_result = Some(Err(clipboard_status_error(metadata.status)));
