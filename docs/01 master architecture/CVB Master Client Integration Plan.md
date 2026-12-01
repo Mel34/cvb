@@ -1,6 +1,6 @@
 # CVB Master Client Integration Plan
 
-Status: Phase 1 client module implemented; Phase 2 planned
+Status: Phase 2 implementation pushed; local validation pending
 Branch context: `feat/session-registry`
 Scope: connect the existing CVB terminal proxy to the implemented master session registry.
 
@@ -163,9 +163,19 @@ Those are separate design and implementation decisions for later phases.
 
 The initial client module is present at `src/client/ipc.rs`, registered through `src/client/mod.rs`, and included from `src/main.rs`. It implements the v1 binary frame format, request IDs, REGISTER validation, authenticated PING/UNREGISTER, and a session ID/token held in `SessionClient`. The module has six focused unit tests, and the branch validation reported 693 Rust tests plus 21 service tests passing at the time of the integration handoff.
 
-**Important limitation:** this first implementation is synchronous. `UnixStream::connect`, `read_exact`, `write_all`, and socket read/write timeouts can block for up to two seconds. It is not safe to call from the PTY proxy's interactive poll loop as-is. Phase 2 must first refactor this transport into a nonblocking, readiness-driven state machine; do not simply call `SessionClient::connect()` from `proxy()`.
+**Historical limitation (resolved in Phase 2):** the initial client implementation used synchronous connect/read/write operations and could block the interactive proxy. The current implementation replaces that path with a nonblocking, readiness-driven state machine.
 
 ### Phase 2 — Nonblocking transport and PTY proxy integration
+
+**Current implementation checkpoint — pushed, local validation pending:**
+
+- The client transport is now nonblocking and readiness-driven. It preserves partial writes and reads, verifies connect completion through `SO_ERROR`, handles interrupted/would-block operations, and enforces connect/registration deadlines.
+- The PTY proxy creates the master client only inside the post-fork parent path. The Bash child never constructs or inherits the master socket or token.
+- The existing six-descriptor proxy poll loop now includes the master socket as an optional seventh descriptor. Requested write readiness follows the client state; reconnect and connection deadlines contribute to the poll timeout.
+- Master connection failure, timeout, EOF, `POLLERR`, `POLLHUP`, and `POLLNVAL` discard the old client and schedule a bounded retry. The IPC descriptor is removed before the next poll, preventing a persistent-HUP busy loop.
+- Successful registration resets the capped reconnect backoff. The service remains optional; failures are recorded through the existing debug log and do not fail the proxy.
+- Proxy shutdown closes the client socket without waiting for UNREGISTER. Socket closure remains authoritative for service-side revocation and cannot delay terminal restoration or child reaping.
+- Added focused PTY tests for reconnect-deadline poll bounds and retry scheduling. Full local validation and service-backed lifecycle tests remain outstanding.
 
 Deliverables, in this order:
 
@@ -232,10 +242,10 @@ Before implementing future focus, capture, clipboard, or transcript features, re
 
 ## 10. Execution order
 
-1. Review this plan against the current service implementation and agree on any corrections.
-2. Review the implemented synchronous client module and its six focused tests.
-3. Refactor it into a nonblocking, readiness-driven transport and test partial I/O and deadlines independently.
-4. Review the transport before changing the PTY proxy.
-5. Integrate it into the post-fork parent and existing poll loop.
-6. Run Phase 3 lifecycle tests and the existing regression suite.
+1. Review the plan against the current service implementation — completed.
+2. Implement the nonblocking client transport and focused partial-I/O/deadline tests — completed and locally validated (9 client IPC tests; 696 main tests; 21 service tests; both release binaries; formatting and diff checks).
+3. Integrate the client into the post-fork parent and existing PTY poll loop — implemented and pushed; local validation pending.
+4. Validate the new PTY poll/retry tests and rerun the complete Rust/service test suites and release builds.
+5. Review the integration diff for parent-only ownership, service-unavailable behavior, reconnect handling, and shutdown ordering.
+6. Add and run Phase 3 service-backed lifecycle tests.
 7. Commit/push each checkpoint separately so failures can be isolated and reviewed.
