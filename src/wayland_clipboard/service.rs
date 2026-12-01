@@ -885,7 +885,6 @@ fn run_managed(shutdown: Arc<AtomicBool>) -> Result<(), String> {
             thread::sleep(interval);
             waited += interval;
         }
-
     }
 
     Ok(())
