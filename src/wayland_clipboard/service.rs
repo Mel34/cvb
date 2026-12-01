@@ -724,6 +724,20 @@ impl Service {
             .map_err(|error| format!("clipboard write request timed out: {error}"))?
     }
 
+    fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+
+    fn join_finished(&mut self) -> Result<(), String> {
+        let Some(thread) = self.thread.take() else {
+            return Ok(());
+        };
+
+        thread
+            .join()
+            .map_err(|_| "clipboard service thread panicked".to_string())?
+    }
+
     fn stop(&mut self) -> Result<(), String> {
         let Some(thread) = self.thread.take() else {
             return Ok(());
@@ -755,6 +769,103 @@ impl Drop for Service {
             eprintln!("CVB: {error}");
         }
     }
+}
+
+pub(super) struct Supervisor {
+    shutdown: Arc<AtomicBool>,
+    thread: Option<JoinHandle<Result<(), String>>>,
+}
+
+impl Supervisor {
+    pub(super) fn start() -> Result<Self, String> {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let thread_shutdown = Arc::clone(&shutdown);
+        let thread = thread::Builder::new()
+            .name("cvb-wayland-supervisor".into())
+            .spawn(move || run_managed(thread_shutdown))
+            .map_err(|error| format!("clipboard supervisor startup failed: {error}"))?;
+
+        Ok(Self {
+            shutdown,
+            thread: Some(thread),
+        })
+    }
+
+    pub(super) fn shutdown(mut self) -> Result<(), String> {
+        self.stop()
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        self.shutdown.store(true, Ordering::Release);
+
+        let Some(thread) = self.thread.take() else {
+            return Ok(());
+        };
+
+        thread
+            .join()
+            .map_err(|_| "clipboard supervisor thread panicked".to_string())?
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        if let Err(error) = self.stop() {
+            eprintln!("CVB_SERVICE event=clipboard_supervisor_shutdown_error error={error}");
+        }
+    }
+}
+
+fn run_managed(shutdown: Arc<AtomicBool>) -> Result<(), String> {
+    const MIN_RETRY: Duration = Duration::from_secs(1);
+    const MAX_RETRY: Duration = Duration::from_secs(8);
+    const CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+    let mut retry = MIN_RETRY;
+
+    while !shutdown.load(Ordering::Acquire) {
+        match Service::start(Preference::Auto) {
+            Ok(mut service) => {
+                eprintln!("CVB_SERVICE event=clipboard_ready protocol=auto");
+                retry = MIN_RETRY;
+
+                while !shutdown.load(Ordering::Acquire) && !service.is_finished() {
+                    thread::sleep(CHECK_INTERVAL);
+                }
+
+                if shutdown.load(Ordering::Acquire) {
+                    if let Err(error) = service.shutdown() {
+                        // A compositor may disappear at the same moment as
+                        // service shutdown. The supervisor is already stopping;
+                        // report the condition without turning it into a fatal
+                        // cvb-service failure.
+                        eprintln!("CVB_SERVICE event=clipboard_shutdown_notice error={error}");
+                    }
+                    return Ok(());
+                }
+
+                if let Err(error) = service.join_finished() {
+                    eprintln!("CVB_SERVICE event=clipboard_disconnected error={error}");
+                } else {
+                    eprintln!("CVB_SERVICE event=clipboard_stopped reason=owner_exited");
+                }
+            }
+            Err(error) => {
+                eprintln!("CVB_SERVICE event=clipboard_unavailable error={error}");
+            }
+        }
+
+        let mut waited = Duration::ZERO;
+        while waited < retry && !shutdown.load(Ordering::Acquire) {
+            let interval = CHECK_INTERVAL.min(retry - waited);
+            thread::sleep(interval);
+            waited += interval;
+        }
+
+        retry = (retry * 2).min(MAX_RETRY);
+    }
+
+    Ok(())
 }
 
 pub(super) fn lifecycle_check(preference: Preference) -> Result<(), String> {
