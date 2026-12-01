@@ -43,11 +43,26 @@ Validated manually on the user's Arch/Wayland system:
 - With the live compositor socket supplied, the service reached `clipboard_ready protocol=auto`.
 - SIGTERM exited cleanly and removed the IPC socket in both cases.
 
+Latest local validation (reported 2026-12-01):
+
+- `cargo fmt --check`: passed.
+- `cargo test --locked`: all 787 tests passed across the reported test binaries (25 + 704 + 47 + 6 + 5).
+- `cargo build --release --locked --bin cvb-service`: passed.
+- `cargo build --release --locked --bin cvb`: passed.
+- `git diff --check`: passed.
+- `git status --short --branch`: clean; feature branch tracks origin.
+
+Packaging audit:
+
+- The Arch recipe is maintained locally at `~/Projects/cvb/PKGBUILD`, not in the repository.
+- It currently builds both `cvb` and `cvb-service`.
+- It declares `depends=('bash' 'wl-clipboard')`.
+- Keeping `wl-clipboard` is correct for now: `src/clipboard.rs` still launches `wl-paste` in `snapshot_clipboard_with` and `wl-copy` in `write_clipboard`. The native service supervisor is integrated, but production CLI clipboard read/write/recovery is not yet routed through it.
+
 Still outstanding before Phase 1 can close:
 
-- Rebuild and rerun the complete test suite after the latest retry-policy and warning-scope commits.
 - Exercise compositor disconnect/reconnect while the service remains running, or add an equivalent deterministic lifecycle test.
-- Inspect the actual Arch packaging recipe and remove `wl-clipboard` from runtime dependencies only after all production clipboard paths have moved to the service in later phases. The packaging recipe is not currently present at the repository root under the conventional `PKGBUILD` name.
+- Migrate the legacy CLI clipboard snapshot/publication paths in `src/clipboard.rs` to authenticated service IPC in Phases 2–3. Until then, keep `wl-clipboard` in the user's local Arch package dependencies.
 
 ## Target architecture
 
