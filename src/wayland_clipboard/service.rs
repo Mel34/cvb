@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -805,16 +805,26 @@ impl Supervisor {
 
     pub(super) fn read_text(&self) -> Result<Option<Vec<u8>>, String> {
         let (reply, response) = mpsc::sync_channel(1);
-        let ready = self.ready.lock().map_err(|_| "clipboard readiness lock poisoned".to_string())?;
+        let ready = self
+            .ready
+            .lock()
+            .map_err(|_| "clipboard readiness lock poisoned".to_string())?;
         if !*ready {
             return Err("clipboard owner is unavailable".into());
         }
-        self.sender.try_send(SupervisorRequest::ReadText(reply)).map_err(|error| match error {
-            mpsc::TrySendError::Full(_) => "clipboard service busy".to_string(),
-            mpsc::TrySendError::Disconnected(_) => "clipboard supervisor is stopping".to_string(),
-        })?;
+        self.sender
+            .try_send(SupervisorRequest::ReadText(reply))
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => "clipboard service busy".to_string(),
+                mpsc::TrySendError::Disconnected(_) => {
+                    "clipboard supervisor is stopping".to_string()
+                }
+            })?;
         drop(ready);
-        response.recv_timeout(Duration::from_secs(crate::clipboard_ipc::TRANSFER_TIMEOUT_SECS))
+        response
+            .recv_timeout(Duration::from_secs(
+                crate::clipboard_ipc::TRANSFER_TIMEOUT_SECS,
+            ))
             .map_err(|error| format!("clipboard read request timed out: {error}"))?
     }
 
@@ -827,12 +837,19 @@ impl Supervisor {
         if !*ready {
             return Err("clipboard owner is unavailable".into());
         }
-        self.sender.try_send(SupervisorRequest::WriteText(bytes, reply)).map_err(|error| match error {
-            mpsc::TrySendError::Full(_) => "clipboard service busy".to_string(),
-            mpsc::TrySendError::Disconnected(_) => "clipboard supervisor is stopping".to_string(),
-        })?;
+        self.sender
+            .try_send(SupervisorRequest::WriteText(bytes, reply))
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => "clipboard service busy".to_string(),
+                mpsc::TrySendError::Disconnected(_) => {
+                    "clipboard supervisor is stopping".to_string()
+                }
+            })?;
         drop(ready);
-        response.recv_timeout(Duration::from_secs(crate::clipboard_ipc::TRANSFER_TIMEOUT_SECS))
+        response
+            .recv_timeout(Duration::from_secs(
+                crate::clipboard_ipc::TRANSFER_TIMEOUT_SECS,
+            ))
             .map_err(|error| format!("clipboard write request timed out: {error}"))?
     }
 
@@ -962,7 +979,9 @@ where
     while !shutdown.load(Ordering::Acquire) {
         match start() {
             Ok(mut service) => {
-                *ready.lock().map_err(|_| "clipboard readiness lock poisoned".to_string())? = true;
+                *ready
+                    .lock()
+                    .map_err(|_| "clipboard readiness lock poisoned".to_string())? = true;
                 eprintln!("CVB_SERVICE event=clipboard_ready protocol=auto");
                 retry.reset();
 
@@ -983,7 +1002,9 @@ where
                     }
                 }
 
-                *ready.lock().map_err(|_| "clipboard readiness lock poisoned".to_string())? = false;
+                *ready
+                    .lock()
+                    .map_err(|_| "clipboard readiness lock poisoned".to_string())? = false;
                 if shutdown.load(Ordering::Acquire) {
                     if let Err(error) = service.shutdown() {
                         // A compositor may disappear at the same moment as
@@ -1021,7 +1042,8 @@ where
         let retry_delay = retry.next_delay();
         let deadline = std::time::Instant::now() + retry_delay;
         while std::time::Instant::now() < deadline && !shutdown.load(Ordering::Acquire) {
-            let interval = check_interval.min(deadline.saturating_duration_since(std::time::Instant::now()));
+            let interval =
+                check_interval.min(deadline.saturating_duration_since(std::time::Instant::now()));
             match requests.recv_timeout(interval) {
                 Ok(SupervisorRequest::ReadText(reply)) => {
                     let _ = reply.send(Err("clipboard owner is unavailable".into()));
