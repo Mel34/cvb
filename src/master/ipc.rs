@@ -376,13 +376,7 @@ fn run_listener_with_registry(
         while index < workers.len() {
             if workers[index].is_finished() {
                 let worker = workers.swap_remove(index);
-                if worker.join().is_err() {
-                    worker_panicked = true;
-                    super::logging::event(
-                        "ipc_client_worker_panicked",
-                        "client worker panicked during execution",
-                    );
-                }
+                worker_panicked |= join_client_worker(worker, "execution");
             } else {
                 index += 1;
             }
@@ -429,13 +423,7 @@ fn run_listener_with_registry(
     }
 
     for worker in workers {
-        if worker.join().is_err() {
-            worker_panicked = true;
-            super::logging::event(
-                "ipc_client_worker_panicked",
-                "client worker panicked during shutdown",
-            );
-        }
+        worker_panicked |= join_client_worker(worker, "shutdown");
     }
 
     match accept_error {
@@ -445,6 +433,18 @@ fn run_listener_with_registry(
         Some(error) => Err(error),
         None if worker_panicked => Err("one or more IPC client workers panicked".into()),
         None => Ok(()),
+    }
+}
+
+fn join_client_worker(worker: JoinHandle<()>, phase: &str) -> bool {
+    if worker.join().is_err() {
+        super::logging::event(
+            "ipc_client_worker_panicked",
+            &format!("client worker panicked during {phase}"),
+        );
+        true
+    } else {
+        false
     }
 }
 
@@ -1192,6 +1192,37 @@ mod tests {
         assert!(registry.revoke(10).unwrap().is_some());
         assert_eq!(registry.revoke(10).unwrap(), None);
         assert_eq!(registry.session_count(), 0);
+    }
+
+    #[test]
+    fn session_guard_revokes_registration_during_unwinding() {
+        let registry = Arc::new(SessionRegistry::default());
+        registry.register(10, 1000, 1234).unwrap();
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe({
+            let registry = Arc::clone(&registry);
+            move || {
+                let _guard = SessionRevocationGuard {
+                    registry,
+                    connection_id: 10,
+                };
+                panic!("simulated client worker panic");
+            }
+        }));
+
+        assert!(result.is_err());
+        assert_eq!(registry.session_count(), 0);
+    }
+
+    #[test]
+    fn client_worker_join_reports_panics() {
+        let successful = thread::spawn(|| {});
+        assert!(!join_client_worker(successful, "test"));
+
+        let panicking = thread::spawn(|| {
+            panic!("simulated client worker panic");
+        });
+        assert!(join_client_worker(panicking, "test"));
     }
 
     #[test]
