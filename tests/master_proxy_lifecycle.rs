@@ -355,7 +355,7 @@ impl ProxyProcess {
     fn capture_child_descriptors(&mut self) -> Vec<(u32, String)> {
         let marker = format!("CVB_FD_INVENTORY_READY_{}", self.sentinel_sequence);
         self.send_line(&format!(
-            "ls -l /proc/$/fd > \"$CVB_FD_INVENTORY_FILE\"; printf '%s\\n' '{marker}'"
+            "ls -l /proc/$BASHPID/fd > \"$CVB_FD_INVENTORY_FILE\"; printf '%s\\n' '{marker}'"
         ));
         self.wait_for_output(&marker, Duration::from_secs(5));
         let inventory = fs::read_to_string(&self.descriptor_inventory)
