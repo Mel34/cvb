@@ -2,6 +2,16 @@ use nix::sys::signal::{SigSet, SigmaskHow, Signal, pthread_sigmask};
 
 use super::logging;
 
+impl super::ipc::ClipboardOperations for crate::wayland_clipboard::Supervisor {
+    fn read_text(&self) -> Result<Option<Vec<u8>>, String> {
+        crate::wayland_clipboard::Supervisor::read_text(self)
+    }
+
+    fn write_text(&self, bytes: Vec<u8>) -> Result<(), String> {
+        crate::wayland_clipboard::Supervisor::write_text(self, bytes)
+    }
+}
+
 pub(super) fn run() -> Result<(), String> {
     // Block termination signals before starting any worker threads. Waiting
     // synchronously avoids asynchronous signal-handler cleanup.
