@@ -108,6 +108,31 @@ impl ServiceProcess {
         );
     }
 
+    fn kill_abruptly(&mut self) {
+        if self.child.try_wait().unwrap().is_none() {
+            let result = unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGKILL) };
+            assert_eq!(result, 0, "send SIGKILL to cvb-service");
+            let status = self.child.wait().unwrap();
+            assert!(!status.success(), "SIGKILL must terminate cvb-service");
+        }
+
+        assert!(
+            self.socket_path().exists(),
+            "SIGKILL should leave a stale socket entry for recovery testing"
+        );
+    }
+
+    fn restart_after_crash(&mut self) {
+        assert!(
+            self.child.try_wait().unwrap().is_some(),
+            "cannot restart after crash while the previous service is alive"
+        );
+        fs::write(&self.log, "").unwrap();
+        let runtime = self.runtime.clone();
+        let log = self.log.clone();
+        *self = Self::start(&runtime, &log);
+    }
+
     fn restart(&mut self) {
         self.stop();
         // The old process has exited and released its lock. Start with a fresh
@@ -352,6 +377,21 @@ impl ProxyProcess {
         }
     }
 
+    fn wait_for_disconnect(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let log = fs::read_to_string(&self.debug_log).unwrap_or_default();
+            if log.contains("event=master_ipc_disconnected") {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "CVB did not report master IPC disconnection:\n{log}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn kill_abruptly(&mut self) {
         if self.child.try_wait().unwrap().is_none() {
             let result = unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGKILL) };
@@ -451,5 +491,118 @@ fn real_proxy_sessions_survive_peer_exit_and_master_restart_without_losing_the_p
     let restarted_id = *registrations.last().unwrap();
     second.exit_normally();
     service.wait_for_revocation(restarted_id);
+    service.stop();
+}
+
+#[test]
+fn proxy_recovers_after_sigkill_of_master_and_stale_socket_cleanup() {
+    let root = TestRoot::new();
+    let runtime = root.runtime();
+    let service_log = root.path().join("service.log");
+
+    let mut service = ServiceProcess::start(&runtime, &service_log);
+    let mut proxy = ProxyProcess::start(&root, "sigkill");
+
+    let first = proxy.wait_for_registration_count(1, Duration::from_secs(8));
+    proxy.send_sentinel();
+
+    service.kill_abruptly();
+
+    proxy.wait_for_disconnect(Duration::from_secs(8));
+    proxy.send_sentinel();
+
+    service.restart_after_crash();
+
+    let registrations = proxy.wait_for_registration_count(2, Duration::from_secs(40));
+
+    assert!(registrations.len() >= 2);
+    proxy.send_sentinel();
+
+    assert_eq!(
+        service
+            .log_text()
+            .matches("event=session_registered session_id=")
+            .count(),
+        1,
+        "restarted master should have exactly one registration"
+    );
+
+    let session_id = *registrations.last().unwrap();
+    proxy.exit_normally();
+    service.wait_for_revocation(session_id);
+    service.stop();
+
+    assert!(!first.is_empty());
+}
+
+#[test]
+fn repeated_master_restarts_do_not_duplicate_proxy_registrations() {
+    let root = TestRoot::new();
+    let runtime = root.runtime();
+    let service_log = root.path().join("service.log");
+
+    let mut service = ServiceProcess::start(&runtime, &service_log);
+    let mut proxy = ProxyProcess::start(&root, "repeated");
+
+    proxy.wait_for_registration_count(1, Duration::from_secs(8));
+
+    for expected_count in 2..=4 {
+        service.restart();
+
+        let registrations =
+            proxy.wait_for_registration_count(expected_count, Duration::from_secs(40));
+
+        assert_eq!(registrations.len(), expected_count);
+
+        proxy.send_sentinel();
+
+        let log = service.log_text();
+
+        assert_eq!(
+            log.matches("event=session_registered session_id=").count(),
+            1,
+            "each fresh service process must register the surviving proxy exactly once"
+        );
+
+        assert!(
+            !log.contains("event=session_revoked"),
+            "a live proxy must not be revoked during successful reconnection"
+        );
+    }
+
+    let session_id = *proxy.session_ids().last().unwrap();
+
+    proxy.exit_normally();
+    service.wait_for_revocation(session_id);
+    service.stop();
+}
+
+#[test]
+fn proxy_exits_cleanly_while_master_is_offline() {
+    let root = TestRoot::new();
+    let runtime = root.runtime();
+    let service_log = root.path().join("service.log");
+
+    let mut service = ServiceProcess::start(&runtime, &service_log);
+    let mut proxy = ProxyProcess::start(&root, "offline-exit");
+
+    proxy.wait_for_registration_count(1, Duration::from_secs(8));
+
+    service.stop();
+
+    proxy.wait_for_disconnect(Duration::from_secs(8));
+    proxy.send_sentinel();
+    proxy.exit_normally();
+
+    service.restart();
+
+    let mut replacement = ProxyProcess::start(&root, "replacement");
+
+    let registrations = replacement.wait_for_registration_count(1, Duration::from_secs(8));
+
+    replacement.send_sentinel();
+    replacement.exit_normally();
+
+    service.wait_for_revocation(*registrations.last().unwrap());
     service.stop();
 }
