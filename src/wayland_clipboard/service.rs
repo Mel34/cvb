@@ -833,7 +833,10 @@ impl Supervisor {
             return Err("clipboard transfer exceeds maximum size".into());
         }
         let (reply, response) = mpsc::sync_channel(1);
-        let ready = self.ready.lock().map_err(|_| "clipboard readiness lock poisoned".to_string())?;
+        let ready = self
+            .ready
+            .lock()
+            .map_err(|_| "clipboard readiness lock poisoned".to_string())?;
         if !*ready {
             return Err("clipboard owner is unavailable".into());
         }
