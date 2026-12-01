@@ -108,6 +108,16 @@ Only `cvb-service` owns a Wayland data-control connection/source. CVB terminal c
 Implementation contract (approved design baseline; wire implementation follows in small testable batches):
 
 Phase 2 batch 1 is now pushed:
+Phase 2 batch 2 is now pushed:
+
+- Added an authenticated clipboard backend interface to the IPC server and connected the production server to the native clipboard supervisor.
+- The supervisor now exposes a bounded four-entry request queue for clipboard reads and writes. It accepts requests only while a Wayland owner is ready; requests admitted just before owner loss are failed and drained rather than replayed after reconnect.
+- Added server-side authenticated clipboard read handling. The response begins with fixed-size metadata distinguishing no offer from an empty offer, followed by ordered, bounded chunk frames.
+- Added server-side authenticated write-begin and ordered chunk handling. Declared size is checked before allocation, the two-transfer global admission cap is enforced, and publication occurs only after exact-length assembly.
+- Added request-ID matching, malformed chunk rejection, transfer deadlines, bounded write deadlines, and authenticated cancellation scoped to the active connection/request.
+- Added integration tests for authenticated multi-chunk read/write, unregistered and wrong-token requests, cancellation, oversized writes and out-of-order chunks.
+- Client-side nonblocking transfer state machine and end-to-end production client integration remain outstanding. These server operations are not yet reachable through the normal CVB CLI.
+
 
 - Added `src/clipboard_ipc.rs`, shared by the client and service binaries.
 - Defined the additive clipboard operation IDs and bounded status vocabulary without changing REGISTER/UNREGISTER/PING or the existing protocol version.
