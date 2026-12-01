@@ -197,8 +197,12 @@ fn clipboard_status_error(status: u16) -> String {
     match status {
         clipboard_ipc::STATUS_BAD_REQUEST => "CVB master rejected the clipboard request".into(),
         clipboard_ipc::STATUS_NOT_REGISTERED => "CVB master session is no longer registered".into(),
-        clipboard_ipc::STATUS_INVALID_TOKEN => "CVB master rejected clipboard authentication".into(),
-        clipboard_ipc::STATUS_UNSUPPORTED => "CVB master does not support clipboard transfers".into(),
+        clipboard_ipc::STATUS_INVALID_TOKEN => {
+            "CVB master rejected clipboard authentication".into()
+        },
+        clipboard_ipc::STATUS_UNSUPPORTED => {
+            "CVB master does not support clipboard transfers".into()
+        },
         clipboard_ipc::STATUS_BUSY => "CVB clipboard service is busy".into(),
         clipboard_ipc::STATUS_UNAVAILABLE => "CVB clipboard owner is unavailable".into(),
         clipboard_ipc::STATUS_TOO_LARGE => "CVB clipboard transfer exceeds the size limit".into(),
@@ -523,7 +527,9 @@ impl SessionClient {
         let transfer = self
             .transfer
             .take()
-            .ok_or_else(|| "CVB master IPC received an unsolicited clipboard response".to_string())?;
+            .ok_or_else(|| {
+                "CVB master IPC received an unsolicited clipboard response".to_string()
+            })?;
 
         match transfer {
             ClipboardTransfer::Read {
@@ -604,7 +610,10 @@ impl SessionClient {
                 phase,
             } => {
                 if !matches!(phase, WritePhase::AwaitingResponse) {
-                    return Err("CVB clipboard write acknowledgement arrived before upload completion".into());
+                    return Err(
+                        "CVB clipboard write acknowledgement arrived before upload completion"
+                            .into(),
+                    );
                 }
                 if frame.operation != clipboard_ipc::CLIPBOARD_WRITE_BEGIN | RESPONSE_BIT {
                     return Err("CVB clipboard write response operation mismatch".into());
@@ -689,12 +698,18 @@ impl SessionClient {
                         if self.state == ConnectionState::Registering {
                             self.accept_registration(frame)?;
                             if !self.read_buffer.is_empty() {
-                                return Err("CVB master IPC received unexpected data after registration".into());
+                                return Err(
+                                    "CVB master IPC received unexpected data after registration"
+                                        .into(),
+                                );
                             }
                         } else if self.state == ConnectionState::Registered {
                             self.accept_clipboard_response(frame)?;
                         } else {
-                            return Err("CVB master IPC received a response before connection completion".into());
+                            return Err(
+                                "CVB master IPC received a response before connection completion"
+                                    .into(),
+                            );
                         }
                     }
                 }
