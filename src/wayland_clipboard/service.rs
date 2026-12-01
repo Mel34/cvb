@@ -832,7 +832,7 @@ impl Supervisor {
             mpsc::TrySendError::Disconnected(_) => "clipboard supervisor is stopping".to_string(),
         })?;
         drop(ready);
-        response.recv_timeout(Duration::from_secs(TRANSFER_TIMEOUT_SECS))
+        response.recv_timeout(Duration::from_secs(crate::clipboard_ipc::TRANSFER_TIMEOUT_SECS))
             .map_err(|error| format!("clipboard write request timed out: {error}"))?
     }
 
