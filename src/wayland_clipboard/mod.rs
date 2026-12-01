@@ -12,6 +12,14 @@ pub fn start_supervisor() -> Result<Supervisor, String> {
 }
 
 impl Supervisor {
+    pub fn read_text(&self) -> Result<Option<Vec<u8>>, String> {
+        self.0.read_text()
+    }
+
+    pub fn write_text(&self, bytes: Vec<u8>) -> Result<(), String> {
+        self.0.write_text(bytes)
+    }
+
     pub fn shutdown(self) -> Result<(), String> {
         self.0.shutdown()
     }
