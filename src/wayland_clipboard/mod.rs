@@ -5,6 +5,18 @@ mod selection;
 mod service;
 mod transfer;
 
+pub struct Supervisor(service::Supervisor);
+
+pub fn start_supervisor() -> Result<Supervisor, String> {
+    service::Supervisor::start().map(Supervisor)
+}
+
+impl Supervisor {
+    pub fn shutdown(self) -> Result<(), String> {
+        self.0.shutdown()
+    }
+}
+
 pub fn run() -> Result<(), String> {
     use std::io::{Read, Write};
 
