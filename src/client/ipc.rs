@@ -1,4 +1,4 @@
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -58,7 +58,7 @@ impl Status {
 
 fn next_request_id() -> Result<u64, String> {
     NEXT_REQUEST_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             (value != 0 && value != u64::MAX).then_some(value + 1)
         })
         .map_err(|_| "CVB master IPC request identity space exhausted".to_string())
