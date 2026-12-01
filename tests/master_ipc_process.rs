@@ -18,7 +18,11 @@ const UNREGISTER: u16 = 2;
 const PING: u16 = 3;
 const RESPONSE_BIT: u16 = 0x8000;
 const STATUS_OK: u16 = 0;
+const STATUS_BAD_REQUEST: u16 = 1;
+const STATUS_NOT_REGISTERED: u16 = 2;
 const STATUS_INVALID_TOKEN: u16 = 3;
+const STATUS_UNSUPPORTED: u16 = 4;
+const MAX_FRAME_SIZE: usize = 64 * 1024;
 
 static NEXT_RUNTIME: AtomicU64 = AtomicU64::new(1);
 
@@ -174,6 +178,35 @@ fn request(stream: &mut UnixStream, operation: u16, request_id: u64, payload: &[
     response_payload
 }
 
+fn write_raw_header(
+    stream: &mut UnixStream,
+    magic: &[u8; 4],
+    version: u16,
+    operation: u16,
+    request_id: u64,
+    declared_length: u32,
+) {
+    let mut header = [0u8; HEADER_SIZE];
+    header[0..4].copy_from_slice(magic);
+    header[4..6].copy_from_slice(&version.to_be_bytes());
+    header[6..8].copy_from_slice(&operation.to_be_bytes());
+    header[8..16].copy_from_slice(&request_id.to_be_bytes());
+    header[16..20].copy_from_slice(&declared_length.to_be_bytes());
+    stream.write_all(&header).unwrap();
+}
+
+fn assert_peer_closed(stream: &mut UnixStream, reason: &str) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    let result = stream.read(&mut byte);
+    assert!(
+        matches!(result, Ok(0)),
+        "{reason}: expected the service to close the malformed connection, got {result:?}"
+    );
+}
+
 fn register(stream: &mut UnixStream, request_id: u64) -> Registration {
     let payload = request(stream, REGISTER, request_id, &[]);
     assert_eq!(payload.len(), REGISTER_RESPONSE_SIZE);
@@ -260,5 +293,118 @@ fn real_service_process_can_restart_on_the_same_runtime_directory() {
     assert_ne!(first.token, second.token);
     assert_status(request(&mut stream, PING, 2, &second.token), STATUS_OK);
     drop(stream);
+    service.stop();
+}
+
+
+#[test]
+fn malformed_frames_close_only_the_offending_connection() {
+    let mut service = ServiceProcess::start();
+
+    // Keep one authenticated connection alive throughout the fault injection.
+    let mut healthy = service.connect();
+    let registration = register(&mut healthy, 1);
+
+    // Invalid magic, unsupported version, and an oversized declared payload
+    // must be rejected from the fixed-size header without allocating a body.
+    for (label, magic, version, declared_length) in [
+        ("invalid magic", b"NOPE", VERSION, 0),
+        ("unsupported version", MAGIC, VERSION + 1, 0),
+        ("oversized frame", MAGIC, VERSION, (MAX_FRAME_SIZE + 1) as u32),
+    ] {
+        let mut malformed = service.connect();
+        write_raw_header(
+            &mut malformed,
+            magic,
+            version,
+            PING,
+            10,
+            declared_length,
+        );
+        assert_peer_closed(&mut malformed, label);
+        assert_status(
+            request(&mut healthy, PING, 10, &registration.token),
+            STATUS_OK,
+        );
+    }
+
+    // EOF in either the header or payload is a protocol error, not a service
+    // failure. Half-close the client write side so the server observes it.
+    let mut truncated_header = service.connect();
+    truncated_header.write_all(&MAGIC[..7]).unwrap();
+    truncated_header.shutdown(std::net::Shutdown::Write).unwrap();
+    assert_peer_closed(&mut truncated_header, "truncated header");
+
+    let mut truncated_payload = service.connect();
+    write_raw_header(
+        &mut truncated_payload,
+        MAGIC,
+        VERSION,
+        PING,
+        11,
+        8,
+    );
+    truncated_payload.write_all(&[0x5a; 3]).unwrap();
+    truncated_payload.shutdown(std::net::Shutdown::Write).unwrap();
+    assert_peer_closed(&mut truncated_payload, "truncated payload");
+
+    // The original session remains authenticated and a fresh connection can
+    // still register after every malformed peer has been discarded.
+    assert_status(
+        request(&mut healthy, PING, 12, &registration.token),
+        STATUS_OK,
+    );
+    let mut replacement = service.connect();
+    let replacement_registration = register(&mut replacement, 1);
+    assert_status(
+        request(&mut replacement, PING, 2, &replacement_registration.token),
+        STATUS_OK,
+    );
+
+    drop(replacement);
+    drop(healthy);
+    service.stop();
+}
+
+#[test]
+fn unsupported_operations_and_bad_requests_do_not_poison_sessions() {
+    let mut service = ServiceProcess::start();
+
+    let mut registered = service.connect();
+    let registration = register(&mut registered, 1);
+
+    // Unknown operations receive an explicit status and leave the valid
+    // registration usable. The service echoes the operation and request ID.
+    assert_status(
+        request(&mut registered, 0x7fff, 2, &registration.token),
+        STATUS_UNSUPPORTED,
+    );
+
+    // REGISTER with a payload is a recoverable bad request. It must not
+    // replace or revoke the already-issued token.
+    assert_status(
+        request(&mut registered, REGISTER, 3, &[0xaa]),
+        STATUS_BAD_REQUEST,
+    );
+    assert_status(
+        request(&mut registered, PING, 4, &registration.token),
+        STATUS_OK,
+    );
+
+    // An unknown operation before registration is rejected without granting
+    // a session; a subsequent well-formed REGISTER must still succeed.
+    let mut unregistered = service.connect();
+    assert_status(
+        request(&mut unregistered, 0x7fff, 5, &[]),
+        STATUS_NOT_REGISTERED,
+    );
+    let fresh = register(&mut unregistered, 6);
+    assert_status(
+        request(&mut unregistered, PING, 7, &fresh.token),
+        STATUS_OK,
+    );
+
+    drop(unregistered);
+    drop(registered);
     service.stop();
 }
