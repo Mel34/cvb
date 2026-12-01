@@ -333,7 +333,11 @@ fn malformed_frames_close_only_the_offending_connection() {
     // EOF in either the header or payload is a protocol error, not a service
     // failure. Half-close the client write side so the server observes it.
     let mut truncated_header = service.connect();
-    truncated_header.write_all(&MAGIC[..7]).unwrap();
+    let mut partial_header = [0u8; 7];
+    partial_header[..4].copy_from_slice(MAGIC);
+    partial_header[4..6].copy_from_slice(&VERSION.to_be_bytes());
+    partial_header[6] = PING.to_be_bytes()[0];
+    truncated_header.write_all(&partial_header).unwrap();
     truncated_header
         .shutdown(std::net::Shutdown::Write)
         .unwrap();
