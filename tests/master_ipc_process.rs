@@ -106,6 +106,17 @@ impl ServiceProcess {
             "cvb-service must remove its socket on clean shutdown"
         );
     }
+
+    fn restart(&mut self) {
+        self.child = Command::new(env!("CARGO_BIN_EXE_cvb-service"))
+            .env("XDG_RUNTIME_DIR", &self.runtime)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("restart real cvb-service process");
+        self.wait_until_ready();
+    }
 }
 
 impl Drop for ServiceProcess {
@@ -231,15 +242,14 @@ fn real_service_process_can_restart_on_the_same_runtime_directory() {
     drop(stream);
 
     service.stop();
-    drop(service);
+    service.restart();
 
     // A fresh service process must recreate its private socket hierarchy and
     // accept a new registration without relying on stale socket state.
-    let mut restarted = ServiceProcess::start();
-    let mut stream = restarted.connect();
+    let mut stream = service.connect();
     let second = register(&mut stream, 1);
     assert_ne!(first.token, second.token);
     assert_status(request(&mut stream, PING, 2, &second.token), STATUS_OK);
     drop(stream);
-    restarted.stop();
+    service.stop();
 }
