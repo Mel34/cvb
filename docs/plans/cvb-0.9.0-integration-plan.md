@@ -115,7 +115,10 @@ Phase 2 batch 2 is now pushed:
 - Added server-side authenticated clipboard read handling. The response begins with fixed-size metadata distinguishing no offer from an empty offer, followed by ordered, bounded chunk frames.
 - Added server-side authenticated write-begin and ordered chunk handling. Declared size is checked before allocation, the two-transfer global admission cap is enforced, and publication occurs only after exact-length assembly.
 - Added request-ID matching, malformed chunk rejection, transfer deadlines, bounded write deadlines, and authenticated cancellation scoped to the active connection/request.
-- Added integration tests for authenticated multi-chunk read/write, unregistered and wrong-token requests, cancellation, oversized writes and out-of-order chunks.
+- Added integration tests for authenticated multi-chunk read/write, absent versus empty clipboard offers, unregistered and wrong-token requests, cancellation, oversized writes and out-of-order chunks.
+- Read and write transfers share the two-slot global admission counter. Reads use one clipboard snapshot and deadline-bounded response writes; writes enforce an absolute receive deadline and do not publish partial or malformed data.
+- The supervisor request queue is bounded at four. A readiness gate prevents requests from being queued while the owner is unavailable; requests racing with owner loss are rejected and drained rather than replayed after reconnect.
+- Added the shared transfer module to the diagnostic `clipboard_probe` binary as well as both production binaries, so every target compiling the native supervisor sees the same limits.
 - Client-side nonblocking transfer state machine and end-to-end production client integration remain outstanding. These server operations are not yet reachable through the normal CVB CLI.
 
 
