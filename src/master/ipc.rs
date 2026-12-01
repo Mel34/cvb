@@ -1,7 +1,9 @@
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -166,6 +168,90 @@ struct Frame {
     payload: Vec<u8>,
 }
 
+fn open_directory_at(parent: &File, name: &std::ffi::OsStr) -> Result<File, String> {
+    let name = CString::new(name.as_bytes())
+        .map_err(|_| "directory component contains a NUL byte".to_string())?;
+
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+
+    if fd < 0 {
+        return Err(format!(
+            "cannot safely open directory component: {}",
+            io::Error::last_os_error()
+        ));
+    }
+
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn open_directory_path(path: &Path) -> Result<File, String> {
+    if !path.is_absolute() {
+        return Err("directory path must be absolute".into());
+    }
+
+    let mut directory =
+        File::open("/").map_err(|error| format!("cannot open filesystem root: {error}"))?;
+
+    for component in path.components().skip(1) {
+        match component {
+            std::path::Component::Normal(name) => {
+                directory = open_directory_at(&directory, name)?;
+            }
+            _ => return Err("directory path contains an invalid component".into()),
+        }
+    }
+
+    Ok(directory)
+}
+
+fn create_private_directory_at(parent: &File, name: &std::ffi::OsStr) -> Result<File, String> {
+    let component = CString::new(name.as_bytes())
+        .map_err(|_| "directory component contains a NUL byte".to_string())?;
+
+    let result = unsafe { libc::mkdirat(parent.as_raw_fd(), component.as_ptr(), 0o700) };
+
+    if result != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(format!("cannot create service directory: {error}"));
+        }
+    }
+
+    let directory = open_directory_at(parent, name)
+        .map_err(|error| format!("cannot securely open service directory: {error}"))?;
+
+    let metadata = directory
+        .metadata()
+        .map_err(|error| format!("cannot inspect service directory: {error}"))?;
+
+    if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
+        return Err("service directory has invalid ownership or type".into());
+    }
+
+    if unsafe { libc::fchmod(directory.as_raw_fd(), 0o700) } != 0 {
+        return Err(format!(
+            "cannot secure service directory: {}",
+            io::Error::last_os_error()
+        ));
+    }
+
+    let metadata = directory
+        .metadata()
+        .map_err(|error| format!("cannot verify service directory: {error}"))?;
+
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+        return Err("service directory is not private".into());
+    }
+
+    Ok(directory)
+}
+
 fn ensure_private_directory(path: &Path) -> Result<(), String> {
     match fs::create_dir(path) {
         Ok(()) => {}
@@ -220,20 +306,22 @@ fn socket_path() -> Result<PathBuf, String> {
         return Err("XDG_RUNTIME_DIR must be an absolute path".into());
     }
 
-    let metadata = fs::metadata(&runtime)
+    let runtime_directory = open_directory_path(&runtime)?;
+
+    let metadata = runtime_directory
+        .metadata()
         .map_err(|error| format!("cannot inspect runtime directory: {error}"))?;
 
     if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
         return Err("runtime directory has invalid ownership or type".into());
     }
 
-    let cvb_directory = runtime.join("cvb");
-    ensure_private_directory(&cvb_directory)?;
+    let cvb_directory =
+        create_private_directory_at(&runtime_directory, std::ffi::OsStr::new("cvb"))?;
+    let _service_directory =
+        create_private_directory_at(&cvb_directory, std::ffi::OsStr::new("service"))?;
 
-    let service_directory = cvb_directory.join("service");
-    ensure_private_directory(&service_directory)?;
-
-    Ok(service_directory.join("cvb.sock"))
+    Ok(runtime.join("cvb").join("service").join("cvb.sock"))
 }
 
 fn acquire_instance_lock(path: &Path) -> Result<File, String> {
