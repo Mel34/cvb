@@ -1438,10 +1438,6 @@ fn handle_client(
                         frame.request_id,
                         clipboard.as_ref(),
                         Arc::clone(&active_transfers),
-                        &registry,
-                        connection_id,
-                        uid,
-                        pid,
                     )?;
                 }
                 operation if operation == clipboard_protocol::CLIPBOARD_WRITE_BEGIN => {
@@ -1470,6 +1466,10 @@ fn handle_client(
                         peer_pidfd.as_raw_fd(),
                         clipboard.as_ref(),
                         Arc::clone(&active_transfers),
+                        &registry,
+                        connection_id,
+                        uid,
+                        pid,
                     )?;
                 }
                 operation if operation == clipboard_protocol::CLIPBOARD_CANCEL
