@@ -29,6 +29,7 @@ pub(super) fn run() -> Result<(), String> {
     logging::event("stopping", &format!("signal={signal:?}"));
 
     service.shutdown()?;
+    clipboard.shutdown()?;
 
     logging::event("stopped", "status=clean");
 
