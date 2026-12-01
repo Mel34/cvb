@@ -701,6 +701,32 @@ fn join_client_worker(worker: JoinHandle<()>, phase: &str) -> bool {
 
 struct ConnectionPermit(Arc<AtomicUsize>);
 
+struct TransferPermit(Arc<AtomicUsize>);
+
+impl Drop for TransferPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn reserve_transfer(active: &AtomicUsize) -> bool {
+    let mut current = active.load(Ordering::Acquire);
+    loop {
+        if current >= clipboard_protocol::MAX_ACTIVE_TRANSFERS {
+            return false;
+        }
+        match active.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 struct SessionRevocationGuard {
     registry: Arc<SessionRegistry>,
     connection_id: u64,
@@ -1022,6 +1048,188 @@ fn send_status(
     )
 }
 
+fn authenticate_clipboard_request(
+    registry: &SessionRegistry,
+    connection_id: u64,
+    uid: u32,
+    pid: i32,
+    payload: &[u8],
+) -> Result<(), u16> {
+    if payload.len() < TOKEN_SIZE {
+        return Err(STATUS_BAD_REQUEST);
+    }
+    match registry
+        .authenticate(connection_id, uid, pid, &payload[..TOKEN_SIZE])
+        .map_err(|_| STATUS_INVALID_TOKEN)?
+    {
+        Authentication::Authenticated => Ok(()),
+        Authentication::NotRegistered => Err(STATUS_NOT_REGISTERED),
+        Authentication::InvalidToken => Err(STATUS_INVALID_TOKEN),
+    }
+}
+
+fn handle_clipboard_read(
+    stream: &mut UnixStream,
+    request_id: u64,
+    clipboard: &dyn ClipboardOperations,
+) -> Result<(), String> {
+    let metadata = match clipboard.read_text() {
+        Ok(Some(bytes)) if bytes.len() <= clipboard_protocol::MAX_TRANSFER_SIZE => {
+            clipboard_protocol::ReadMetadata {
+                status: clipboard_protocol::STATUS_OK,
+                length: Some(bytes.len()),
+            }
+        }
+        Ok(None) => clipboard_protocol::ReadMetadata {
+            status: clipboard_protocol::STATUS_OK,
+            length: None,
+        },
+        Ok(Some(_)) => clipboard_protocol::ReadMetadata {
+            status: clipboard_protocol::STATUS_TOO_LARGE,
+            length: None,
+        },
+        Err(_) => clipboard_protocol::ReadMetadata {
+            status: clipboard_protocol::STATUS_UNAVAILABLE,
+            length: None,
+        },
+    };
+    let encoded = metadata.encode()?;
+    write_frame(
+        stream,
+        clipboard_protocol::CLIPBOARD_READ | RESPONSE_BIT,
+        request_id,
+        &encoded,
+    )?;
+
+    if metadata.status != clipboard_protocol::STATUS_OK {
+        return Ok(());
+    }
+    let Some(bytes) = clipboard.read_text().ok().flatten() else {
+        // The first read established metadata; a clipboard owner can change
+        // between requests, so an absent second snapshot is a protocol error.
+        return if metadata.length == Some(0) {
+            Ok(())
+        } else {
+            Err("clipboard changed while preparing read response".into())
+        };
+    };
+    if metadata.length != Some(bytes.len()) {
+        return Err("clipboard changed while preparing read response".into());
+    }
+
+    let mut chunks = clipboard_protocol::ChunkCursor::new(&bytes)?;
+    while let Some((index, chunk)) = chunks.next() {
+        let mut payload = Vec::with_capacity(4 + chunk.len());
+        payload.extend_from_slice(&index.to_be_bytes());
+        payload.extend_from_slice(chunk);
+        write_frame(
+            stream,
+            clipboard_protocol::CLIPBOARD_READ | RESPONSE_BIT,
+            request_id,
+            &payload,
+        )?;
+    }
+    Ok(())
+}
+
+fn handle_clipboard_write(
+    stream: &mut UnixStream,
+    request_id: u64,
+    declared_length: usize,
+    shutdown: &AtomicBool,
+    peer_pidfd: std::os::fd::RawFd,
+    clipboard: &dyn ClipboardOperations,
+    active_transfers: Arc<AtomicUsize>,
+) -> Result<(), String> {
+    if declared_length > clipboard_protocol::MAX_TRANSFER_SIZE {
+        return send_status(
+            stream,
+            clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
+            request_id,
+            clipboard_protocol::STATUS_TOO_LARGE,
+        );
+    }
+    if !reserve_transfer(&active_transfers) {
+        return send_status(
+            stream,
+            clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
+            request_id,
+            clipboard_protocol::STATUS_BUSY,
+        );
+    }
+    let _permit = TransferPermit(active_transfers);
+    let mut assembler = clipboard_protocol::ChunkAssembler::new(declared_length)?;
+    let deadline = Instant::now() + Duration::from_secs(clipboard_protocol::TRANSFER_TIMEOUT_SECS);
+
+    while assembler.remaining() > 0 {
+        if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return send_status(
+                stream,
+                clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
+                request_id,
+                clipboard_protocol::STATUS_TIMED_OUT,
+            );
+        }
+
+        let frame = read_frame(
+            stream,
+            shutdown,
+            Some(peer_pidfd),
+            Some(deadline),
+            FRAME_TIMEOUT,
+        )?;
+        let Some(frame) = frame else {
+            return Ok(());
+        };
+
+        if frame.operation == clipboard_protocol::CLIPBOARD_CANCEL
+            && frame.request_id == request_id
+            && frame.payload.len() == TOKEN_SIZE
+        {
+            return send_status(
+                stream,
+                clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
+                request_id,
+                clipboard_protocol::STATUS_CANCELLED,
+            );
+        }
+
+        if frame.operation != clipboard_protocol::CLIPBOARD_WRITE_CHUNK
+            || frame.request_id != request_id
+            || frame.payload.len() <= 4
+        {
+            return send_status(
+                stream,
+                clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
+                request_id,
+                clipboard_protocol::STATUS_BAD_REQUEST,
+            );
+        }
+
+        let index = u32::from_be_bytes(frame.payload[..4].try_into().unwrap());
+        if assembler.push(index, &frame.payload[4..]).is_err() {
+            return send_status(
+                stream,
+                clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
+                request_id,
+                clipboard_protocol::STATUS_BAD_REQUEST,
+            );
+        }
+    }
+
+    let bytes = assembler.finish()?;
+    let status = match clipboard.write_text(bytes) {
+        Ok(()) => clipboard_protocol::STATUS_OK,
+        Err(_) => clipboard_protocol::STATUS_UNAVAILABLE,
+    };
+    send_status(
+        stream,
+        clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
+        request_id,
+        status,
+    )
+}
+
 fn handle_client(
     mut stream: UnixStream,
     shutdown: Arc<AtomicBool>,
@@ -1146,6 +1354,61 @@ fn handle_client(
                     if frame.operation == UNREGISTER {
                         break;
                     }
+                }
+                operation if operation == clipboard_protocol::CLIPBOARD_READ => {
+                    if frame.request_id == 0 {
+                        send_status(&mut stream, operation, frame.request_id, STATUS_BAD_REQUEST)?;
+                        continue;
+                    }
+                    if let Err(status) = authenticate_clipboard_request(
+                        &registry, connection_id, uid, pid, &frame.payload,
+                    ) {
+                        send_status(&mut stream, operation, frame.request_id, status)?;
+                        continue;
+                    }
+                    if frame.payload.len() != TOKEN_SIZE {
+                        send_status(&mut stream, operation, frame.request_id, STATUS_BAD_REQUEST)?;
+                        continue;
+                    }
+                    handle_clipboard_read(&mut stream, frame.request_id, clipboard.as_ref())?;
+                }
+                operation if operation == clipboard_protocol::CLIPBOARD_WRITE_BEGIN => {
+                    if frame.request_id == 0 {
+                        send_status(&mut stream, operation, frame.request_id, STATUS_BAD_REQUEST)?;
+                        continue;
+                    }
+                    if let Err(status) = authenticate_clipboard_request(
+                        &registry, connection_id, uid, pid, &frame.payload,
+                    ) {
+                        send_status(&mut stream, operation, frame.request_id, status)?;
+                        continue;
+                    }
+                    if frame.payload.len() != TOKEN_SIZE + 4 {
+                        send_status(&mut stream, operation, frame.request_id, STATUS_BAD_REQUEST)?;
+                        continue;
+                    }
+                    let declared_length = u32::from_be_bytes(
+                        frame.payload[TOKEN_SIZE..].try_into().unwrap(),
+                    ) as usize;
+                    handle_clipboard_write(
+                        &mut stream,
+                        frame.request_id,
+                        declared_length,
+                        &shutdown,
+                        peer_pidfd.as_raw_fd(),
+                        clipboard.as_ref(),
+                        Arc::clone(&active_transfers),
+                    )?;
+                }
+                operation if operation == clipboard_protocol::CLIPBOARD_CANCEL
+                    || operation == clipboard_protocol::CLIPBOARD_WRITE_CHUNK =>
+                {
+                    send_status(
+                        &mut stream,
+                        operation,
+                        frame.request_id,
+                        STATUS_BAD_REQUEST,
+                    )?;
                 }
                 _ => {
                     send_status(
