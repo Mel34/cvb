@@ -816,18 +816,41 @@ impl Drop for Supervisor {
     }
 }
 
-fn run_managed(shutdown: Arc<AtomicBool>) -> Result<(), String> {
-    const MIN_RETRY: Duration = Duration::from_secs(1);
-    const MAX_RETRY: Duration = Duration::from_secs(8);
-    const CHECK_INTERVAL: Duration = Duration::from_millis(100);
+const MIN_RETRY: Duration = Duration::from_secs(1);
+const MAX_RETRY: Duration = Duration::from_secs(8);
+const CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
-    let mut retry = MIN_RETRY;
+#[derive(Debug)]
+struct RetryBackoff {
+    next: Duration,
+}
+
+impl Default for RetryBackoff {
+    fn default() -> Self {
+        Self { next: MIN_RETRY }
+    }
+}
+
+impl RetryBackoff {
+    fn next_delay(&mut self) -> Duration {
+        let delay = self.next;
+        self.next = (self.next * 2).min(MAX_RETRY);
+        delay
+    }
+
+    fn reset(&mut self) {
+        self.next = MIN_RETRY;
+    }
+}
+
+fn run_managed(shutdown: Arc<AtomicBool>) -> Result<(), String> {
+    let mut retry = RetryBackoff::default();
 
     while !shutdown.load(Ordering::Acquire) {
         match Service::start(Preference::Auto) {
             Ok(mut service) => {
                 eprintln!("CVB_SERVICE event=clipboard_ready protocol=auto");
-                retry = MIN_RETRY;
+                retry.reset();
 
                 while !shutdown.load(Ordering::Acquire) && !service.is_finished() {
                     thread::sleep(CHECK_INTERVAL);
@@ -855,14 +878,14 @@ fn run_managed(shutdown: Arc<AtomicBool>) -> Result<(), String> {
             }
         }
 
+        let retry_delay = retry.next_delay();
         let mut waited = Duration::ZERO;
-        while waited < retry && !shutdown.load(Ordering::Acquire) {
-            let interval = CHECK_INTERVAL.min(retry - waited);
+        while waited < retry_delay && !shutdown.load(Ordering::Acquire) {
+            let interval = CHECK_INTERVAL.min(retry_delay - waited);
             thread::sleep(interval);
             waited += interval;
         }
 
-        retry = (retry * 2).min(MAX_RETRY);
     }
 
     Ok(())
