@@ -313,12 +313,7 @@ mod tests {
     fn write_status(stream: &mut UnixStream, operation: u16, request_id: u64, status: u16) {
         stream
             .write_all(
-                &encode_frame(
-                    operation | RESPONSE_BIT,
-                    request_id,
-                    &status.to_be_bytes(),
-                )
-                .unwrap(),
+                &encode_frame(operation | RESPONSE_BIT, request_id, &status.to_be_bytes()).unwrap(),
             )
             .unwrap();
     }
