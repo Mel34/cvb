@@ -70,7 +70,7 @@ impl Status {
 
 fn next_request_id() -> Result<u64, String> {
     NEXT_REQUEST_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             (value != 0 && value != u64::MAX).then_some(value + 1)
         })
         .map_err(|_| "CVB master IPC request identity space exhausted".to_string())
@@ -180,11 +180,7 @@ fn status_error(status: Status, operation: &str) -> String {
 
 /// Write as much as the nonblocking socket currently accepts, preserving the
 /// caller's offset when the descriptor would block.
-fn write_pending<W: Write>(
-    writer: &mut W,
-    buffer: &[u8],
-    offset: &mut usize,
-) -> io::Result<bool> {
+fn write_pending<W: Write>(writer: &mut W, buffer: &[u8], offset: &mut usize) -> io::Result<bool> {
     if *offset > buffer.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -194,7 +190,12 @@ fn write_pending<W: Write>(
 
     while *offset < buffer.len() {
         match writer.write(&buffer[*offset..]) {
-            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "write returned zero bytes")),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "write returned zero bytes",
+                ));
+            }
             Ok(count) => *offset += count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
@@ -265,8 +266,8 @@ impl SessionClient {
         }
 
         let stream = unsafe { UnixStream::from_raw_fd(fd) };
-        let address_length = (std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1)
-            as libc::socklen_t;
+        let address_length =
+            (std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1) as libc::socklen_t;
         let result = unsafe {
             libc::connect(
                 stream.as_raw_fd(),
@@ -323,8 +324,7 @@ impl SessionClient {
 
     /// Whether the poll loop should request POLLOUT for this socket.
     pub(crate) fn wants_write(&self) -> bool {
-        self.state == ConnectionState::Connecting
-            || self.write_offset < self.write_buffer.len()
+        self.state == ConnectionState::Connecting || self.write_offset < self.write_buffer.len()
     }
 
     /// Absolute deadline for the current connect or registration stage.
@@ -407,9 +407,7 @@ impl SessionClient {
             if error.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(format!(
-                "cannot verify CVB master IPC connection: {error}"
-            ));
+            return Err(format!("cannot verify CVB master IPC connection: {error}"));
         }
         if socket_error != 0 {
             return Err(format!(
@@ -430,12 +428,8 @@ impl SessionClient {
     }
 
     fn flush_write(&mut self) -> Result<(), String> {
-        let complete = write_pending(
-            &mut self.stream,
-            &self.write_buffer,
-            &mut self.write_offset,
-        )
-        .map_err(|error| format!("CVB master IPC request write failed: {error}"))?;
+        let complete = write_pending(&mut self.stream, &self.write_buffer, &mut self.write_offset)
+            .map_err(|error| format!("CVB master IPC request write failed: {error}"))?;
 
         if complete {
             self.write_buffer.clear();
@@ -522,7 +516,7 @@ impl ReconnectBackoff {
             .min(RECONNECT_MAX.as_millis()) as u64;
 
         let random = NEXT_JITTER
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 Some(
                     value
                         .wrapping_mul(6364136223846793005)
@@ -604,7 +598,11 @@ mod tests {
             let mut descriptor = libc::pollfd {
                 fd: client.fd(),
                 events: libc::POLLIN
-                    | if client.wants_write() { libc::POLLOUT } else { 0 },
+                    | if client.wants_write() {
+                        libc::POLLOUT
+                    } else {
+                        0
+                    },
                 revents: 0,
             };
             let timeout = remaining.as_millis().min(i32::MAX as u128) as i32;
@@ -737,9 +735,11 @@ mod tests {
             delays.push(backoff.next_delay());
         }
         assert_eq!(backoff.failures(), 16);
-        assert!(delays.iter().all(|delay| {
-            *delay >= Duration::from_millis(200) && *delay <= RECONNECT_MAX
-        }));
+        assert!(
+            delays
+                .iter()
+                .all(|delay| { *delay >= Duration::from_millis(200) && *delay <= RECONNECT_MAX })
+        );
         assert!(delays[0] < delays[1]);
         let capped = backoff.next_delay();
         assert!(capped >= Duration::from_secs(24) && capped <= RECONNECT_MAX);
