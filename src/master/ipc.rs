@@ -590,15 +590,6 @@ fn run_listener(
     )
 }
 
-#[cfg(test)]
-fn run_listener_with_registry(
-    listener: UnixListener,
-    shutdown: Arc<AtomicBool>,
-    registry: Arc<SessionRegistry>,
-) -> Result<(), String> {
-    run_listener_with_services(listener, shutdown, registry, Arc::new(UnavailableClipboard))
-}
-
 fn run_listener_with_services(
     listener: UnixListener,
     shutdown: Arc<AtomicBool>,
