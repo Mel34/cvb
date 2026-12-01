@@ -87,7 +87,10 @@ impl ServiceProcess {
             {
                 return;
             }
-            assert!(Instant::now() < deadline, "cvb-service did not become ready");
+            assert!(
+                Instant::now() < deadline,
+                "cvb-service did not become ready"
+            );
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -176,7 +179,10 @@ impl ProxyProcess {
         let control_source =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/cvb-control.bash");
         let bash_hash = Sha256::digest(fs::read(&bash_source).unwrap());
-        let bash_hash = bash_hash.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let bash_hash = bash_hash
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
 
         let winsize = Winsize {
             ws_row: 24,
@@ -264,7 +270,11 @@ impl ProxyProcess {
         let deadline = Instant::now() + timeout;
         loop {
             self.read_available();
-            if self.output.windows(needle.len()).any(|window| window == needle.as_bytes()) {
+            if self
+                .output
+                .windows(needle.len())
+                .any(|window| window == needle.as_bytes())
+            {
                 return;
             }
             if let Some(status) = self.child.try_wait().unwrap() {
@@ -292,7 +302,10 @@ impl ProxyProcess {
                 Ok(count) => offset += count,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "timed out writing to CVB test PTY");
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out writing to CVB test PTY"
+                    );
                     thread::sleep(Duration::from_millis(2));
                 }
                 Err(error) => panic!("write to CVB test PTY: {error}"),
@@ -315,7 +328,9 @@ impl ProxyProcess {
             .unwrap_or_default()
             .lines()
             .filter_map(|line| {
-                let value = line.split("event=master_ipc_registered session_id=Some(").nth(1)?;
+                let value = line
+                    .split("event=master_ipc_registered session_id=Some(")
+                    .nth(1)?;
                 value.split(')').next()?.parse().ok()
             })
             .collect()
@@ -350,10 +365,17 @@ impl ProxyProcess {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
-                assert_eq!(status.code(), Some(0), "CVB proxy exited unexpectedly: {status}");
+                assert_eq!(
+                    status.code(),
+                    Some(0),
+                    "CVB proxy exited unexpectedly: {status}"
+                );
                 return;
             }
-            assert!(Instant::now() < deadline, "CVB proxy did not exit after Bash exit");
+            assert!(
+                Instant::now() < deadline,
+                "CVB proxy did not exit after Bash exit"
+            );
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -418,7 +440,10 @@ fn real_proxy_sessions_survive_peer_exit_and_master_restart_without_losing_the_p
     // registration count, not numeric inequality, proves a fresh handshake.
     service.restart();
     let registrations = second.wait_for_registration_count(2, Duration::from_secs(40));
-    assert!(registrations.len() >= 2, "expected a fresh registration after restart");
+    assert!(
+        registrations.len() >= 2,
+        "expected a fresh registration after restart"
+    );
 
     second.send_sentinel();
 
