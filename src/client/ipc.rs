@@ -548,6 +548,8 @@ impl ReconnectBackoff {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PING: u16 = 3;
     use std::fs;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
