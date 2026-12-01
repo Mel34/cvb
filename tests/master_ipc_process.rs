@@ -23,6 +23,7 @@ const STATUS_NOT_REGISTERED: u16 = 2;
 const STATUS_INVALID_TOKEN: u16 = 3;
 const STATUS_UNSUPPORTED: u16 = 4;
 const MAX_FRAME_SIZE: usize = 64 * 1024;
+const MAX_CONNECTIONS: usize = 64;
 
 static NEXT_RUNTIME: AtomicU64 = AtomicU64::new(1);
 
@@ -391,5 +392,88 @@ fn unsupported_operations_and_bad_requests_do_not_poison_sessions() {
 
     drop(unregistered);
     drop(registered);
+    service.stop();
+}
+
+
+#[test]
+fn invalid_tokens_and_duplicate_registration_preserve_the_original_session() {
+    let mut service = ServiceProcess::start();
+    let mut stream = service.connect();
+    let registration = register(&mut stream, 1);
+
+    for invalid in [
+        Vec::new(),
+        vec![0x5a; TOKEN_SIZE - 1],
+        vec![0x5a; TOKEN_SIZE + 1],
+    ] {
+        assert_status(request(&mut stream, PING, 2, &invalid), STATUS_INVALID_TOKEN);
+    }
+
+    let mut wrong_token = registration.token;
+    wrong_token[0] ^= 0x80;
+    assert_status(
+        request(&mut stream, PING, 3, &wrong_token),
+        STATUS_INVALID_TOKEN,
+    );
+
+    // A second REGISTER on the same connection must not replace its original
+    // token or create a second session.
+    assert_status(
+        request(&mut stream, REGISTER, 4, &[]),
+        STATUS_BAD_REQUEST,
+    );
+    assert_status(
+        request(&mut stream, PING, 5, &registration.token),
+        STATUS_OK,
+    );
+
+    // UNREGISTER is terminal for that connection. Its token cannot be reused
+    // on a different connection, which has no registration of its own.
+    assert_status(
+        request(&mut stream, UNREGISTER, 6, &registration.token),
+        STATUS_OK,
+    );
+    assert_peer_closed(&mut stream, "unregistered connection");
+
+    let mut fresh = service.connect();
+    assert_status(
+        request(&mut fresh, PING, 7, &registration.token),
+        STATUS_NOT_REGISTERED,
+    );
+    let replacement = register(&mut fresh, 8);
+    assert_status(
+        request(&mut fresh, PING, 9, &replacement.token),
+        STATUS_OK,
+    );
+
+    drop(fresh);
+    service.stop();
+}
+
+#[test]
+fn connection_limit_rejects_excess_peers_without_disturbing_admitted_sessions() {
+    let mut service = ServiceProcess::start();
+    let mut admitted = Vec::with_capacity(MAX_CONNECTIONS);
+
+    for request_id in 1..=MAX_CONNECTIONS {
+        let mut stream = service.connect();
+        let registration = register(&mut stream, request_id as u64);
+        admitted.push((stream, registration));
+    }
+
+    let mut excess = service.connect();
+    assert_peer_closed(&mut excess, "connection above configured limit");
+
+    // All admitted clients remain independently authenticated after the
+    // rejected connection. This also proves the limit is not an off-by-one.
+    for (index, (stream, registration)) in admitted.iter_mut().enumerate() {
+        assert_status(
+            request(stream, PING, 100 + index as u64, &registration.token),
+            STATUS_OK,
+        );
+    }
+
+    drop(admitted);
     service.stop();
 }
