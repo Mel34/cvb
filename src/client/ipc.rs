@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::clipboard_ipc::{self, ChunkAssembler, ReadMetadata};
+
 const MAGIC: &[u8; 4] = b"CVBI";
 const VERSION: u16 = 1;
 const HEADER_SIZE: usize = 20;
@@ -36,6 +38,36 @@ struct Frame {
     operation: u16,
     request_id: u64,
     payload: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ClipboardResult {
+    Read(Option<Vec<u8>>),
+    Write,
+}
+
+enum ClipboardTransfer {
+    Read {
+        request_id: u64,
+        deadline: Instant,
+        metadata_received: bool,
+        assembler: Option<ChunkAssembler>,
+    },
+    Write {
+        request_id: u64,
+        deadline: Instant,
+        bytes: Vec<u8>,
+        offset: usize,
+        next_index: u32,
+        phase: WritePhase,
+    },
+}
+
+enum WritePhase {
+    BeginQueued,
+    SendingChunks,
+    ChunkQueued { end_offset: usize },
+    AwaitingResponse,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,18 +153,14 @@ fn decode_frame(buffer: &mut Vec<u8>) -> Result<Option<Frame>, String> {
     if buffer.len() < frame_length {
         return Ok(None);
     }
-    if buffer.len() > frame_length {
-        return Err("CVB master IPC response contains unexpected trailing data".into());
-    }
-
     let operation = u16::from_be_bytes([buffer[6], buffer[7]]);
     let request_id = u64::from_be_bytes(
         buffer[8..16]
             .try_into()
             .map_err(|_| "CVB master IPC response has an invalid request ID".to_string())?,
     );
-    let payload = buffer[HEADER_SIZE..].to_vec();
-    buffer.clear();
+    let payload = buffer[HEADER_SIZE..frame_length].to_vec();
+    buffer.drain(..frame_length);
 
     Ok(Some(Frame {
         operation,
@@ -163,6 +191,21 @@ fn status_from_response(frame: Frame, operation: u16, request_id: u64) -> Result
         frame.payload[0],
         frame.payload[1],
     ])))
+}
+
+fn clipboard_status_error(status: u16) -> String {
+    match status {
+        clipboard_ipc::STATUS_BAD_REQUEST => "CVB master rejected the clipboard request".into(),
+        clipboard_ipc::STATUS_NOT_REGISTERED => "CVB master session is no longer registered".into(),
+        clipboard_ipc::STATUS_INVALID_TOKEN => "CVB master rejected clipboard authentication".into(),
+        clipboard_ipc::STATUS_UNSUPPORTED => "CVB master does not support clipboard transfers".into(),
+        clipboard_ipc::STATUS_BUSY => "CVB clipboard service is busy".into(),
+        clipboard_ipc::STATUS_UNAVAILABLE => "CVB clipboard owner is unavailable".into(),
+        clipboard_ipc::STATUS_TOO_LARGE => "CVB clipboard transfer exceeds the size limit".into(),
+        clipboard_ipc::STATUS_CANCELLED => "CVB clipboard transfer was cancelled".into(),
+        clipboard_ipc::STATUS_TIMED_OUT => "CVB clipboard transfer timed out".into(),
+        other => format!("CVB master returned unknown clipboard status {other}"),
+    }
 }
 
 fn status_error(status: Status, operation: &str) -> String {
@@ -218,6 +261,8 @@ pub(crate) struct SessionClient {
     read_buffer: Vec<u8>,
     session_id: Option<u64>,
     token: Option<[u8; TOKEN_SIZE]>,
+    transfer: Option<ClipboardTransfer>,
+    clipboard_result: Option<Result<ClipboardResult, String>>,
 }
 
 impl SessionClient {
@@ -301,6 +346,8 @@ impl SessionClient {
             read_buffer: Vec::with_capacity(HEADER_SIZE + REGISTER_RESPONSE_SIZE),
             session_id: None,
             token: None,
+            transfer: None,
+            clipboard_result: None,
         };
 
         if !connecting {
@@ -324,7 +371,255 @@ impl SessionClient {
 
     /// Whether the poll loop should request POLLOUT for this socket.
     pub(crate) fn wants_write(&self) -> bool {
-        self.state == ConnectionState::Connecting || self.write_offset < self.write_buffer.len()
+        self.state == ConnectionState::Connecting
+            || self.write_offset < self.write_buffer.len()
+            || matches!(
+                self.transfer,
+                Some(ClipboardTransfer::Write {
+                    phase: WritePhase::SendingChunks,
+                    ..
+                })
+            )
+    }
+
+    /// Start one authenticated clipboard read. Completion is retrieved with
+    /// take_clipboard_result(); all socket progress remains readiness-driven.
+    pub(crate) fn start_clipboard_read(&mut self) -> Result<(), String> {
+        self.ensure_transfer_available()?;
+        let request_id = next_request_id()?;
+        let token = self
+            .token
+            .ok_or_else(|| "CVB master IPC session has no authentication token".to_string())?;
+        self.write_buffer = encode_frame(clipboard_ipc::CLIPBOARD_READ, request_id, &token)?;
+        self.write_offset = 0;
+        self.transfer = Some(ClipboardTransfer::Read {
+            request_id,
+            deadline: Instant::now()
+                + Duration::from_secs(clipboard_ipc::TRANSFER_TIMEOUT_SECS),
+            metadata_received: false,
+            assembler: None,
+        });
+        Ok(())
+    }
+
+    /// Start one authenticated clipboard write without constructing a second
+    /// full-size framed copy. At most one bounded chunk frame is queued.
+    pub(crate) fn start_clipboard_write(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        self.ensure_transfer_available()?;
+        if bytes.len() > clipboard_ipc::MAX_TRANSFER_SIZE {
+            return Err("clipboard transfer exceeds maximum size".into());
+        }
+        let request_id = next_request_id()?;
+        let token = self
+            .token
+            .ok_or_else(|| "CVB master IPC session has no authentication token".to_string())?;
+        let length = u32::try_from(bytes.len())
+            .map_err(|_| "clipboard transfer length exceeds protocol range".to_string())?;
+        let mut payload = Vec::with_capacity(TOKEN_SIZE + 4);
+        payload.extend_from_slice(&token);
+        payload.extend_from_slice(&length.to_be_bytes());
+        self.write_buffer = encode_frame(
+            clipboard_ipc::CLIPBOARD_WRITE_BEGIN,
+            request_id,
+            &payload,
+        )?;
+        self.write_offset = 0;
+        self.transfer = Some(ClipboardTransfer::Write {
+            request_id,
+            deadline: Instant::now()
+                + Duration::from_secs(clipboard_ipc::TRANSFER_TIMEOUT_SECS),
+            bytes,
+            offset: 0,
+            next_index: 0,
+            phase: WritePhase::BeginQueued,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn take_clipboard_result(
+        &mut self,
+    ) -> Option<Result<ClipboardResult, String>> {
+        self.clipboard_result.take()
+    }
+
+    fn ensure_transfer_available(&self) -> Result<(), String> {
+        if self.state != ConnectionState::Registered {
+            return Err("CVB master IPC session is not registered".into());
+        }
+        if self.transfer.is_some() || self.clipboard_result.is_some() {
+            return Err("a clipboard transfer is already active or awaiting collection".into());
+        }
+        if self.write_offset < self.write_buffer.len() {
+            return Err("CVB master IPC has pending registration output".into());
+        }
+        Ok(())
+    }
+
+    fn prepare_next_write_frame(&mut self) -> Result<(), String> {
+        let next = match self.transfer.as_mut() {
+            Some(ClipboardTransfer::Write {
+                request_id,
+                bytes,
+                offset,
+                next_index,
+                phase,
+                ..
+            }) if matches!(phase, WritePhase::SendingChunks) => {
+                let end = offset
+                    .saturating_add(clipboard_ipc::MAX_CHUNK_SIZE)
+                    .min(bytes.len());
+                let mut payload = Vec::with_capacity(4 + end - *offset);
+                payload.extend_from_slice(&next_index.to_be_bytes());
+                payload.extend_from_slice(&bytes[*offset..end]);
+                *phase = WritePhase::ChunkQueued { end_offset: end };
+                Some((*request_id, payload))
+            }
+            _ => None,
+        };
+
+        if let Some((request_id, payload)) = next {
+            self.write_buffer = encode_frame(
+                clipboard_ipc::CLIPBOARD_WRITE_CHUNK,
+                request_id,
+                &payload,
+            )?;
+            self.write_offset = 0;
+        }
+        Ok(())
+    }
+
+    fn mark_write_frame_sent(&mut self) {
+        if let Some(ClipboardTransfer::Write {
+            bytes,
+            offset,
+            next_index,
+            phase,
+            ..
+        }) = self.transfer.as_mut()
+        {
+            match phase {
+                WritePhase::BeginQueued => {
+                    *phase = if bytes.is_empty() {
+                        WritePhase::AwaitingResponse
+                    } else {
+                        WritePhase::SendingChunks
+                    };
+                }
+                WritePhase::ChunkQueued { end_offset } => {
+                    *offset = *end_offset;
+                    *next_index = next_index.saturating_add(1);
+                    *phase = if *offset == bytes.len() {
+                        WritePhase::AwaitingResponse
+                    } else {
+                        WritePhase::SendingChunks
+                    };
+                }
+                WritePhase::SendingChunks | WritePhase::AwaitingResponse => {}
+            }
+        }
+    }
+
+    fn accept_clipboard_response(&mut self, frame: Frame) -> Result<(), String> {
+        let transfer = self
+            .transfer
+            .take()
+            .ok_or_else(|| "CVB master IPC received an unsolicited clipboard response".to_string())?;
+
+        match transfer {
+            ClipboardTransfer::Read {
+                request_id,
+                deadline,
+                metadata_received,
+                mut assembler,
+            } => {
+                if frame.operation != clipboard_ipc::CLIPBOARD_READ | RESPONSE_BIT {
+                    return Err("CVB clipboard read response operation mismatch".into());
+                }
+                if frame.request_id != request_id {
+                    return Err("CVB clipboard read response request ID mismatch".into());
+                }
+
+                if !metadata_received {
+                    let metadata = ReadMetadata::decode(&frame.payload)?;
+                    if metadata.status != clipboard_ipc::STATUS_OK {
+                        self.clipboard_result = Some(Err(clipboard_status_error(metadata.status)));
+                    } else {
+                        match metadata.length {
+                            None => {
+                                self.clipboard_result =
+                                    Some(Ok(ClipboardResult::Read(None)));
+                            }
+                            Some(0) => {
+                                self.clipboard_result =
+                                    Some(Ok(ClipboardResult::Read(Some(Vec::new()))));
+                            }
+                            Some(length) => {
+                                assembler = Some(ChunkAssembler::new(length)?);
+                                self.transfer = Some(ClipboardTransfer::Read {
+                                    request_id,
+                                    deadline,
+                                    metadata_received: true,
+                                    assembler,
+                                });
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+
+                if frame.payload.len() <= 4 {
+                    return Err("CVB clipboard read chunk is empty or truncated".into());
+                }
+                let index = u32::from_be_bytes(
+                    frame.payload[..4]
+                        .try_into()
+                        .map_err(|_| "CVB clipboard read chunk index is invalid".to_string())?,
+                );
+                let assembler = assembler
+                    .as_mut()
+                    .ok_or_else(|| "CVB clipboard read metadata is missing".to_string())?;
+                assembler.push(index, &frame.payload[4..])?;
+                if assembler.remaining() == 0 {
+                    self.clipboard_result =
+                        Some(Ok(ClipboardResult::Read(Some(assembler.finish()?))));
+                } else {
+                    self.transfer = Some(ClipboardTransfer::Read {
+                        request_id,
+                        deadline,
+                        metadata_received: true,
+                        assembler,
+                    });
+                }
+            }
+            ClipboardTransfer::Write {
+                request_id,
+                deadline: _,
+                bytes: _,
+                offset,
+                next_index: _,
+                phase,
+            } => {
+                if !matches!(phase, WritePhase::AwaitingResponse) {
+                    return Err("CVB clipboard write acknowledgement arrived before upload completion".into());
+                }
+                if frame.operation != clipboard_ipc::CLIPBOARD_WRITE_BEGIN | RESPONSE_BIT {
+                    return Err("CVB clipboard write response operation mismatch".into());
+                }
+                if frame.request_id != request_id {
+                    return Err("CVB clipboard write response request ID mismatch".into());
+                }
+                if offset > clipboard_ipc::MAX_TRANSFER_SIZE || frame.payload.len() != 2 {
+                    return Err("CVB clipboard write status response is malformed".into());
+                }
+                let status = u16::from_be_bytes([frame.payload[0], frame.payload[1]]);
+                self.clipboard_result = Some(if status == clipboard_ipc::STATUS_OK {
+                    Ok(ClipboardResult::Write)
+                } else {
+                    Err(clipboard_status_error(status))
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Absolute deadline for the current connect or registration stage.
@@ -341,6 +636,12 @@ impl SessionClient {
                 ConnectionState::Registered => unreachable!(),
             });
         }
+        if self.transfer.as_ref().is_some_and(|transfer| match transfer {
+            ClipboardTransfer::Read { deadline, .. }
+            | ClipboardTransfer::Write { deadline, .. } => now >= *deadline,
+        }) {
+            return Err("CVB clipboard transfer timed out".into());
+        }
         Ok(())
     }
 
@@ -349,6 +650,9 @@ impl SessionClient {
         self.check_deadline(now)?;
         if self.state == ConnectionState::Connecting {
             self.finish_connect()?;
+        }
+        if self.write_buffer.is_empty() {
+            self.prepare_next_write_frame()?;
         }
         self.flush_write()
     }
@@ -365,21 +669,21 @@ impl SessionClient {
             match self.stream.read(&mut chunk) {
                 Ok(0) => return Err("CVB master IPC connection closed by service".into()),
                 Ok(count) => {
-                    if self.state == ConnectionState::Registered {
-                        return Err(
-                            "CVB master IPC received unexpected data after registration".into()
-                        );
-                    }
                     self.read_buffer.extend_from_slice(&chunk[..count]);
                     if self.read_buffer.len() > HEADER_SIZE + MAX_FRAME_SIZE {
                         return Err("CVB master IPC response exceeds 64 KiB".into());
                     }
-                    if let Some(frame) = decode_frame(&mut self.read_buffer)? {
-                        self.accept_registration(frame)?;
-                        if !self.read_buffer.is_empty() {
-                            return Err("CVB master IPC received unexpected extra data".into());
+                    while let Some(frame) = decode_frame(&mut self.read_buffer)? {
+                        if self.state == ConnectionState::Registering {
+                            self.accept_registration(frame)?;
+                            if !self.read_buffer.is_empty() {
+                                return Err("CVB master IPC received unexpected data after registration".into());
+                            }
+                        } else if self.state == ConnectionState::Registered {
+                            self.accept_clipboard_response(frame)?;
+                        } else {
+                            return Err("CVB master IPC received a response before connection completion".into());
                         }
-                        return Ok(());
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -439,6 +743,7 @@ impl SessionClient {
         if complete {
             self.write_buffer.clear();
             self.write_offset = 0;
+            self.mark_write_frame_sent();
         }
         Ok(())
     }
