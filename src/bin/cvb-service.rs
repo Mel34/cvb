@@ -1,5 +1,7 @@
 #[path = "../master/mod.rs"]
 mod master;
+// Shared transfer primitives are integrated into the server in Phase 2.
+#[allow(dead_code)]
 #[path = "../clipboard_ipc.rs"]
 mod clipboard_ipc;
 // The shared module also contains probe-only entry points; the service binary
