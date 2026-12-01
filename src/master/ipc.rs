@@ -994,6 +994,27 @@ fn write_frame(
         .map_err(|error| format!("IPC response write failed: {error}"))
 }
 
+fn write_frame_until(
+    stream: &mut UnixStream,
+    operation: u16,
+    request_id: u64,
+    payload: &[u8],
+    deadline: Instant,
+) -> Result<(), String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("IPC transfer write deadline exceeded".into());
+    }
+    stream
+        .set_write_timeout(Some(WRITE_TIMEOUT.min(remaining)))
+        .map_err(|error| format!("cannot configure IPC transfer write timeout: {error}"))?;
+    let result = write_frame(stream, operation, request_id, payload);
+    let restore = stream
+        .set_write_timeout(Some(WRITE_TIMEOUT))
+        .map_err(|error| format!("cannot restore IPC write timeout: {error}"));
+    result.and(restore)
+}
+
 fn random_token() -> Result<[u8; TOKEN_SIZE], String> {
     let mut token = [0u8; TOKEN_SIZE];
     let mut offset = 0;
@@ -1079,7 +1100,7 @@ fn handle_clipboard_read(
             status: clipboard_protocol::STATUS_BUSY,
             length: None,
         };
-        return write_frame(
+        return write_frame_until(
             stream,
             clipboard_protocol::CLIPBOARD_READ | RESPONSE_BIT,
             request_id,
@@ -1087,6 +1108,7 @@ fn handle_clipboard_read(
         );
     }
     let _permit = TransferPermit(active_transfers);
+    let deadline = Instant::now() + Duration::from_secs(clipboard_protocol::TRANSFER_TIMEOUT_SECS);
     let bytes = match clipboard.read_text() {
         Ok(bytes) => bytes,
         Err(_) => {
@@ -1099,6 +1121,7 @@ fn handle_clipboard_read(
                 clipboard_protocol::CLIPBOARD_READ | RESPONSE_BIT,
                 request_id,
                 &metadata.encode()?,
+                deadline,
             );
         }
     };
@@ -1119,11 +1142,12 @@ fn handle_clipboard_read(
             length: None,
         },
     };
-    write_frame(
+    write_frame_until(
         stream,
         clipboard_protocol::CLIPBOARD_READ | RESPONSE_BIT,
         request_id,
         &metadata.encode()?,
+        deadline,
     )?;
 
     if metadata.status != clipboard_protocol::STATUS_OK {
@@ -1138,11 +1162,12 @@ fn handle_clipboard_read(
         let mut payload = Vec::with_capacity(4 + chunk.len());
         payload.extend_from_slice(&index.to_be_bytes());
         payload.extend_from_slice(chunk);
-        write_frame(
+        write_frame_until(
             stream,
             clipboard_protocol::CLIPBOARD_READ | RESPONSE_BIT,
             request_id,
             &payload,
+            deadline,
         )?;
     }
     Ok(())
@@ -1156,6 +1181,10 @@ fn handle_clipboard_write(
     peer_pidfd: std::os::fd::RawFd,
     clipboard: &dyn ClipboardOperations,
     active_transfers: Arc<AtomicUsize>,
+    registry: &SessionRegistry,
+    connection_id: u64,
+    uid: u32,
+    pid: i32,
 ) -> Result<(), String> {
     if declared_length > clipboard_protocol::MAX_TRANSFER_SIZE {
         return send_status(
@@ -1200,8 +1229,17 @@ fn handle_clipboard_write(
 
         if frame.operation == clipboard_protocol::CLIPBOARD_CANCEL
             && frame.request_id == request_id
-            && frame.payload.len() == TOKEN_SIZE
         {
+            if authenticate_clipboard_request(registry, connection_id, uid, pid, &frame.payload)
+                .is_err()
+            {
+                return send_status(
+                    stream,
+                    clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
+                    request_id,
+                    clipboard_protocol::STATUS_INVALID_TOKEN,
+                );
+            }
             return send_status(
                 stream,
                 clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
@@ -1233,6 +1271,14 @@ fn handle_clipboard_write(
         }
     }
 
+    if Instant::now() >= deadline {
+        return send_status(
+            stream,
+            clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
+            request_id,
+            clipboard_protocol::STATUS_TIMED_OUT,
+        );
+    }
     let bytes = assembler.finish()?;
     let status = match clipboard.write_text(bytes) {
         Ok(()) => clipboard_protocol::STATUS_OK,
@@ -1391,6 +1437,10 @@ fn handle_client(
                         frame.request_id,
                         clipboard.as_ref(),
                         Arc::clone(&active_transfers),
+                        &registry,
+                        connection_id,
+                        uid,
+                        pid,
                     )?;
                 }
                 operation if operation == clipboard_protocol::CLIPBOARD_WRITE_BEGIN => {
