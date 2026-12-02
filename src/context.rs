@@ -78,6 +78,7 @@ fn prepare_context_with_service(
     Ok((outcome, client))
 }
 
+#[cfg(test)]
 fn prepare_context_with(
     bash_source: &Path,
     will_chunk: impl FnOnce(&ClipboardBuffer) -> bool,
