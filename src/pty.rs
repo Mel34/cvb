@@ -16,6 +16,7 @@ use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::{Pid, pipe, read, write};
 
 use crate::client::ipc::{ConnectionState, ReconnectBackoff, SessionClient};
+use crate::clipboard_dispatch::ClipboardDispatch;
 use crate::control::{ControlChannel, ControlMessage};
 use crate::keybind::{self, KeybindWatcher};
 use crate::keyboard::HotkeyMonitor;
@@ -1820,195 +1821,51 @@ fn present_patch_report(
     write_to_master(master, crate::patch::deliver::REDRAW_SEQUENCE)
 }
 
-fn dispatch_pending_capture_with<F>(
-    focused: bool,
-    pending: &mut Option<crate::clipboard::ClipboardBuffer>,
-    mut dispatch: F,
-) -> Result<(), String>
-where
-    F: FnMut(&crate::clipboard::ClipboardBuffer) -> Result<(), String>,
-{
-    if !focused {
-        return Ok(());
-    }
-
-    if let Some(buffer) = pending.as_ref() {
-        debug_log(
-            "clipboard_dispatch_resumed",
-            &format!("bytes={}", buffer.len()),
-        );
-        // Retain the buffer if delivery fails so a later focus event can retry.
-        dispatch(buffer)?;
-        *pending = None;
-    }
-
-    Ok(())
-}
-
-fn dispatch_pending_capture(
-    focused: bool,
-    pending: &mut Option<crate::clipboard::ClipboardBuffer>,
-) -> Result<(), String> {
-    if let Err(error) = dispatch_pending_capture_with(focused, pending, crate::clipboard::process) {
-        // A transient clipboard failure must not terminate the terminal proxy.
-        // Keep the pending capture for the next focus-in event or cvb repaste.
-        debug_log(
-            "clipboard_dispatch_failed",
-            &format!("pending capture retained for retry: {error}"),
-        );
-    }
-
-    Ok(())
-}
-
 fn retain_or_dispatch_capture(
     buffer: crate::clipboard::ClipboardBuffer,
     focused: bool,
-    pending: &mut Option<crate::clipboard::ClipboardBuffer>,
+    dispatch: &mut ClipboardDispatch,
 ) -> Result<(), String> {
-    // Remember the complete capture independently of clipboard delivery.
-    crate::clipboard::remember(&buffer);
-    let replaced = pending.replace(buffer).is_some();
-
-    if replaced {
-        debug_log("clipboard_dispatch_replaced", "newer capture retained");
-    }
+    let bytes = buffer.len();
+    dispatch.queue(buffer);
 
     if focused {
-        dispatch_pending_capture(true, pending)?;
+        debug_log(
+            "clipboard_dispatch_queued",
+            &format!("bytes={bytes}"),
+        );
     } else {
         debug_log(
             "clipboard_dispatch_deferred",
-            &format!(
-                "bytes={}",
-                pending.as_ref().map_or(0, |buffer| buffer.len())
-            ),
+            &format!("bytes={bytes}"),
         );
     }
 
     Ok(())
 }
 
-#[cfg(test)]
-mod pending_capture_tests {
-    use super::dispatch_pending_capture_with;
-    use crate::clipboard::ClipboardBuffer;
-    use crate::focus::{FocusEvent, ReportParser};
-    use std::time::Instant;
+fn start_pending_clipboard_write(
+    client: Option<&mut SessionClient>,
+    dispatch: &mut ClipboardDispatch,
+    focused: bool,
+) -> Result<bool, String> {
+    let Some(client) = client else {
+        return Ok(false);
+    };
 
-    #[test]
-    fn unfocused_capture_is_retained_until_focus_returns() {
-        let mut pending = Some(ClipboardBuffer::new(b"TESTINGGggggg".to_vec()));
-        let mut delivered = Vec::new();
+    let Some(bytes) = dispatch.begin(
+        focused,
+        client.state() == ConnectionState::Registered,
+    ) else {
+        return Ok(false);
+    };
 
-        dispatch_pending_capture_with(false, &mut pending, |buffer| {
-            delivered.push(buffer.as_bytes().to_vec());
-            Ok(())
-        })
-        .unwrap();
-
-        assert!(delivered.is_empty());
-        assert_eq!(pending.as_ref().unwrap().as_bytes(), b"TESTINGGggggg");
-
-        dispatch_pending_capture_with(true, &mut pending, |buffer| {
-            delivered.push(buffer.as_bytes().to_vec());
-            Ok(())
-        })
-        .unwrap();
-
-        assert_eq!(delivered, vec![b"TESTINGGggggg".to_vec()]);
-        assert!(pending.is_none());
+    if let Err(error) = client.start_clipboard_write(bytes) {
+        dispatch.transfer_failed();
+        return Err(error);
     }
 
-    #[test]
-    fn readable_focus_completion_wins_over_expired_timeout_and_dispatches_capture() {
-        let mut parser = ReportParser::default();
-        let start = Instant::now();
-        let deadline = start + std::time::Duration::from_millis(30);
-        let mut pending = Some(ClipboardBuffer::new(
-            b"long-running command output".to_vec(),
-        ));
-        let mut delivered = Vec::new();
-
-        let (first_bytes, first_events) = parser.feed(b"\x1b[", start);
-        assert!(first_bytes.is_empty());
-        assert!(first_events.is_empty());
-
-        dispatch_pending_capture_with(false, &mut pending, |buffer| {
-            delivered.push(buffer.as_bytes().to_vec());
-            Ok(())
-        })
-        .unwrap();
-        assert!(delivered.is_empty());
-
-        // Simulate poll() returning after the deadline with the final report
-        // byte already readable on stdin.
-        let (second_bytes, second_events, expired) = parser.feed_before_timeout(b"I", deadline);
-
-        assert!(second_bytes.is_empty());
-        assert!(expired.is_empty());
-        assert_eq!(second_events, vec![FocusEvent::In]);
-
-        for event in second_events {
-            if event == FocusEvent::In {
-                dispatch_pending_capture_with(true, &mut pending, |buffer| {
-                    delivered.push(buffer.as_bytes().to_vec());
-                    Ok(())
-                })
-                .unwrap();
-            }
-        }
-
-        assert_eq!(delivered, vec![b"long-running command output".to_vec()]);
-        assert!(pending.is_none());
-
-        // The consumed focus prefix must never emerge as shell input later.
-        assert!(
-            parser
-                .flush_if_due(deadline + std::time::Duration::from_millis(30))
-                .is_empty()
-        );
-        assert_eq!(delivered.len(), 1);
-    }
-
-    #[test]
-    fn newer_capture_replaces_older_pending_capture() {
-        let mut pending = Some(ClipboardBuffer::new(b"old".to_vec()));
-        pending.replace(ClipboardBuffer::new(b"new".to_vec()));
-        let mut delivered = Vec::new();
-
-        dispatch_pending_capture_with(true, &mut pending, |buffer| {
-            delivered.push(buffer.as_bytes().to_vec());
-            Ok(())
-        })
-        .unwrap();
-
-        assert_eq!(delivered, vec![b"new".to_vec()]);
-        assert!(pending.is_none());
-    }
-
-    #[test]
-    fn failed_delivery_keeps_pending_capture_for_retry() {
-        let mut pending = Some(ClipboardBuffer::new(b"retry me".to_vec()));
-
-        let error = dispatch_pending_capture_with(true, &mut pending, |_| {
-            Err("simulated clipboard failure".to_string())
-        })
-        .unwrap_err();
-
-        assert_eq!(error, "simulated clipboard failure");
-        assert_eq!(pending.as_ref().unwrap().as_bytes(), b"retry me");
-
-        let mut delivered = Vec::new();
-        dispatch_pending_capture_with(true, &mut pending, |buffer| {
-            delivered.push(buffer.as_bytes().to_vec());
-            Ok(())
-        })
-        .unwrap();
-
-        assert_eq!(delivered, vec![b"retry me".to_vec()]);
-        assert!(pending.is_none());
-    }
+    Ok(true)
 }
 
 fn append_master_ipc_poll_fd<'fd>(
@@ -2165,7 +2022,7 @@ fn proxy(
     let mut marker_scanner = MarkerScanner::new();
     let mut transcript = Transcript::default();
     let mut capture = CaptureState::default();
-    let mut pending_capture: Option<crate::clipboard::ClipboardBuffer> = None;
+    let mut clipboard_dispatch = ClipboardDispatch::default();
     let mut commands = Vec::new();
     // Set by the SKIP marker: the finished command line consisted only of
     // commands from the skip list. Consumed by the next END marker.
@@ -2227,6 +2084,21 @@ fn proxy(
                 .as_ref()
                 .and_then(|client| client.check_deadline(now).err());
             if let Some(error) = deadline_failure {
+                clipboard_dispatch.disconnected();
+                schedule_master_reconnect(
+                    &mut master_client,
+                    &mut master_backoff,
+                    &mut master_retry_at,
+                    &error,
+                );
+            }
+
+            let focused = focus.as_ref().is_none_or(|focus| focus.is_focused());
+            if let Err(error) = start_pending_clipboard_write(
+                master_client.as_mut(),
+                &mut clipboard_dispatch,
+                focused,
+            ) {
                 schedule_master_reconnect(
                     &mut master_client,
                     &mut master_backoff,
@@ -2357,6 +2229,19 @@ fn proxy(
                     if failure.is_none() && ipc_events.contains(nix::poll::PollFlags::POLLIN) {
                         if let Err(error) = client.on_readable(Instant::now()) {
                             failure = Some(error);
+                        } else if let Some(result) = client.take_clipboard_result() {
+                            match clipboard_dispatch.complete(result) {
+                                Ok(()) => {
+                                    debug_log("clipboard_dispatch_acknowledged", "native clipboard write completed");
+                                }
+                                Err(error) => {
+                                    debug_log(
+                                        "clipboard_dispatch_failed",
+                                        &format!("capture retained for retry: {error}"),
+                                    );
+                                    failure = Some(error);
+                                }
+                            }
                         }
                     }
 
@@ -2392,6 +2277,7 @@ fn proxy(
             }
 
             if let Some(error) = ipc_failure {
+                clipboard_dispatch.disconnected();
                 schedule_master_reconnect(
                     &mut master_client,
                     &mut master_backoff,
@@ -2506,7 +2392,6 @@ fn proxy(
                             focus.handle(report);
 
                             if report == crate::focus::FocusEvent::In {
-                                dispatch_pending_capture(focus.is_focused(), &mut pending_capture)?;
                             }
                         }
                         typed
@@ -2707,7 +2592,7 @@ fn proxy(
                                     retain_or_dispatch_capture(
                                         buffer,
                                         focus.as_ref().is_none_or(|focus| focus.is_focused()),
-                                        &mut pending_capture,
+                                        &mut clipboard_dispatch,
                                     )?;
                                     command_block = None;
                                 }
@@ -2768,7 +2653,7 @@ fn proxy(
                                         retain_or_dispatch_capture(
                                             buffer,
                                             focus.as_ref().is_none_or(|focus| focus.is_focused()),
-                                            &mut pending_capture,
+                                            &mut clipboard_dispatch,
                                         )?;
                                         command_block = None;
                                     }
@@ -2786,7 +2671,7 @@ fn proxy(
                                     retain_or_dispatch_capture(
                                         last,
                                         focus.as_ref().is_none_or(|focus| focus.is_focused()),
-                                        &mut pending_capture,
+                                        &mut clipboard_dispatch,
                                     )?;
                                 }
                                 transcript = Transcript::default();
@@ -2828,7 +2713,7 @@ fn proxy(
                                     retain_or_dispatch_capture(
                                         buffer,
                                         focus.as_ref().is_none_or(|focus| focus.is_focused()),
-                                        &mut pending_capture,
+                                        &mut clipboard_dispatch,
                                     )?;
                                     command_block = None;
                                 }
@@ -2864,7 +2749,7 @@ fn proxy(
                             retain_or_dispatch_capture(
                                 buffer,
                                 focus.as_ref().is_none_or(|focus| focus.is_focused()),
-                                &mut pending_capture,
+                                &mut clipboard_dispatch,
                             )?;
                             debug_log(
                                 "clipboard_capture_retained",
@@ -2937,7 +2822,7 @@ fn proxy(
         retain_or_dispatch_capture(
             buffer,
             focus.as_ref().is_none_or(|focus| focus.is_focused()),
-            &mut pending_capture,
+            &mut clipboard_dispatch,
         )
     } else {
         Ok(())
