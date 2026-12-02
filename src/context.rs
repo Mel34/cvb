@@ -368,11 +368,11 @@ mod tests {
         let error = prepare_context_with(
             &bash,
             |_| false,
-            |_| Err("CVB: unable to start wl-copy: not found".to_string()),
+            |_| Err("CVB: native clipboard service is unavailable".to_string()),
         )
         .unwrap_err();
 
-        assert!(error.contains("wl-copy"), "{error}");
+        assert!(error.contains("clipboard service"), "{error}");
     }
 
     #[test]
