@@ -2254,7 +2254,7 @@ fn proxy(
             if let Some(error) = deadline_failure {
                 clipboard_dispatch.disconnected();
                 if chunk_pager.is_some() {
-                    abort_chunk_pager_uncertain(master, &mut chunk_pager, &mut clipboard_dispatch)?;
+                    abort_chunk_pager_uncertain(master, &mut chunk_pager, &mut clipboard_dispatch, !capture.capturing)?;
                 }
                 schedule_master_reconnect(
                     &mut master_client,
@@ -2347,6 +2347,7 @@ fn proxy(
                     &stdout,
                     &mut screen_terminal,
                     &mut clipboard_dispatch,
+                    !capture.capturing,
                 )?;
                 if !incoming.is_empty() {
                     let events = patch_input.feed(&incoming, !capture.capturing, now);
@@ -2359,6 +2360,7 @@ fn proxy(
                         &mut patch_state,
                         &mut command_block,
                         &mut clipboard_dispatch,
+                        !capture.capturing,
                     )?;
                 }
             }
@@ -2435,6 +2437,7 @@ fn proxy(
                                             action,
                                             &mut chunk_pager,
                                             &mut clipboard_dispatch,
+                                            !capture.capturing,
                                         )?;
                                     }
                                 }
@@ -2453,6 +2456,7 @@ fn proxy(
                                             &mut chunk_pager,
                                             &mut clipboard_dispatch,
                                             &error,
+                                            !capture.capturing,
                                         )?;
                                     }
                                 }
@@ -2568,6 +2572,7 @@ fn proxy(
                         captured,
                         focus.as_ref().is_none_or(|focus| focus.is_focused()),
                         &mut clipboard_dispatch,
+                        !capture.capturing,
                     )?;
 
                     if let Some(sound) = sound {
