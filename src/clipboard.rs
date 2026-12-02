@@ -913,7 +913,9 @@ fn write_clipboard(
     client: &std::cell::RefCell<SessionClient>,
     buffer: &ClipboardBuffer,
 ) -> Result<(), String> {
-    client.borrow_mut().write_text_blocking(buffer.as_bytes().to_vec())
+    client
+        .borrow_mut()
+        .write_text_blocking(buffer.as_bytes().to_vec())
 }
 
 fn copy_to_clipboard_with_service(
