@@ -1532,13 +1532,29 @@ fn dispatch_paste_events(
             PasteEvent::Forward(bytes) => {
                 // Typed after a paste in the same read: it answers the review
                 // or the picker.
-                let bytes = gate_input(state, bytes, master, child, stdout, screen_terminal, clipboard_dispatch)?;
+                let bytes = gate_input(
+                    state,
+                    bytes,
+                    master,
+                    child,
+                    stdout,
+                    screen_terminal,
+                    clipboard_dispatch,
+                )?;
                 if !bytes.is_empty() {
                     write_to_master(master, &bytes)?;
                 }
             }
             PasteEvent::CommandBlock { body } => {
-                let mut bytes = gate_input(state, body, master, child, stdout, screen_terminal, clipboard_dispatch)?;
+                let mut bytes = gate_input(
+                    state,
+                    body,
+                    master,
+                    child,
+                    stdout,
+                    screen_terminal,
+                    clipboard_dispatch,
+                )?;
                 if bytes.is_empty() {
                     continue;
                 }
@@ -1563,11 +1579,25 @@ fn dispatch_paste_events(
                             state.review = Some(crate::patch::review::Review::new(text));
                         }
                         Err(report) => {
-                            present_patch_report(&report, master, stdout, screen_terminal, clipboard_dispatch)?;
+                            present_patch_report(
+                        &report,
+                        master,
+                        stdout,
+                        screen_terminal,
+                        clipboard_dispatch,
+                    )?;
                         }
                     }
                 } else {
-                    apply_and_present(&text, state, master, child, stdout, screen_terminal, clipboard_dispatch)?;
+                    apply_and_present(
+                        &text,
+                        state,
+                        master,
+                        child,
+                        stdout,
+                        screen_terminal,
+                        clipboard_dispatch,
+                    )?;
                 }
             }
             PasteEvent::Reject(reason) => {
@@ -1628,7 +1658,15 @@ fn gate_input(
     screen_terminal: &mut vt100::Parser,
     clipboard_dispatch: &mut ClipboardDispatch,
 ) -> Result<Vec<u8>, String> {
-    let bytes = review_input(state, bytes, master, child, stdout, screen_terminal, clipboard_dispatch)?;
+    let bytes = review_input(
+        state,
+        bytes,
+        master,
+        child,
+        stdout,
+        screen_terminal,
+        clipboard_dispatch,
+    )?;
     if bytes.is_empty() {
         return Ok(bytes);
     }
@@ -1659,7 +1697,15 @@ fn review_input(
         Step::Apply { text, rest } => {
             state.review = None;
             debug_log("patch_review_apply", &format!("bytes={}", text.len()));
-            apply_and_present(&text, state, master, child, stdout, screen_terminal, clipboard_dispatch)?;
+            apply_and_present(
+                &text,
+                state,
+                master,
+                child,
+                stdout,
+                screen_terminal,
+                clipboard_dispatch,
+            )?;
             Ok(rest)
         }
         Step::Cancel { rest } => {
@@ -1684,7 +1730,15 @@ fn picker_input(
         return Ok(bytes);
     };
     let step = active.feed(&bytes);
-    picker_step(state, step, master, child, stdout, screen_terminal, clipboard_dispatch)
+    picker_step(
+        state,
+        step,
+        master,
+        child,
+        stdout,
+        screen_terminal,
+        clipboard_dispatch,
+    )
 }
 
 fn picker_step(
@@ -1728,7 +1782,13 @@ fn picker_step(
                     let shown = format!(
                         "{view}CVB patch: the corrected patch does not apply either; nothing was changed.\n{report}"
                     );
-                    present_patch_report(&shown, master, stdout, screen_terminal, clipboard_dispatch)?;
+                    present_patch_report(
+                        &shown,
+                        master,
+                        stdout,
+                        screen_terminal,
+                        clipboard_dispatch,
+                    )?;
                 }
             }
             Ok(Vec::new())
@@ -1742,7 +1802,13 @@ fn picker_step(
             // report is shown as it is. Files changed since the picker opened
             // are refused.
             let report = deliver::apply_for_shell(&text, child.as_raw(), &expected);
-            present_patch_report(&report, master, stdout, screen_terminal, clipboard_dispatch)?;
+            present_patch_report(
+                &report,
+                master,
+                stdout,
+                screen_terminal,
+                clipboard_dispatch,
+            )?;
             Ok(rest)
         }
         Step::Cancel { rest } => {
