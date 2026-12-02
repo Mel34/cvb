@@ -2097,6 +2097,7 @@ fn proxy(
     let mut transcript = Transcript::default();
     let mut capture = CaptureState::default();
     let mut clipboard_dispatch = ClipboardDispatch::default();
+    let mut chunk_pager: Option<crate::clipboard::ChunkPager> = None;
     let mut commands = Vec::new();
     // Set by the SKIP marker: the finished command line consisted only of
     // commands from the skip list. Consumed by the next END marker.
@@ -2172,6 +2173,8 @@ fn proxy(
                 master_client.as_mut(),
                 &mut clipboard_dispatch,
                 focused,
+                &mut chunk_pager,
+                stdin.as_fd(),
             ) {
                 schedule_master_reconnect(
                     &mut master_client,
@@ -2206,11 +2209,15 @@ fn proxy(
                 .as_ref()
                 .and_then(|picker| picker.poll_timeout_ms(now));
             let focus_timeout = focus_reports.poll_timeout_ms(now);
+            let chunk_pager_timeout = chunk_pager
+                .as_ref()
+                .and_then(|pager| pager.poll_timeout_ms(now));
             let poll_timeout = [
                 patch_input.poll_timeout_ms(now),
                 report_paste.poll_timeout_ms(now),
                 picker_timeout,
                 focus_timeout,
+                chunk_pager_timeout,
                 ipc_timeout,
             ]
             .into_iter()
