@@ -2223,6 +2223,9 @@ fn proxy(
                 .and_then(|client| client.check_deadline(now).err());
             if let Some(error) = deadline_failure {
                 clipboard_dispatch.disconnected();
+                if chunk_pager.is_some() {
+                    abort_chunk_pager_uncertain(&mut chunk_pager, &mut clipboard_dispatch)?;
+                }
                 schedule_master_reconnect(
                     &mut master_client,
                     &mut master_backoff,
