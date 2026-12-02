@@ -21,7 +21,6 @@ CVB is designed around simple, predictable mechanisms. It is not an AI agent, sh
 * Linux
 * Bash
 * Wayland
-* `wl-clipboard`
 * `git`, for `cvb pull` and for pasted unified diffs
 * `apply_patch` in `PATH`, for pasted `apply_patch` patches
 * the libraries `libinput`, `libudev` and `libcanberra` (CVB links them; building needs their development files, for example `libinput-dev`, `libudev-dev` and `libcanberra-dev` on Debian and Ubuntu)
@@ -311,7 +310,7 @@ Explicit paths such as `./foo`, `../foo`, and `/tmp/foo` are path targets.
 
 ## Clipboard
 
-CVB uses `wl-copy` for clipboard integration.
+CVB uses its shared native Wayland clipboard service for clipboard integration. The service owns the Wayland connection and serves authenticated client requests over local IPC.
 
 When a captured command produces no visible terminal output, CVB copies a message naming the command and reporting success or failure, including the exit status. For example:
 
