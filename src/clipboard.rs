@@ -2070,7 +2070,8 @@ mod tests {
     fn async_pager_retains_original_capture_for_a_failed_publication() {
         let (mut pager, _terminal) = async_pager();
         let original = pager.take_original().unwrap();
-        assert_eq!(original.as_bytes(), "capture ".repeat(2_000).as_bytes());
+        let expected = "capture ".repeat(2_000);
+        assert_eq!(original.as_bytes(), expected.as_bytes());
         assert!(!pager.is_publishing());
     }
 
