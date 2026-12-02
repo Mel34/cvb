@@ -983,7 +983,8 @@ fi""",
             check(
                 "foreground reader never receives a queued command",
                 len(clipboard_files(clipboard_dir)) == stdin_before + 1
-                and b"PTY_FOREGROUND_INPUT_EMPTY" in stdin_payload
+                and b"Terminal output:\nPTY_FOREGROUND_INPUT_EMPTY" in stdin_payload
+                and b"Terminal output:\nPTY_FOREGROUND_INPUT_AVAILABLE" not in stdin_payload
                 and b"PTY_AFTER_STDIN_CHECK" in stdin_payload
                 and b"Command block: 2 passed, 0 failed, 0 incomplete." in stdin_payload,
                 stdin_payload,
@@ -1121,6 +1122,7 @@ fi""",
                 and b"PTY_CANCELLED_COMMAND_RAN" not in bytes(buffer),
                 (interrupted_block_payload, bytes(buffer)),
             )
+            buffer.clear()
             run_command(
                 "shell remains usable after cancelled command block",
                 "printf 'PTY_AFTER_CANCEL_OK\\n'",
