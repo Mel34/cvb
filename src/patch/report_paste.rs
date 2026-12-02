@@ -112,9 +112,7 @@ impl ReportPasteGuard {
             let body_start = PASTE_START.len().min(self.held.len());
             if find(&self.held[body_start..], PASTE_END).is_none() {
                 let body = &self.held[body_start..];
-                if looks_like_patch_prefix(body)
-                    && !crate::clipboard::report_prefix_matches(body)
-                {
+                if looks_like_patch_prefix(body) && !crate::clipboard::report_prefix_matches(body) {
                     self.passthrough = true;
                     continue;
                 }
