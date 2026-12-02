@@ -2941,7 +2941,8 @@ fn proxy(
                                 // the ordinary no-capture command-block accounting.
                                 if repaste {
                                     let repaste_buffer = crate::clipboard::last_copy();
-                                    let block_finished = if let Some(block) = command_block.as_mut() {
+                                    let block_finished = if let Some(block) = command_block.as_mut()
+                                    {
                                         block.line_completes_ignored();
                                         block.finished()
                                     } else {
@@ -2954,7 +2955,9 @@ fn proxy(
                                         {
                                             notify_command_block_completion(
                                                 block,
-                                                focus.as_ref().is_some_and(|focus| !focus.is_focused()),
+                                                focus
+                                                    .as_ref()
+                                                    .is_some_and(|focus| !focus.is_focused()),
                                                 sound,
                                             );
                                             let rendered = render_command_block_report(block);
@@ -2962,7 +2965,9 @@ fn proxy(
                                                 crate::clipboard::ClipboardBuffer::new(rendered);
                                             retain_or_dispatch_capture(
                                                 buffer,
-                                                focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                                focus
+                                                    .as_ref()
+                                                    .is_none_or(|focus| focus.is_focused()),
                                                 &mut clipboard_dispatch,
                                             )?;
                                         }
