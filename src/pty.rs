@@ -3260,7 +3260,7 @@ fn proxy(
             // The proxy event loop has ended, so retain the existing bounded
             // finalization path until shutdown publication is moved onto the
             // same asynchronous drain in a follow-up batch.
-            crate::clipboard::process_legacy(&buffer)
+            crate::clipboard::process_with_service(&buffer)
         } else {
             crate::clipboard::remember(&buffer);
             Ok(())
