@@ -1949,23 +1949,16 @@ fn finish_chunk_pager(
     pager: &mut Option<crate::clipboard::ChunkPager>,
     completed: bool,
 ) -> Result<(), String> {
-    let remaining = pager
-        .as_mut()
-        .map(crate::clipboard::ChunkPager::take_remaining_input)
-        .unwrap_or_default();
     crate::clipboard::clear_chunk_status()?;
     pager.take();
     write_to_master(master, crate::patch::deliver::REDRAW_SEQUENCE)?;
-    if !remaining.is_empty() {
-        write_to_master(master, &remaining)?;
-    }
     debug_log(
         if completed {
             "clipboard_chunk_pager_completed"
         } else {
             "clipboard_chunk_pager_cancelled"
         },
-        &format!("remaining_input_bytes={}", remaining.len()),
+        "",
     );
     Ok(())
 }
