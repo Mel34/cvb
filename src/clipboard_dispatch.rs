@@ -141,7 +141,7 @@ impl ClipboardDispatch {
                 crate::clipboard::note_published(&buffer);
                 Ok(())
             }
-            Ok(ClipboardResult::Read(_)) => {
+            Ok(ClipboardResult::Read(_)) | Ok(ClipboardResult::Restore) => {
                 self.in_flight = None;
                 self.in_flight_is_pager = false;
                 self.in_flight_is_ordered = false;
