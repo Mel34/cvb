@@ -2224,7 +2224,7 @@ fn proxy(
     // commands from the skip list. Consumed by the next END marker.
     let mut skip_requested = false;
     // Set while `cvb repaste` runs: its capture is replaced by the last copy.
-    let mut repaste_requested = false;
+    let mut repaste_command_pending = false;
     let mut command_block: Option<CommandBlockCapture> = None;
     // Recognizes a patch pasted at an idle prompt (see src/patch/). Everything
     // else typed or pasted goes to the shell unchanged.
@@ -2550,7 +2550,7 @@ fn proxy(
             // this response before exiting. Bash emits the command END marker
             // only after that exit. Service the control socket before reading
             // PTY output so a simultaneously-ready END marker cannot be
-            // consumed before repaste_requested is set.
+            // consumed before repaste_command_pending is set.
             if control_events.intersects(
                 nix::poll::PollFlags::POLLIN
                     | nix::poll::PollFlags::POLLHUP
@@ -2561,7 +2561,6 @@ fn proxy(
                         message,
                         control,
                         &mut transcript,
-                        &mut repaste_requested,
                     )?;
                 }
 
@@ -2936,6 +2935,14 @@ fn proxy(
 
                         MarkerEvent::Command(command) => {
                             if capture.capturing {
+                                // The shell emits COMMAND from its DEBUG trap before
+                                // executing the command, so identify repaste here rather
+                                // than racing its control-socket request against END.
+                                if command.trim() == "cvb repaste"
+                                    && crate::clipboard::last_copy().is_some()
+                                {
+                                    repaste_command_pending = true;
+                                }
                                 commands.push(command);
                             }
                         }
@@ -2961,7 +2968,7 @@ fn proxy(
                         MarkerEvent::End(status) => {
                             let capturing_before = capture.capturing;
                             let skip_listed = std::mem::take(&mut skip_requested);
-                            let repaste = std::mem::take(&mut repaste_requested);
+                            let repaste = std::mem::take(&mut repaste_command_pending);
 
                             if !capturing_before {
                                 // Repaste commonly produces no shell output, so its
@@ -3259,14 +3266,12 @@ fn handle_control_message(
     message: ControlMessage,
     control: &ControlChannel,
     transcript: &mut Transcript,
-    repaste_requested: &mut bool,
 ) -> Result<(), String> {
     match message {
         ControlMessage::Exit => {}
 
         ControlMessage::RepasteRequest { id } => {
             let (status, message) = if crate::clipboard::last_copy().is_some() {
-                *repaste_requested = true;
                 (0, String::new())
             } else {
                 (
