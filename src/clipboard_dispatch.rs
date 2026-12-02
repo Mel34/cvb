@@ -296,10 +296,7 @@ mod tests {
 
         dispatch.complete(Ok(ClipboardResult::Write)).unwrap();
         assert!(!dispatch.in_flight_is_pager());
-        assert_eq!(
-            dispatch.begin(true, true),
-            Some(b"newer capture".to_vec())
-        );
+        assert_eq!(dispatch.begin(true, true), Some(b"newer capture".to_vec()));
     }
 
     #[test]
