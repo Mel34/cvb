@@ -2376,12 +2376,25 @@ fn proxy(
                         if let Err(error) = client.on_readable(Instant::now()) {
                             failure = Some(error);
                         } else if let Some(result) = client.take_clipboard_result() {
+                            let pager_write = clipboard_dispatch.in_flight_is_pager();
                             match clipboard_dispatch.complete(result) {
                                 Ok(()) => {
                                     debug_log(
                                         "clipboard_dispatch_acknowledged",
                                         "native clipboard write completed",
                                     );
+                                    if pager_write
+                                        && let Some(pager) = chunk_pager.as_mut()
+                                    {
+                                        let status = pager.mark_published();
+                                        show_chunk_pager_status(&status)?;
+                                        let action = pager.process_buffered(Instant::now());
+                                        handle_chunk_pager_action(
+                                            action,
+                                            &mut chunk_pager,
+                                            &mut clipboard_dispatch,
+                                        )?;
+                                    }
                                 }
                                 Err(error) => {
                                     // A valid clipboard response such as
@@ -2392,6 +2405,13 @@ fn proxy(
                                         "clipboard_dispatch_failed",
                                         &format!("clipboard write rejected: {error}"),
                                     );
+                                    if pager_write {
+                                        fail_chunk_pager(
+                                            &mut chunk_pager,
+                                            &mut clipboard_dispatch,
+                                            &error,
+                                        )?;
+                                    }
                                 }
                             }
                         }
@@ -2429,7 +2449,11 @@ fn proxy(
             }
 
             if let Some(error) = ipc_failure {
+                let pager_was_active = chunk_pager.is_some();
                 clipboard_dispatch.disconnected();
+                if pager_was_active {
+                    abort_chunk_pager_uncertain(&mut chunk_pager, &mut clipboard_dispatch)?;
+                }
                 schedule_master_reconnect(
                     &mut master_client,
                     &mut master_backoff,
