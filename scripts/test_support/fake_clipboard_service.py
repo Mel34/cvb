@@ -50,6 +50,7 @@ class FakeClipboardService:
     def __init__(self, runtime, clipboard_dir, fail_writes=False):
         self.path = runtime / "cvb" / "service" / "cvb.sock"
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.path.parent, 0o700)
         self.clipboard_dir = clipboard_dir
         self.fail_writes = fail_writes
         self.lock = threading.Lock()
@@ -57,6 +58,7 @@ class FakeClipboardService:
         self.stopping = threading.Event()
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.listener.bind(str(self.path))
+        os.chmod(self.path, 0o600)
         self.listener.listen()
         self.listener.settimeout(0.2)
         self.thread = threading.Thread(target=self._serve, daemon=True)
