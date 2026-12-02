@@ -1,5 +1,6 @@
 use crate::client::ipc::ClipboardResult;
 use crate::clipboard::ClipboardBuffer;
+use std::collections::VecDeque;
 
 /// Owns the latest capture awaiting native clipboard publication.
 ///
@@ -10,9 +11,11 @@ use crate::clipboard::ClipboardBuffer;
 #[derive(Default)]
 pub(crate) struct ClipboardDispatch {
     pending: Option<ClipboardBuffer>,
+    ordered: VecDeque<ClipboardBuffer>,
     in_flight: Option<ClipboardBuffer>,
     pager_pending: Option<ClipboardBuffer>,
     in_flight_is_pager: bool,
+    in_flight_is_ordered: bool,
     chunked_retry_blocked: bool,
 }
 
@@ -20,6 +23,18 @@ impl ClipboardDispatch {
     pub(crate) fn queue(&mut self, buffer: ClipboardBuffer) {
         crate::clipboard::remember(&buffer);
         self.pending = Some(buffer);
+        self.chunked_retry_blocked = false;
+    }
+
+    /// Queue a publication that must follow earlier reports in order. Ordinary
+    /// captures still coalesce in the pending slot; this lane is for deliberate
+    /// multi-stage interactions such as a failure report followed by a picker bundle.
+    pub(crate) fn queue_ordered(&mut self, buffer: ClipboardBuffer) {
+        crate::clipboard::remember(&buffer);
+        if let Some(pending) = self.pending.take() {
+            self.ordered.push_back(pending);
+        }
+        self.ordered.push_back(buffer);
         self.chunked_retry_blocked = false;
     }
 
@@ -87,14 +102,17 @@ impl ClipboardDispatch {
             return None;
         }
 
-        let (buffer, is_pager) = if let Some(buffer) = self.pager_pending.take() {
-            (buffer, true)
+        let (buffer, is_pager, is_ordered) = if let Some(buffer) = self.pager_pending.take() {
+            (buffer, true, false)
+        } else if let Some(buffer) = self.ordered.pop_front() {
+            (buffer, false, true)
         } else {
-            (self.pending.take()?, false)
+            (self.pending.take()?, false, false)
         };
         let bytes = buffer.as_bytes().to_vec();
         self.in_flight = Some(buffer);
         self.in_flight_is_pager = is_pager;
+        self.in_flight_is_ordered = is_ordered;
         Some(bytes)
     }
 
@@ -108,6 +126,7 @@ impl ClipboardDispatch {
         match result {
             Ok(ClipboardResult::Write) => {
                 self.in_flight_is_pager = false;
+                self.in_flight_is_ordered = false;
                 self.in_flight.take().ok_or_else(|| {
                     "clipboard write completed without an in-flight capture".to_string()
                 })?;
@@ -116,11 +135,13 @@ impl ClipboardDispatch {
             Ok(ClipboardResult::Read(_)) => {
                 self.in_flight = None;
                 self.in_flight_is_pager = false;
+                self.in_flight_is_ordered = false;
                 Err("unexpected clipboard read result in capture dispatch".into())
             }
             Err(error) => {
                 self.in_flight = None;
                 self.in_flight_is_pager = false;
+                self.in_flight_is_ordered = false;
                 Err(error)
             }
         }
@@ -138,6 +159,7 @@ impl ClipboardDispatch {
     pub(crate) fn disconnected(&mut self) {
         self.in_flight = None;
         self.in_flight_is_pager = false;
+        self.in_flight_is_ordered = false;
         // A pager's current part may have reached the compositor before the
         // connection was lost. Never replay that uncertain publication.
         self.pager_pending = None;
@@ -147,12 +169,17 @@ impl ClipboardDispatch {
         let buffer = self.in_flight.take();
         if self.in_flight_is_pager {
             self.pager_pending = buffer;
+        } else if self.in_flight_is_ordered {
+            if let Some(buffer) = buffer {
+                self.ordered.push_front(buffer);
+            }
         } else if let Some(buffer) = buffer
             && self.pending.is_none()
         {
             self.pending = Some(buffer);
         }
         self.in_flight_is_pager = false;
+        self.in_flight_is_ordered = false;
     }
 
     #[cfg(test)]
@@ -358,6 +385,33 @@ mod tests {
 
         dispatch.retry_chunked();
         assert!(dispatch.begin(true, true).is_some());
+    }
+
+    #[test]
+    fn ordered_reports_publish_before_the_latest_ordinary_capture() {
+        let mut dispatch = ClipboardDispatch::default();
+        dispatch.queue(buffer(b"failure report"));
+        dispatch.queue_ordered(buffer(b"review bundle"));
+        dispatch.queue(buffer(b"newer terminal capture"));
+
+        assert_eq!(dispatch.begin(true, true), Some(b"failure report".to_vec()));
+        dispatch.complete(Ok(ClipboardResult::Write)).unwrap();
+        assert_eq!(dispatch.begin(true, true), Some(b"review bundle".to_vec()));
+        dispatch.complete(Ok(ClipboardResult::Write)).unwrap();
+        assert_eq!(dispatch.begin(true, true), Some(b"newer terminal capture".to_vec()));
+    }
+
+    #[test]
+    fn failed_ordered_write_is_restored_ahead_of_later_publications() {
+        let mut dispatch = ClipboardDispatch::default();
+        dispatch.queue_ordered(buffer(b"first report"));
+        dispatch.queue_ordered(buffer(b"second report"));
+
+        assert_eq!(dispatch.begin(true, true), Some(b"first report".to_vec()));
+        dispatch.transfer_failed();
+        assert_eq!(dispatch.begin(true, true), Some(b"first report".to_vec()));
+        dispatch.complete(Ok(ClipboardResult::Write)).unwrap();
+        assert_eq!(dispatch.begin(true, true), Some(b"second report".to_vec()));
     }
 
     #[test]
