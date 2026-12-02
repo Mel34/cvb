@@ -53,8 +53,11 @@ impl ReadReply {
                 let _ = reply.send(result);
             }
             Self::Snapshot(reply, generation) => {
-                let _ = reply.send(result.map(|bytes| SelectionSnapshot {
-                    bytes,
+                // An unreadable offer still has a trustworthy selection
+                // generation. We may publish conditionally but cannot promise
+                // recovery of text that was never readable.
+                let _ = reply.send(Ok(SelectionSnapshot {
+                    bytes: result.ok().flatten(),
                     generation: *generation,
                     ours: false,
                 }));
@@ -1176,13 +1179,13 @@ where
                             let _ = reply.send(service.read_text());
                         }
                         Ok(SupervisorRequest::WriteText(bytes, reply)) => {
-                            let snapshot = service.snapshot().ok();
+                            let snapshot = service.snapshot();
                             let result = match snapshot.as_ref() {
-                                Some(selection) => service.write_text_at_generation(bytes.clone(), selection.generation),
-                                None => service.write_text(bytes.clone()),
+                                Ok(selection) => service.write_text_at_generation(bytes.clone(), selection.generation),
+                                Err(error) => Err(error.clone()),
                             };
                             if result.is_ok() {
-                                recovery.record(&bytes, snapshot);
+                                recovery.record(&bytes, snapshot.ok());
                             }
                             let _ = reply.send(result);
                         }
