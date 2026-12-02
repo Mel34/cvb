@@ -1522,6 +1522,7 @@ fn dispatch_paste_events(
     screen_terminal: &mut vt100::Parser,
     state: &mut PatchState,
     command_block: &mut Option<CommandBlockCapture>,
+    clipboard_dispatch: &mut ClipboardDispatch,
 ) -> Result<(), String> {
     use crate::patch::deliver;
     use crate::patch::paste::PasteEvent;
@@ -1531,13 +1532,13 @@ fn dispatch_paste_events(
             PasteEvent::Forward(bytes) => {
                 // Typed after a paste in the same read: it answers the review
                 // or the picker.
-                let bytes = gate_input(state, bytes, master, child, stdout, screen_terminal)?;
+                let bytes = gate_input(state, bytes, master, child, stdout, screen_terminal, clipboard_dispatch)?;
                 if !bytes.is_empty() {
                     write_to_master(master, &bytes)?;
                 }
             }
             PasteEvent::CommandBlock { body } => {
-                let mut bytes = gate_input(state, body, master, child, stdout, screen_terminal)?;
+                let mut bytes = gate_input(state, body, master, child, stdout, screen_terminal, clipboard_dispatch)?;
                 if bytes.is_empty() {
                     continue;
                 }
@@ -1562,11 +1563,11 @@ fn dispatch_paste_events(
                             state.review = Some(crate::patch::review::Review::new(text));
                         }
                         Err(report) => {
-                            present_patch_report(&report, master, stdout, screen_terminal)?;
+                            present_patch_report(&report, master, stdout, screen_terminal, clipboard_dispatch)?;
                         }
                     }
                 } else {
-                    apply_and_present(&text, state, master, child, stdout, screen_terminal)?;
+                    apply_and_present(&text, state, master, child, stdout, screen_terminal, clipboard_dispatch)?;
                 }
             }
             PasteEvent::Reject(reason) => {
@@ -1576,6 +1577,7 @@ fn dispatch_paste_events(
                     master,
                     stdout,
                     screen_terminal,
+                    clipboard_dispatch,
                 )?;
             }
         }
@@ -1592,9 +1594,10 @@ fn apply_and_present(
     child: Pid,
     stdout: &io::Stdout,
     screen_terminal: &mut vt100::Parser,
+    clipboard_dispatch: &mut ClipboardDispatch,
 ) -> Result<(), String> {
     let (report, picker) = crate::patch::deliver::apply_offering_picker(text, child.as_raw());
-    present_patch_report(&report, master, stdout, screen_terminal)?;
+    present_patch_report(&report, master, stdout, screen_terminal, clipboard_dispatch)?;
     if let Some(picker) = picker {
         debug_log(
             "patch_picker_open",
@@ -1606,32 +1609,9 @@ fn apply_and_present(
         show_note(&first_view, master, stdout, screen_terminal)?;
 
         let buffer = crate::clipboard::ClipboardBuffer::new(review_bundle.into_bytes());
-        match crate::clipboard::process_with_outcome(&buffer) {
-            Ok(crate::clipboard::ChunkSequenceOutcome::Completed) => {
-                show_note(
-                    "CVB patch: all candidate comparisons copied to the clipboard. Paste them here for review.\n",
-                    master,
-                    stdout,
-                    screen_terminal,
-                )?;
-            }
-            Ok(crate::clipboard::ChunkSequenceOutcome::Cancelled) => {
-                show_note(
-                    "CVB patch: clipboard transfer stopped before all review parts were copied.\n",
-                    master,
-                    stdout,
-                    screen_terminal,
-                )?;
-            }
-            Err(error) => {
-                show_note(
-                    &format!("CVB patch: could not copy candidate comparisons: {error}\n"),
-                    master,
-                    stdout,
-                    screen_terminal,
-                )?;
-            }
-        }
+        let bytes = buffer.len();
+        clipboard_dispatch.queue(buffer);
+        debug_log("clipboard_review_bundle_queued", &format!("bytes={bytes}"));
     }
     Ok(())
 }
@@ -1646,12 +1626,13 @@ fn gate_input(
     child: Pid,
     stdout: &io::Stdout,
     screen_terminal: &mut vt100::Parser,
+    clipboard_dispatch: &mut ClipboardDispatch,
 ) -> Result<Vec<u8>, String> {
-    let bytes = review_input(state, bytes, master, child, stdout, screen_terminal)?;
+    let bytes = review_input(state, bytes, master, child, stdout, screen_terminal, clipboard_dispatch)?;
     if bytes.is_empty() {
         return Ok(bytes);
     }
-    picker_input(state, bytes, master, child, stdout, screen_terminal)
+    picker_input(state, bytes, master, child, stdout, screen_terminal, clipboard_dispatch)
 }
 
 fn review_input(
@@ -1661,6 +1642,7 @@ fn review_input(
     child: Pid,
     stdout: &io::Stdout,
     screen_terminal: &mut vt100::Parser,
+    clipboard_dispatch: &mut ClipboardDispatch,
 ) -> Result<Vec<u8>, String> {
     use crate::patch::review::{ARMED_NOTE, CANCELLED_NOTE, Step};
 
@@ -1677,7 +1659,7 @@ fn review_input(
         Step::Apply { text, rest } => {
             state.review = None;
             debug_log("patch_review_apply", &format!("bytes={}", text.len()));
-            apply_and_present(&text, state, master, child, stdout, screen_terminal)?;
+            apply_and_present(&text, state, master, child, stdout, screen_terminal, clipboard_dispatch)?;
             Ok(rest)
         }
         Step::Cancel { rest } => {
@@ -1696,12 +1678,13 @@ fn picker_input(
     child: Pid,
     stdout: &io::Stdout,
     screen_terminal: &mut vt100::Parser,
+    clipboard_dispatch: &mut ClipboardDispatch,
 ) -> Result<Vec<u8>, String> {
     let Some(active) = state.picker.as_mut() else {
         return Ok(bytes);
     };
     let step = active.feed(&bytes);
-    picker_step(state, step, master, child, stdout, screen_terminal)
+    picker_step(state, step, master, child, stdout, screen_terminal, clipboard_dispatch)
 }
 
 fn picker_step(
@@ -1711,6 +1694,7 @@ fn picker_step(
     child: Pid,
     stdout: &io::Stdout,
     screen_terminal: &mut vt100::Parser,
+    clipboard_dispatch: &mut ClipboardDispatch,
 ) -> Result<Vec<u8>, String> {
     use crate::patch::deliver;
     use crate::patch::picker::{ARMED_NOTE, CANCELLED_NOTE, CONFIRM_NOTE, Step};
@@ -1744,7 +1728,7 @@ fn picker_step(
                     let shown = format!(
                         "{view}CVB patch: the corrected patch does not apply either; nothing was changed.\n{report}"
                     );
-                    present_patch_report(&shown, master, stdout, screen_terminal)?;
+                    present_patch_report(&shown, master, stdout, screen_terminal, clipboard_dispatch)?;
                 }
             }
             Ok(Vec::new())
@@ -1758,7 +1742,7 @@ fn picker_step(
             // report is shown as it is. Files changed since the picker opened
             // are refused.
             let report = deliver::apply_for_shell(&text, child.as_raw(), &expected);
-            present_patch_report(&report, master, stdout, screen_terminal)?;
+            present_patch_report(&report, master, stdout, screen_terminal, clipboard_dispatch)?;
             Ok(rest)
         }
         Step::Cancel { rest } => {
@@ -1804,19 +1788,13 @@ fn present_patch_report(
     master: &OwnedFd,
     stdout: &io::Stdout,
     screen_terminal: &mut vt100::Parser,
+    clipboard_dispatch: &mut ClipboardDispatch,
 ) -> Result<(), String> {
     print_screen_text(text, stdout, screen_terminal)?;
 
-    // A clipboard problem must not end the session; say so and carry on.
     let buffer = crate::clipboard::ClipboardBuffer::new(text.as_bytes().to_vec());
-    if let Err(error) = crate::clipboard::process(&buffer) {
-        let note = crate::patch::deliver::screen_bytes(&format!(
-            "CVB: the result could not be copied to the clipboard: {error}"
-        ));
-        screen_terminal.process(&note);
-        let mut stdout = stdout.lock();
-        let _ = stdout.write_all(&note).and_then(|()| stdout.flush());
-    }
+    clipboard_dispatch.queue(buffer);
+    debug_log("clipboard_report_queued", &format!("bytes={}", text.len()));
 
     write_to_master(master, crate::patch::deliver::REDRAW_SEQUENCE)
 }
@@ -1849,7 +1827,7 @@ fn start_pending_clipboard_write(
 
     if focused && client.state() == ConnectionState::Registered {
         if let Some(buffer) = dispatch.take_chunked_pending() {
-            match crate::clipboard::process(&buffer) {
+            match crate::clipboard::process_legacy(&buffer) {
                 Ok(()) => {
                     debug_log(
                         "clipboard_chunked_dispatch_completed",
@@ -2174,6 +2152,7 @@ fn proxy(
                     child,
                     &stdout,
                     &mut screen_terminal,
+                    &mut clipboard_dispatch,
                 )?;
                 if !incoming.is_empty() {
                     let events = patch_input.feed(&incoming, !capture.capturing, now);
@@ -2185,6 +2164,7 @@ fn proxy(
                         &mut screen_terminal,
                         &mut patch_state,
                         &mut command_block,
+                        &mut clipboard_dispatch,
                     )?;
                 }
             }
@@ -2429,6 +2409,7 @@ fn proxy(
                         child,
                         &stdout,
                         &mut screen_terminal,
+                        &mut clipboard_dispatch,
                     )?
                 };
                 if !incoming.is_empty() {
@@ -2458,6 +2439,7 @@ fn proxy(
                             &mut screen_terminal,
                             &mut patch_state,
                             &mut command_block,
+                            &mut clipboard_dispatch,
                         )?;
                     }
                 }
@@ -2843,7 +2825,7 @@ fn proxy(
             // The proxy event loop has ended, so retain the existing bounded
             // finalization path until shutdown publication is moved onto the
             // same asynchronous drain in a follow-up batch.
-            crate::clipboard::process(&buffer)
+            crate::clipboard::process_legacy(&buffer)
         } else {
             crate::clipboard::remember(&buffer);
             Ok(())
@@ -2946,7 +2928,7 @@ fn capture_screen(terminal: &mut vt100::Parser) -> Result<(), String> {
     };
 
     let buffer = crate::clipboard::ClipboardBuffer::new(processed.into_bytes());
-    crate::clipboard::process(&buffer)?;
+    crate::clipboard::process_legacy(&buffer)?;
 
     Ok(())
 }
