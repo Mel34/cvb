@@ -134,7 +134,7 @@ mod tests {
 
         assert!(dispatch.begin(false, true).is_none());
         assert!(dispatch.begin(true, false).is_none());
-        assert!(dispatch.pending_bytes().is_none());
+        assert_eq!(dispatch.pending_bytes(), Some(b"capture".as_slice()));
         assert_eq!(dispatch.begin(true, true), Some(b"capture".to_vec()));
         assert!(dispatch.pending_bytes().is_none());
         assert_eq!(dispatch.in_flight_bytes(), Some(b"capture".as_slice()));
@@ -232,7 +232,7 @@ mod tests {
         dispatch.begin(true, true).unwrap();
 
         assert!(dispatch.complete(Ok(ClipboardResult::Read(None))).is_err());
-        assert_eq!(dispatch.pending_bytes(), Some(b"capture".as_slice()));
+        assert!(dispatch.pending_bytes().is_none());
     }
 
     #[test]
