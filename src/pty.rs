@@ -3026,6 +3026,12 @@ fn proxy(
                 stdout
                     .flush()
                     .map_err(|error| format!("CVB: stdout flush failed: {error}"))?;
+
+                if let Some(pager) = chunk_pager.as_ref()
+                    && !pager.is_publishing()
+                {
+                    show_chunk_pager_status(&pager.status_line())?;
+                }
             }
 
             if control_events.intersects(
