@@ -1,0 +1,214 @@
+use crate::clipboard::ClipboardBuffer;
+use crate::client::ipc::ClipboardResult;
+
+/// Owns the latest capture awaiting native clipboard publication.
+///
+/// Only one transfer may be in flight. A newer capture replaces an older
+/// pending capture, but never mutates the bytes already owned by the IPC
+/// client. If a transfer fails or its connection disappears, the in-flight
+/// capture is restored only when no newer capture is waiting.
+#[derive(Default)]
+pub(crate) struct ClipboardDispatch {
+    pending: Option<ClipboardBuffer>,
+    in_flight: Option<ClipboardBuffer>,
+}
+
+impl ClipboardDispatch {
+    pub(crate) fn queue(&mut self, buffer: ClipboardBuffer) {
+        crate::clipboard::remember(&buffer);
+        self.pending = Some(buffer);
+    }
+
+    /// Move the latest pending capture into the in-flight slot when the
+    /// session is registered and the terminal is eligible to publish.
+    /// Returns a separate byte vector for SessionClient ownership.
+    pub(crate) fn begin(&mut self, focused: bool, registered: bool) -> Option<Vec<u8>> {
+        if !focused || !registered || self.in_flight.is_some() {
+            return None;
+        }
+
+        let buffer = self.pending.take()?;
+        let bytes = buffer.as_bytes().to_vec();
+        self.in_flight = Some(buffer);
+        Some(bytes)
+    }
+
+    /// Complete the one active transfer. A failed or unexpected response
+    /// restores the capture unless a newer capture has superseded it.
+    pub(crate) fn complete(
+        &mut self,
+        result: Result<ClipboardResult, String>,
+    ) -> Result<(), String> {
+        match result {
+            Ok(ClipboardResult::Write) => {
+                self.in_flight
+                    .take()
+                    .ok_or_else(|| "clipboard write completed without an in-flight capture".to_string())?;
+                Ok(())
+            }
+            Ok(ClipboardResult::Read(_)) => {
+                self.restore_in_flight();
+                Err("unexpected clipboard read result in capture dispatch".into())
+            }
+            Err(error) => {
+                self.restore_in_flight();
+                Err(error)
+            }
+        }
+    }
+
+    /// Restore an attempt that could not be started or whose session ended.
+    /// Replaying the latest complete capture is idempotent; an older capture
+    /// is discarded when a newer one is already pending.
+    pub(crate) fn transfer_failed(&mut self) {
+        self.restore_in_flight();
+    }
+
+    pub(crate) fn disconnected(&mut self) {
+        self.restore_in_flight();
+    }
+
+    fn restore_in_flight(&mut self) {
+        if let Some(buffer) = self.in_flight.take()
+            && self.pending.is_none()
+        {
+            self.pending = Some(buffer);
+        }
+    }
+
+    #[cfg(test)]
+    fn pending_bytes(&self) -> Option<&[u8]> {
+        self.pending.as_ref().map(ClipboardBuffer::as_bytes)
+    }
+
+    #[cfg(test)]
+    fn in_flight_bytes(&self) -> Option<&[u8]> {
+        self.in_flight.as_ref().map(ClipboardBuffer::as_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ClipboardDispatch;
+    use crate::client::ipc::ClipboardResult;
+    use crate::clipboard::ClipboardBuffer;
+
+    fn buffer(bytes: &[u8]) -> ClipboardBuffer {
+        ClipboardBuffer::new(bytes.to_vec())
+    }
+
+    #[test]
+    fn begin_waits_for_focus_and_registration() {
+        let mut dispatch = ClipboardDispatch::default();
+        dispatch.queue(buffer(b"capture"));
+
+        assert!(dispatch.begin(false, true).is_none());
+        assert!(dispatch.begin(true, false).is_none());
+        assert_eq!(dispatch.pending_bytes(), Some(b"capture".as_slice()));
+        assert_eq!(dispatch.begin(true, true), Some(b"capture".to_vec()));
+        assert!(dispatch.pending_bytes().is_none());
+        assert_eq!(dispatch.in_flight_bytes(), Some(b"capture".as_slice()));
+    }
+
+    #[test]
+    fn only_one_transfer_can_be_in_flight() {
+        let mut dispatch = ClipboardDispatch::default();
+        dispatch.queue(buffer(b"first"));
+
+        assert_eq!(dispatch.begin(true, true), Some(b"first".to_vec()));
+        dispatch.queue(buffer(b"second"));
+
+        assert!(dispatch.begin(true, true).is_none());
+        assert_eq!(dispatch.in_flight_bytes(), Some(b"first".as_slice()));
+        assert_eq!(dispatch.pending_bytes(), Some(b"second".as_slice()));
+    }
+
+    #[test]
+    fn newer_capture_survives_acknowledgement_of_older_transfer() {
+        let mut dispatch = ClipboardDispatch::default();
+        dispatch.queue(buffer(b"first"));
+        dispatch.begin(true, true).unwrap();
+        dispatch.queue(buffer(b"second"));
+
+        dispatch.complete(Ok(ClipboardResult::Write)).unwrap();
+
+        assert!(dispatch.in_flight_bytes().is_none());
+        assert_eq!(dispatch.pending_bytes(), Some(b"second".as_slice()));
+        assert_eq!(dispatch.begin(true, true), Some(b"second".to_vec()));
+    }
+
+    #[test]
+    fn failed_transfer_restores_capture_when_no_newer_capture_exists() {
+        let mut dispatch = ClipboardDispatch::default();
+        dispatch.queue(buffer(b"retry"));
+        dispatch.begin(true, true).unwrap();
+
+        assert_eq!(
+            dispatch.complete(Err("service unavailable".into())),
+            Err("service unavailable".into())
+        );
+        assert_eq!(dispatch.pending_bytes(), Some(b"retry".as_slice()));
+        assert!(dispatch.in_flight_bytes().is_none());
+    }
+
+    #[test]
+    fn failed_old_transfer_does_not_replace_newer_pending_capture() {
+        let mut dispatch = ClipboardDispatch::default();
+        dispatch.queue(buffer(b"old"));
+        dispatch.begin(true, true).unwrap();
+        dispatch.queue(buffer(b"new"));
+
+        dispatch.transfer_failed();
+
+        assert_eq!(dispatch.pending_bytes(), Some(b"new".as_slice()));
+        assert!(dispatch.in_flight_bytes().is_none());
+    }
+
+    #[test]
+    fn disconnect_restores_unacknowledged_capture_for_retry() {
+        let mut dispatch = ClipboardDispatch::default();
+        dispatch.queue(buffer(b"unacknowledged"));
+        dispatch.begin(true, true).unwrap();
+
+        dispatch.disconnected();
+
+        assert_eq!(
+            dispatch.pending_bytes(),
+            Some(b"unacknowledged".as_slice())
+        );
+        assert!(dispatch.in_flight_bytes().is_none());
+    }
+
+    #[test]
+    fn successful_completion_without_in_flight_transfer_is_rejected() {
+        let mut dispatch = ClipboardDispatch::default();
+        assert!(
+            dispatch
+                .complete(Ok(ClipboardResult::Write))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn unexpected_read_result_restores_the_capture() {
+        let mut dispatch = ClipboardDispatch::default();
+        dispatch.queue(buffer(b"capture"));
+        dispatch.begin(true, true).unwrap();
+
+        assert!(
+            dispatch
+                .complete(Ok(ClipboardResult::Read(None)))
+                .is_err()
+        );
+        assert_eq!(dispatch.pending_bytes(), Some(b"capture".as_slice()));
+    }
+
+    #[test]
+    fn queue_replaces_older_pending_capture() {
+        let mut dispatch = ClipboardDispatch::default();
+        dispatch.queue(buffer(b"first"));
+        dispatch.queue(buffer(b"latest"));
+
+        assert_eq!(dispatch.pending_bytes(), Some(b"latest".as_slice()));
+    }
+}
