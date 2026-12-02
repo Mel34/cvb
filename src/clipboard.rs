@@ -1951,6 +1951,7 @@ mod tests {
         ));
         assert!(pager.is_publishing());
     }
+
     #[test]
     fn async_pager_preserves_space_and_arrow_navigation() {
         let (mut pager, _terminal) = async_pager();
