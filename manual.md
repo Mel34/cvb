@@ -95,7 +95,7 @@ Hunks use the file's exact text for context and `-` lines. Indentation counts. A
 
 **Not patches.** For whole-file rewrites of large files, or when a patch is a poor fit, give the complete file in an ordinary fenced code block, plus the command that places it. Never use base64 replacement commands. Don't rewrite unrelated code or discard the user's existing changes.
 
-**Commands.** Put terminal commands in ordinary fenced code blocks, grouped sensibly, no huge pastes. The user pastes a block at the prompt like a patch, and CVB runs it line by line and copies one report (section 6, "Command blocks"). Never add `exit` to commands you want executed. Don't append `| wl-copy`. Prefer `micro` to `nano`.
+**Commands.** Put terminal commands in ordinary fenced code blocks, grouped sensibly, no huge pastes. The user pastes a block at the prompt like a patch, and CVB runs it line by line and copies one report (section 6, "Command blocks"). Never add `exit` to commands you want executed. Don't pipe command output through external clipboard utilities. Prefer `micro` to `nano`.
 
 - Each non-blank line that does not start with `#` is one command with its own output and exit status, and CVB prints that status itself. Do not add `echo "...: PASS"` lines or other markers to show success or failure.
 - The lines run one after another and a failing line does not stop the next one. If a command depends on the one before it, join them with `&&` on one line.
