@@ -1869,8 +1869,7 @@ fn start_pending_clipboard_write(
         }
     }
 
-    let Some(bytes) = dispatch.begin(focused, client.state() == ConnectionState::Registered)
-    else {
+    let Some(bytes) = dispatch.begin(focused, client.state() == ConnectionState::Registered) else {
         return Ok(false);
     };
 
@@ -2411,7 +2410,6 @@ fn proxy(
                             if report == crate::focus::FocusEvent::In {
                                 clipboard_dispatch.retry_chunked();
                             }
-
                         }
                         typed
                     }
