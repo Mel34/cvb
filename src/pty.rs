@@ -1266,7 +1266,7 @@ fn capture_terminal_output(capture: &mut CaptureState, transcript: &mut Transcri
         capture.push(output);
     }
 }
-pub fn run(rcfile: &Path) -> Result<i32, String> {
+pub fn run(rcfile: &Path, service_client: Option<SessionClient>) -> Result<i32, String> {
     let stdin = io::stdin();
 
     let original_termios = termios::tcgetattr(stdin.as_fd())
@@ -1277,7 +1277,7 @@ pub fn run(rcfile: &Path) -> Result<i32, String> {
     termios::tcsetattr(stdin.as_fd(), SetArg::TCSAFLUSH, &raw_termios)
         .map_err(|error| format!("CVB: unable to enter raw terminal mode: {error}"))?;
 
-    let result = run_pty(rcfile);
+    let result = run_pty(rcfile, service_client);
 
     if let Err(error) = termios::tcsetattr(stdin.as_fd(), SetArg::TCSAFLUSH, &original_termios) {
         eprintln!("CVB: unable to restore terminal settings: {error}");
@@ -1286,7 +1286,7 @@ pub fn run(rcfile: &Path) -> Result<i32, String> {
     result
 }
 
-fn run_pty(rcfile: &Path) -> Result<i32, String> {
+fn run_pty(rcfile: &Path, mut service_client: Option<SessionClient>) -> Result<i32, String> {
     let (signal_read, signal_write) =
         pipe().map_err(|error| format!("CVB: unable to create signal pipe: {error}"))?;
 
@@ -1316,6 +1316,10 @@ fn run_pty(rcfile: &Path) -> Result<i32, String> {
 
     match result {
         ForkptyResult::Child => {
+            // The registered clipboard session belongs to the parent proxy.
+            // Close the fork-inherited descriptor before Bash starts.
+            drop(service_client.take());
+
             unsafe {
                 SIGWINCH_PIPE = None;
 
@@ -1394,6 +1398,7 @@ fn run_pty(rcfile: &Path) -> Result<i32, String> {
                 winsize.ws_row,
                 winsize.ws_col,
                 sound.as_ref(),
+                service_client.take(),
             );
 
             let restore_result = unsafe {
@@ -2217,6 +2222,7 @@ fn proxy(
     rows: u16,
     cols: u16,
     sound: Option<&SoundPlayer>,
+    mut master_client: Option<SessionClient>,
 ) -> Result<(), String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -2253,9 +2259,6 @@ fn proxy(
     let mut focus = crate::focus::FocusRegistry::new();
     let mut focus_reports = crate::focus::ReportParser::default();
     let mut focus_mode = crate::focus::ModeWatcher::default();
-    // The master is optional. This state exists only in the post-fork parent
-    // proxy; dropping it closes the socket and lets the service revoke the session.
-    let mut master_client: Option<SessionClient> = None;
     let mut master_backoff = ReconnectBackoff::default();
     let mut master_retry_at = Instant::now();
     if focus.is_some() {
