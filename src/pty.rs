@@ -2018,7 +2018,6 @@ fn fail_chunk_pager(
 fn abort_chunk_pager_uncertain(
     master: &OwnedFd,
     pager: &mut Option<crate::clipboard::ChunkPager>,
-    dispatch: &mut ClipboardDispatch,
     shell_idle: bool,
 ) -> Result<(), String> {
     if let Some(mut pager) = pager.take() {
@@ -2257,7 +2256,6 @@ fn proxy(
                     abort_chunk_pager_uncertain(
                         master,
                         &mut chunk_pager,
-                        &mut clipboard_dispatch,
                         !capture.capturing,
                     )?;
                 }
