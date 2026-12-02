@@ -2091,5 +2091,4 @@ mod tests {
         assert_eq!(original.as_bytes(), expected.as_bytes());
         assert!(!pager.is_publishing());
     }
-
 }
