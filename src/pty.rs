@@ -102,7 +102,7 @@ struct BlockResult {
 /// The shell still decides which lines form a command: compound expressions,
 /// heredocs, quotes, continuations, blank lines and comments.
 struct CommandBlockCapture {
-    /// Every line of the paste as written to the shell, blank ones included.
+    /// Every source line retained from the paste, blank ones included.
     lines: Vec<String>,
     /// Lines actually submitted to the PTY (at most one ahead of consumed).
     dispatched: usize,
