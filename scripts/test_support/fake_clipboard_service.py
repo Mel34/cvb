@@ -1,7 +1,7 @@
 """Authenticated in-memory clipboard service for integration tests.
 
 This deliberately implements only the CVB IPC operations exercised by tests.
-It replaces fake wl-copy/wl-paste executables without requiring Wayland.
+It implements the native service IPC contract directly without requiring Wayland.
 """
 
 import os
