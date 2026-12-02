@@ -205,6 +205,16 @@ impl CommandBlockCapture {
         }
     }
 
+    /// Consume an internal repaste command without recording its empty output.
+    /// Repaste republishes the previous capture; its own command result must
+    /// never replace that clipboard content.
+    fn line_completes_ignored(&mut self) {
+        self.open.clear();
+        if self.lines.get(self.consumed).is_some() {
+            self.consumed += 1;
+        }
+    }
+
     /// Every line has been read. The last command may still be open when the
     /// paste ended inside a compound command.
     fn finished(&self) -> bool {
@@ -634,6 +644,28 @@ mod transcript_tests {
         assert!(report.contains("The shell did not run this input (exit 2)"));
         assert!(report.contains("Exit status: 2 (FAIL)"));
         assert!(report.contains("Command block: 0 passed, 1 failed, 0 incomplete."));
+    }
+
+    #[test]
+    fn ignored_internal_command_is_consumed_without_a_result() {
+        let mut block = CommandBlockCapture::new(b"cvb repaste\\n");
+
+        block.line_completes_ignored();
+
+        assert!(block.finished());
+        assert!(block.results.is_empty());
+    }
+
+    #[test]
+    fn ignored_internal_command_preserves_other_command_results() {
+        let mut block = CommandBlockCapture::new(b"printf before\\ncvb repaste\\n");
+        block.line_completes(Some((0, b"before\\n".to_vec())), 0);
+
+        block.line_completes_ignored();
+
+        assert!(block.finished());
+        assert_eq!(block.results.len(), 1);
+        assert_eq!(block.results[0].source, vec!["printf before"]);
     }
 
     #[test]
@@ -2954,9 +2986,39 @@ fn proxy(
 
                             let _captured = capture.end();
 
-                            // `cvb repaste` offers the last copy again instead of
-                            // capturing its own (empty) output.
-                            if repaste && command_block.is_none() {
+                            // Repaste is an internal clipboard operation. If it was
+                            // issued as part of a bracketed paste, consume its source
+                            // line without adding its empty output to the command report.
+                            // When it is the final line, publish any earlier block report
+                            // first and the restored clipboard last.
+                            if repaste {
+                                let block_finished = if let Some(block) = command_block.as_mut() {
+                                    block.line_completes_ignored();
+                                    block.finished()
+                                } else {
+                                    false
+                                };
+
+                                if block_finished {
+                                    if let Some(block) = command_block.as_ref()
+                                        && !block.results.is_empty()
+                                    {
+                                        notify_command_block_completion(
+                                            block,
+                                            focus.as_ref().is_some_and(|focus| !focus.is_focused()),
+                                            sound,
+                                        );
+                                        let rendered = render_command_block_report(block);
+                                        let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
+                                        retain_or_dispatch_capture(
+                                            buffer,
+                                            focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                            &mut clipboard_dispatch,
+                                        )?;
+                                    }
+                                    command_block = None;
+                                }
+
                                 if let Some(last) = crate::clipboard::last_copy() {
                                     debug_log("repaste", &format!("bytes={}", last.len()));
                                     retain_or_dispatch_capture(
