@@ -730,14 +730,6 @@ pub(crate) fn clear_chunk_status() -> Result<(), String> {
         .map_err(|error| format!("CVB: unable to clear chunk status: {error}"))
 }
 
-fn copy_chunk_sequence_with<C, R>(chunks: &[String], copy: C, read_key: R) -> Result<(), String>
-where
-    C: FnMut(&ClipboardBuffer) -> Result<(), String>,
-    R: FnMut() -> Result<ChunkKey, String>,
-{
-    copy_chunk_sequence_with_outcome(chunks, copy, read_key).map(|_| ())
-}
-
 fn copy_chunk_sequence_with_outcome<C, R>(
     chunks: &[String],
     mut copy: C,
@@ -842,8 +834,8 @@ fn restore_displaced_if_ours(
     state: &mut RecoveryState,
     client: &std::cell::RefCell<SessionClient>,
 ) {
-    match snapshot_clipboard(client) {
-        Ok(current) if state.published.as_deref() == Some(current.as_slice()) => {
+    match client.borrow_mut().read_text_blocking() {
+        Ok(Some(current)) if state.published.as_deref() == Some(current.as_slice()) => {
             if let Some(displaced) = state.displaced.take() {
                 if write_clipboard(client, &ClipboardBuffer::new(displaced.clone())).is_err() {
                     state.displaced = Some(displaced);
