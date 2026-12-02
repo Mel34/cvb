@@ -806,43 +806,49 @@ impl ClipboardBuffer {
     }
 }
 
-/// In-memory association between the last successful publication and the
-/// text it displaced. A failed publication must not change the association.
+/// Client-side report matching is separate from the service's authoritative
+/// displaced clipboard state. Only a successful write acknowledgement updates
+/// the published report used for self-paste suppression.
 #[derive(Default)]
 pub(crate) struct RecoveryState {
     published: Option<Vec<u8>>,
-    displaced: Option<Vec<u8>>,
     suppressed: Option<Vec<u8>>,
 }
 
 impl RecoveryState {
-    fn publish(
-        &mut self,
-        buffer: &ClipboardBuffer,
-        snapshot: impl FnOnce() -> Result<Vec<u8>, String>,
-        copy: impl FnOnce(&ClipboardBuffer) -> Result<(), String>,
-    ) -> Result<(), String> {
-        let previous = snapshot().ok();
-        let still_ours = previous
-            .as_ref()
-            .zip(self.published.as_ref())
-            .is_some_and(|(current, published)| current == published);
-
-        copy(buffer)?;
-
-        if !still_ours {
-            self.displaced = previous.filter(|bytes| !bytes.is_empty());
-        }
+    fn published(&mut self, buffer: &ClipboardBuffer) {
         self.published = Some(buffer.as_bytes().to_vec());
-        Ok(())
     }
 }
 
 static RECOVERY: std::sync::Mutex<RecoveryState> = std::sync::Mutex::new(RecoveryState {
     published: None,
-    displaced: None,
     suppressed: None,
 });
+
+static RESTORE_PENDING: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
+
+pub(crate) fn note_published(buffer: &ClipboardBuffer) {
+    if let Ok(mut state) = RECOVERY.lock() {
+        state.published(buffer);
+    }
+}
+
+fn request_restore(report: &[u8]) {
+    if let Ok(mut pending) = RESTORE_PENDING.lock() {
+        *pending = Some(crate::clipboard_ipc::report_digest(report));
+    }
+}
+
+pub(crate) fn take_restore_request() -> Option<[u8; 32]> {
+    RESTORE_PENDING.lock().ok().and_then(|mut pending| pending.take())
+}
+
+pub(crate) fn clear_restore_request() {
+    if let Ok(mut pending) = RESTORE_PENDING.lock() {
+        *pending = None;
+    }
+}
 
 /// Returns true when the complete pasted body is a report published by CVB.
 /// The report is suppressed even if restoring the displaced offer fails.
@@ -869,8 +875,13 @@ pub(crate) fn report_prefix_matches(body: &[u8]) -> bool {
 }
 
 pub(crate) fn restore_displaced_clipboard() {
-    // Phase 3 moves displaced-offer restoration into the shared service. Do
-    // not perform blocking IPC from ReportPasteGuard's PTY event-loop path.
+    if let Some(report) = RECOVERY
+        .lock()
+        .ok()
+        .and_then(|state| state.published.clone())
+    {
+        request_restore(&report);
+    }
 }
 
 pub(crate) fn intercept_report_paste(body: &[u8]) -> bool {
@@ -896,17 +907,21 @@ pub(crate) fn intercept_report_paste(body: &[u8]) -> bool {
         return false;
     }
 
-    // The report is suppressed here. Service-owned displaced-offer
-    // restoration is added with the Phase 3 recovery operation.
+    // Queue only an authenticated, asynchronous service request. The
+    // service checks both the report digest and the live Wayland source.
+    // The stored report is byte data; keep its original encoding.
+    let report = state
+        .published
+        .as_ref()
+        .filter(|published| matches(body, published))
+        .or(state.suppressed.as_ref())
+        .cloned();
     state.suppressed = state.published.clone();
+    drop(state);
+    if let Some(report) = report {
+        request_restore(&report);
+    }
     true
-}
-
-fn snapshot_clipboard(client: &std::cell::RefCell<SessionClient>) -> Result<Vec<u8>, String> {
-    client
-        .borrow_mut()
-        .read_text_blocking()?
-        .ok_or_else(|| "CVB: no readable text clipboard offer".to_string())
 }
 
 fn write_clipboard(
@@ -922,14 +937,9 @@ fn copy_to_clipboard_with_service(
     client: &std::cell::RefCell<SessionClient>,
     buffer: &ClipboardBuffer,
 ) -> Result<(), String> {
-    let mut recovery = RECOVERY
-        .lock()
-        .map_err(|_| "CVB: clipboard recovery state unavailable".to_string())?;
-    recovery.publish(
-        buffer,
-        || snapshot_clipboard(client),
-        |buffer| write_clipboard(client, buffer),
-    )
+    write_clipboard(client, buffer)?;
+    note_published(buffer);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -937,72 +947,17 @@ mod tests {
     use super::ClipboardBuffer;
 
     #[test]
-    fn report_paste_is_suppressed_and_displaced_clipboard_restored_once() {
+    fn only_acknowledged_publications_change_report_matching_state() {
         let mut state = super::RecoveryState::default();
-        let report = ClipboardBuffer::new(b"CVB report\n".to_vec());
-        state
-            .publish(&report, || Ok(b"echo intended\n".to_vec()), |_| Ok(()))
-            .unwrap();
-        assert_eq!(
-            state.displaced.as_deref(),
-            Some(b"echo intended\n".as_slice())
-        );
+        assert!(state.published.is_none());
+        let first = ClipboardBuffer::new(b"report one\n".to_vec());
+        let second = ClipboardBuffer::new(b"report two\n".to_vec());
+        state.published(&first);
+        assert_eq!(state.published.as_deref(), Some(first.as_bytes()));
         state.suppressed = state.published.clone();
-        let is_report = |body: &[u8]| {
-            state.published.as_deref().is_some_and(|published| {
-                body == published
-                    || body.strip_suffix(b"\r\n")
-                        == Some(published.strip_suffix(b"\n").unwrap_or(published))
-            }) || state
-                .suppressed
-                .as_deref()
-                .is_some_and(|published| body == published)
-        };
-        assert!(is_report(b"CVB report\n"));
-        assert!(!is_report(b"echo intended\n"));
-        assert_eq!(
-            state.displaced.take().as_deref(),
-            Some(b"echo intended\n".as_slice())
-        );
-        assert!(state.displaced.is_none());
-        assert!(is_report(b"CVB report\n"));
-    }
-
-    #[test]
-    fn recovery_tracks_successful_publications_and_external_changes() {
-        let mut state = super::RecoveryState::default();
-        let first = ClipboardBuffer::new(b"report one".to_vec());
-        let second = ClipboardBuffer::new(b"report two".to_vec());
-        state
-            .publish(&first, || Ok(b"command".to_vec()), |_| Ok(()))
-            .unwrap();
-        state
-            .publish(&second, || Ok(b"report one".to_vec()), |_| Ok(()))
-            .unwrap();
-        assert_eq!(state.displaced.as_deref(), Some(b"command".as_slice()));
-        assert_eq!(state.published.as_deref(), Some(b"report two".as_slice()));
-
-        assert!(
-            state
-                .publish(
-                    &first,
-                    || Ok(b"new command".to_vec()),
-                    |_| Err("failed".into()),
-                )
-                .is_err()
-        );
-        assert_eq!(state.displaced.as_deref(), Some(b"command".as_slice()));
-        assert_eq!(state.published.as_deref(), Some(b"report two".as_slice()));
-
-        state
-            .publish(&first, || Ok(b"new command".to_vec()), |_| Ok(()))
-            .unwrap();
-        assert_eq!(state.displaced.as_deref(), Some(b"new command".as_slice()));
-        state
-            .publish(&second, || Err("unavailable".into()), |_| Ok(()))
-            .unwrap();
-        assert!(state.displaced.is_none());
-        assert_eq!(state.published.as_deref(), Some(b"report two".as_slice()));
+        state.published(&second);
+        assert_eq!(state.published.as_deref(), Some(second.as_bytes()));
+        assert_eq!(state.suppressed.as_deref(), Some(first.as_bytes()));
     }
 
     fn temporary_limit_path(label: &str) -> std::path::PathBuf {
