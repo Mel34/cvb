@@ -2375,7 +2375,6 @@ fn proxy(
                     &stdout,
                     &mut screen_terminal,
                     &mut clipboard_dispatch,
-                    !capture.capturing,
                 )?;
                 if !incoming.is_empty() {
                     let events = patch_input.feed(&incoming, !capture.capturing, now);
@@ -2388,7 +2387,6 @@ fn proxy(
                         &mut patch_state,
                         &mut command_block,
                         &mut clipboard_dispatch,
-                        !capture.capturing,
                     )?;
                 }
             }
@@ -2598,7 +2596,6 @@ fn proxy(
                         captured,
                         focus.as_ref().is_none_or(|focus| focus.is_focused()),
                         &mut clipboard_dispatch,
-                        !capture.capturing,
                     )?;
 
                     if let Some(sound) = sound {
