@@ -2992,6 +2992,8 @@ fn proxy(
                             // When it is the final line, publish any earlier block report
                             // first and the restored clipboard last.
                             if repaste {
+                                // Snapshot before a completed block report can update LAST_COPY.
+                                let repaste_buffer = crate::clipboard::last_copy();
                                 let block_finished = if let Some(block) = command_block.as_mut() {
                                     block.line_completes_ignored();
                                     block.finished()
@@ -3019,7 +3021,7 @@ fn proxy(
                                     command_block = None;
                                 }
 
-                                if let Some(last) = crate::clipboard::last_copy() {
+                                if let Some(last) = repaste_buffer {
                                     debug_log("repaste", &format!("bytes={}", last.len()));
                                     retain_or_dispatch_capture(
                                         last,
