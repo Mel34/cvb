@@ -2343,7 +2343,12 @@ fn proxy(
                 // Every session sees the key press; only the one whose terminal
                 // was focused last answers it.
                 if focus.as_ref().is_none_or(|focus| focus.answers_hotkey()) {
-                    capture_screen(&mut screen_terminal)?;
+                    let captured = capture_screen(&mut screen_terminal)?;
+                    retain_or_dispatch_capture(
+                        captured,
+                        focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                        &mut clipboard_dispatch,
+                    )?;
 
                     if let Some(sound) = sound {
                         sound.play("screen-capture");
@@ -2914,23 +2919,20 @@ fn handle_control_message(
     Ok(())
 }
 
-fn capture_screen(terminal: &mut vt100::Parser) -> Result<(), String> {
+fn capture_screen(
+    terminal: &mut vt100::Parser,
+) -> Result<crate::clipboard::ClipboardBuffer, String> {
     terminal.screen_mut().set_scrollback(usize::MAX);
-
     terminal.screen_mut().set_scrollback(0);
 
     let text = screen_viewport_to_text(terminal);
-
     let processed = if text.is_empty() {
         "The captured terminal screen contains no visible text.".to_string()
     } else {
         text
     };
 
-    let buffer = crate::clipboard::ClipboardBuffer::new(processed.into_bytes());
-    crate::clipboard::process_legacy(&buffer)?;
-
-    Ok(())
+    Ok(crate::clipboard::ClipboardBuffer::new(processed.into_bytes()))
 }
 
 fn screen_viewport_to_text(terminal: &mut vt100::Parser) -> String {
