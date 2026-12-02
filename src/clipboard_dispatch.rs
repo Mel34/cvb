@@ -5,8 +5,8 @@ use crate::client::ipc::ClipboardResult;
 ///
 /// Only one transfer may be in flight. A newer capture replaces an older
 /// pending capture, but never mutates the bytes already owned by the IPC
-/// client. Explicit server rejection restores the in-flight capture only when
-/// no newer capture is waiting; an uncertain disconnect never replays it.
+/// client. A failure before the transfer starts restores the pending capture;
+/// a server rejection or uncertain disconnect never replays a started write.
 #[derive(Default)]
 pub(crate) struct ClipboardDispatch {
     pending: Option<ClipboardBuffer>,
@@ -60,8 +60,9 @@ impl ClipboardDispatch {
         Some(bytes)
     }
 
-    /// Complete the one active transfer. A failed or unexpected response
-    /// restores the capture unless a newer capture has superseded it.
+    /// Complete the one active transfer. Only an acknowledged write is
+    /// considered published. A response error is terminal for that attempt:
+    /// do not replay a write after the service has rejected it.
     pub(crate) fn complete(
         &mut self,
         result: Result<ClipboardResult, String>,
@@ -74,11 +75,11 @@ impl ClipboardDispatch {
                 Ok(())
             }
             Ok(ClipboardResult::Read(_)) => {
-                self.restore_in_flight();
+                self.in_flight = None;
                 Err("unexpected clipboard read result in capture dispatch".into())
             }
             Err(error) => {
-                self.restore_in_flight();
+                self.in_flight = None;
                 Err(error)
             }
         }
@@ -133,7 +134,7 @@ mod tests {
 
         assert!(dispatch.begin(false, true).is_none());
         assert!(dispatch.begin(true, false).is_none());
-        assert_eq!(dispatch.pending_bytes(), Some(b"capture".as_slice()));
+        assert!(dispatch.pending_bytes().is_none());
         assert_eq!(dispatch.begin(true, true), Some(b"capture".to_vec()));
         assert!(dispatch.pending_bytes().is_none());
         assert_eq!(dispatch.in_flight_bytes(), Some(b"capture".as_slice()));
@@ -167,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_transfer_restores_capture_when_no_newer_capture_exists() {
+    fn server_rejection_does_not_automatically_replay_the_capture() {
         let mut dispatch = ClipboardDispatch::default();
         dispatch.queue(buffer(b"retry"));
         dispatch.begin(true, true).unwrap();
@@ -176,7 +177,7 @@ mod tests {
             dispatch.complete(Err("service unavailable".into())),
             Err("service unavailable".into())
         );
-        assert_eq!(dispatch.pending_bytes(), Some(b"retry".as_slice()));
+        assert!(dispatch.pending_bytes().is_none());
         assert!(dispatch.in_flight_bytes().is_none());
     }
 
@@ -225,7 +226,7 @@ mod tests {
     }
 
     #[test]
-    fn unexpected_read_result_restores_the_capture() {
+    fn unexpected_read_result_discards_the_in_flight_attempt() {
         let mut dispatch = ClipboardDispatch::default();
         dispatch.queue(buffer(b"capture"));
         dispatch.begin(true, true).unwrap();
