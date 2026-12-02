@@ -1830,15 +1830,9 @@ fn retain_or_dispatch_capture(
     dispatch.queue(buffer);
 
     if focused {
-        debug_log(
-            "clipboard_dispatch_queued",
-            &format!("bytes={bytes}"),
-        );
+        debug_log("clipboard_dispatch_queued", &format!("bytes={bytes}"));
     } else {
-        debug_log(
-            "clipboard_dispatch_deferred",
-            &format!("bytes={bytes}"),
-        );
+        debug_log("clipboard_dispatch_deferred", &format!("bytes={bytes}"));
     }
 
     Ok(())
@@ -1853,10 +1847,8 @@ fn start_pending_clipboard_write(
         return Ok(false);
     };
 
-    let Some(bytes) = dispatch.begin(
-        focused,
-        client.state() == ConnectionState::Registered,
-    ) else {
+    let Some(bytes) = dispatch.begin(focused, client.state() == ConnectionState::Registered)
+    else {
         return Ok(false);
     };
 
@@ -2232,7 +2224,10 @@ fn proxy(
                         } else if let Some(result) = client.take_clipboard_result() {
                             match clipboard_dispatch.complete(result) {
                                 Ok(()) => {
-                                    debug_log("clipboard_dispatch_acknowledged", "native clipboard write completed");
+                                    debug_log(
+                                        "clipboard_dispatch_acknowledged",
+                                        "native clipboard write completed",
+                                    );
                                 }
                                 Err(error) => {
                                     debug_log(
