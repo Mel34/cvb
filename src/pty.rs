@@ -1951,7 +1951,7 @@ fn finish_chunk_pager(
     shell_idle: bool,
 ) -> Result<(), String> {
     crate::clipboard::clear_chunk_status()?;
-    pager.take();
+    drop(pager.take());
     if shell_idle {
         write_to_master(master, crate::patch::deliver::REDRAW_SEQUENCE)?;
     }
