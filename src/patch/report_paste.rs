@@ -102,6 +102,21 @@ impl ReportPasteGuard {
                     return suppressed_any;
                 }
             }
+            // Only hold bytes that could still be CVB's own published report.
+            // As soon as an in-progress bracketed paste diverges from that
+            // report, stream it to the patch recognizer. That recognizer has
+            // separate short/long deadlines for patch and ordinary pastes.
+            // Holding every unrelated paste here for STALL masked those
+            // deadlines and made a stalled patch look complete when its end
+            // marker eventually arrived.
+            let body_start = PASTE_START.len().min(self.held.len());
+            if find(&self.held[body_start..], PASTE_END).is_none() {
+                let body = &self.held[body_start..];
+                if !body.is_empty() && !crate::clipboard::report_prefix_matches(body) {
+                    self.passthrough = true;
+                    continue;
+                }
+            }
             if let Some(at) = find(
                 &self.held[PASTE_START.len().min(self.held.len())..],
                 PASTE_END,
@@ -168,6 +183,15 @@ mod tests {
         let now = Instant::now();
         let paste = b"\x1b[200~echo ordinary\n\x1b[201~";
         assert_eq!(guard.feed(paste, now).0, paste);
+    }
+
+    #[test]
+    fn unrelated_partial_paste_streams_to_the_patch_recognizer() {
+        let mut guard = ReportPasteGuard::new();
+        let now = Instant::now();
+        let head = b"\x1b[200~*** Begin Patch\n*** Delete File: stalled.txt\n";
+        assert_eq!(guard.feed(head, now).0, head);
+        assert_eq!(guard.feed(b"\x1b[201~", now).0, b"\x1b[201~");
     }
     #[test]
     fn timeout_releases_unrelated_partial_paste() {
