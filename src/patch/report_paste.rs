@@ -112,7 +112,9 @@ impl ReportPasteGuard {
             let body_start = PASTE_START.len().min(self.held.len());
             if find(&self.held[body_start..], PASTE_END).is_none() {
                 let body = &self.held[body_start..];
-                if !body.is_empty() && !crate::clipboard::report_prefix_matches(body) {
+                if looks_like_patch_prefix(body)
+                    && !crate::clipboard::report_prefix_matches(body)
+                {
                     self.passthrough = true;
                     continue;
                 }
@@ -152,6 +154,14 @@ impl ReportPasteGuard {
         }
     }
 }
+fn looks_like_patch_prefix(body: &[u8]) -> bool {
+    let body = body.trim_ascii_start();
+    body.windows(b"*** Begin Patch".len())
+        .any(|window| window == b"*** Begin Patch")
+        || body.starts_with(b"diff --git ")
+        || (body.starts_with(b"--- ") && body.windows(b"+++ ".len()).any(|window| window == b"+++ "))
+}
+
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
@@ -177,6 +187,22 @@ mod tests {
             b"\x1b[200~hello\x1b[201~next"
         );
     }
+    #[test]
+    fn ordinary_partial_paste_stays_buffered_until_timeout() {
+        let mut guard = ReportPasteGuard::new();
+        let now = Instant::now();
+        assert!(guard.feed(b"\\x1b[200~ordinary", now).0.is_empty());
+        assert_eq!(guard.flush_if_due(now + STALL).0, b"\\x1b[200~ordinary");
+    }
+
+    #[test]
+    fn partial_patch_paste_streams_to_the_patch_recognizer() {
+        let mut guard = ReportPasteGuard::new();
+        let now = Instant::now();
+        let head = b"\\x1b[200~*** Begin Patch\\n*** Delete File: stalled.txt\\n";
+        assert_eq!(guard.feed(head, now).0, head);
+    }
+
     #[test]
     fn unrelated_paste_is_forwarded_unchanged() {
         let mut guard = ReportPasteGuard::new();
