@@ -135,9 +135,10 @@ impl ClipboardDispatch {
             Ok(ClipboardResult::Write) => {
                 self.in_flight_is_pager = false;
                 self.in_flight_is_ordered = false;
-                self.in_flight.take().ok_or_else(|| {
+                let buffer = self.in_flight.take().ok_or_else(|| {
                     "clipboard write completed without an in-flight capture".to_string()
                 })?;
+                crate::clipboard::note_published(&buffer);
                 Ok(())
             }
             Ok(ClipboardResult::Read(_)) => {
