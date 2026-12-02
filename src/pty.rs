@@ -1692,7 +1692,7 @@ fn apply_and_present(
 
         let buffer = crate::clipboard::ClipboardBuffer::new(review_bundle.into_bytes());
         let bytes = buffer.len();
-        clipboard_dispatch.queue(buffer);
+        clipboard_dispatch.queue_ordered(buffer);
         debug_log("clipboard_review_bundle_queued", &format!("bytes={bytes}"));
     }
     Ok(())
