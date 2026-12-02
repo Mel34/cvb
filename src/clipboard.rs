@@ -585,8 +585,8 @@ pub(crate) enum ChunkPagerAction {
 }
 
 /// Interactive chunk pager whose clipboard writes are driven by the proxy's
-/// authenticated IPC poll loop. Input received while a chunk is being
-/// published is buffered until the publication acknowledgement arrives.
+/// authenticated IPC poll loop. Stdin polling pauses during publication, so
+/// user keystrokes remain queued until the current part is acknowledged.
 pub(crate) struct ChunkPager {
     original: Option<ClipboardBuffer>,
     chunks: Vec<String>,
@@ -645,7 +645,6 @@ impl ChunkPager {
     pub(crate) fn status_line(&self) -> String {
         chunk_status_line(self.index, self.chunks.len())
     }
-
 
     /// Called only after the service acknowledges the current chunk.
     /// Returns the status line to display before processing buffered keys.
