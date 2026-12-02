@@ -574,7 +574,6 @@ impl Drop for ChunkKeyTerminal {
     }
 }
 
-
 /// Result of advancing the nonblocking chunk pager.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ChunkPagerAction {
@@ -653,17 +652,12 @@ impl ChunkPager {
         chunk_status_line(self.index, self.chunks.len())
     }
 
-    pub(crate) fn feed_input(
-        &mut self,
-        bytes: &[u8],
-        now: std::time::Instant,
-    ) -> ChunkPagerAction {
+    pub(crate) fn feed_input(&mut self, bytes: &[u8], now: std::time::Instant) -> ChunkPagerAction {
         if !bytes.is_empty() {
             self.input.extend(bytes.iter().copied());
             if self.input.front() == Some(&0x1b) {
-                self.escape_deadline = Some(now + std::time::Duration::from_millis(
-                    ESCAPE_SEQUENCE_TIMEOUT_MS.into(),
-                ));
+                self.escape_deadline =
+                    Some(now + std::time::Duration::from_millis(ESCAPE_SEQUENCE_TIMEOUT_MS.into()));
             }
         }
         self.drive(now)
@@ -746,13 +740,10 @@ impl ChunkPager {
         }
 
         if self.escape_deadline.is_none() {
-            self.escape_deadline = Some(
-                now + std::time::Duration::from_millis(ESCAPE_SEQUENCE_TIMEOUT_MS.into()),
-            );
+            self.escape_deadline =
+                Some(now + std::time::Duration::from_millis(ESCAPE_SEQUENCE_TIMEOUT_MS.into()));
         }
-        let expired = self
-            .escape_deadline
-            .is_some_and(|deadline| now >= deadline);
+        let expired = self.escape_deadline.is_some_and(|deadline| now >= deadline);
         if self.input.len() == 1 {
             if expired {
                 self.input.pop_front();
@@ -1938,9 +1929,11 @@ mod tests {
     fn async_pager_accepts_navigation_only_after_publication_acknowledgement() {
         let (mut pager, _terminal) = async_pager();
         let first = pager.first_chunk();
-        assert!(String::from_utf8(first.as_bytes().to_vec())
-            .unwrap()
-            .starts_with("Message part 1 of"));
+        assert!(
+            String::from_utf8(first.as_bytes().to_vec())
+                .unwrap()
+                .starts_with("Message part 1 of")
+        );
         assert!(pager.is_publishing());
 
         let status = pager.mark_published();
@@ -1961,18 +1954,22 @@ mod tests {
         let super::ChunkPagerAction::Publish(second) = second else {
             panic!("right arrow should publish the next part");
         };
-        assert!(String::from_utf8(second.as_bytes().to_vec())
-            .unwrap()
-            .starts_with("Message part 2 of"));
+        assert!(
+            String::from_utf8(second.as_bytes().to_vec())
+                .unwrap()
+                .starts_with("Message part 2 of")
+        );
 
         pager.mark_published();
         let first = pager.feed_input(b"\x1b[D", std::time::Instant::now());
         let super::ChunkPagerAction::Publish(first) = first else {
             panic!("left arrow should republish the previous part");
         };
-        assert!(String::from_utf8(first.as_bytes().to_vec())
-            .unwrap()
-            .starts_with("Message part 1 of"));
+        assert!(
+            String::from_utf8(first.as_bytes().to_vec())
+                .unwrap()
+                .starts_with("Message part 1 of")
+        );
 
         pager.mark_published();
         assert!(matches!(
@@ -1993,14 +1990,8 @@ mod tests {
         assert!(pager.is_publishing());
 
         pager.mark_published();
-        assert_eq!(
-            pager.process_buffered(now),
-            super::ChunkPagerAction::None
-        );
-        assert_eq!(
-            pager.feed_input(b"[", now),
-            super::ChunkPagerAction::None
-        );
+        assert_eq!(pager.process_buffered(now), super::ChunkPagerAction::None);
+        assert_eq!(pager.feed_input(b"[", now), super::ChunkPagerAction::None);
         assert!(matches!(
             pager.feed_input(b"C", now),
             super::ChunkPagerAction::Publish(_)
