@@ -2284,6 +2284,12 @@ fn proxy(
     let proxy_result = (|| -> Result<(), String> {
         loop {
             let now = Instant::now();
+            if master_client.is_none() {
+                // A restore whose transport outcome is uncertain is never
+                // replayed after reconnect. Pending, unsent requests remain
+                // eligible for a new authenticated connection.
+                restore_in_flight = false;
+            }
             if master_client.is_none() && now >= master_retry_at {
                 match SessionClient::connect() {
                     Ok(client) => {
@@ -2317,9 +2323,6 @@ fn proxy(
                 );
             }
 
-            if master_client.is_none() {
-                restore_in_flight = false;
-            }
             // A suppressed paste requests recovery without blocking PTY input.
             // The owner, not the proxy, decides whether the selection is still
             // CVB's acknowledged report and safe to restore.
@@ -2498,54 +2501,54 @@ fn proxy(
                                     Err(error) => debug_log("clipboard_restore_failed", &error),
                                 }
                             } else {
-                            let pager_write = clipboard_dispatch.in_flight_is_pager();
-                            let ordered_write = clipboard_dispatch.in_flight_is_ordered();
-                            match clipboard_dispatch.complete(result) {
-                                Ok(()) => {
-                                    debug_log(
-                                        "clipboard_dispatch_acknowledged",
-                                        "native clipboard write completed",
-                                    );
-                                    if ordered_write && !clipboard_dispatch.has_ordered_pending() {
-                                        show_note(
-                                            "CVB: all candidate comparisons copied",
-                                            master,
-                                            &stdout,
-                                            &mut screen_terminal,
-                                        )?;
+                                let pager_write = clipboard_dispatch.in_flight_is_pager();
+                                let ordered_write = clipboard_dispatch.in_flight_is_ordered();
+                                match clipboard_dispatch.complete(result) {
+                                    Ok(()) => {
+                                        debug_log(
+                                            "clipboard_dispatch_acknowledged",
+                                            "native clipboard write completed",
+                                        );
+                                        if ordered_write && !clipboard_dispatch.has_ordered_pending() {
+                                            show_note(
+                                                "CVB: all candidate comparisons copied",
+                                                master,
+                                                &stdout,
+                                                &mut screen_terminal,
+                                            )?;
+                                        }
+                                        if pager_write && let Some(pager) = chunk_pager.as_mut() {
+                                            let status = pager.mark_published();
+                                            show_chunk_pager_status(&status)?;
+                                            let action = pager.process_buffered(Instant::now());
+                                            handle_chunk_pager_action(
+                                                master,
+                                                action,
+                                                &mut chunk_pager,
+                                                &mut clipboard_dispatch,
+                                                !capture.capturing,
+                                            )?;
+                                        }
                                     }
-                                    if pager_write && let Some(pager) = chunk_pager.as_mut() {
-                                        let status = pager.mark_published();
-                                        show_chunk_pager_status(&status)?;
-                                        let action = pager.process_buffered(Instant::now());
-                                        handle_chunk_pager_action(
-                                            master,
-                                            action,
-                                            &mut chunk_pager,
-                                            &mut clipboard_dispatch,
-                                            !capture.capturing,
-                                        )?;
+                                    Err(error) => {
+                                        // A valid clipboard response such as
+                                        // STATUS_UNAVAILABLE is an operation-level
+                                        // failure, not a broken session transport.
+                                        // Keep the authenticated session alive.
+                                        debug_log(
+                                            "clipboard_dispatch_failed",
+                                            &format!("clipboard write rejected: {error}"),
+                                        );
+                                        if pager_write {
+                                            fail_chunk_pager(
+                                                master,
+                                                &mut chunk_pager,
+                                                &mut clipboard_dispatch,
+                                                &error,
+                                                !capture.capturing,
+                                            )?;
+                                        }
                                     }
-                                }
-                                Err(error) => {
-                                    // A valid clipboard response such as
-                                    // STATUS_UNAVAILABLE is an operation-level
-                                    // failure, not a broken session transport.
-                                    // Keep the authenticated session alive.
-                                    debug_log(
-                                        "clipboard_dispatch_failed",
-                                        &format!("clipboard write rejected: {error}"),
-                                    );
-                                    if pager_write {
-                                        fail_chunk_pager(
-                                            master,
-                                            &mut chunk_pager,
-                                            &mut clipboard_dispatch,
-                                            &error,
-                                            !capture.capturing,
-                                        )?;
-                                    }
-                                }
                             }
                             }
                         }
