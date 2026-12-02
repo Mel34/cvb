@@ -948,6 +948,47 @@ fi""",
                 bracketed_payload,
             )
 
+            # A foreground program that flushes its controlling terminal
+            # must not be able to erase commands still pending in the paste.
+            # This reproduces sudo's typeahead loss without requiring root.
+            flush_before = len(clipboard_files(clipboard_dir))
+            flush_body = (
+                "python3 -c 'import termios; termios.tcflush(0, termios.TCIFLUSH)'\n"
+                "\n"
+                "printf 'PTY_AFTER_TERMINAL_FLUSH\\n'\n"
+            ).encode()
+            os.write(master, b"\x1b[200~" + flush_body + b"\x1b[201~")
+            flush_payloads = wait_for_payload(clipboard_dir, flush_before + 1)
+            flush_payload = flush_payloads[flush_before]
+            check(
+                "a terminal-input flush cannot discard later pasted commands",
+                len(clipboard_files(clipboard_dir)) == flush_before + 1
+                and b"PTY_AFTER_TERMINAL_FLUSH" in flush_payload
+                and b"Command block: 2 passed, 0 failed, 0 incomplete." in flush_payload,
+                flush_payload,
+            )
+
+            # Foreground programs that read stdin must not receive the next
+            # command in a block before Bash returns to its primary prompt.
+            stdin_before = len(clipboard_files(clipboard_dir))
+            stdin_body = (
+                "python3 -c 'import select; "
+                "print(\"PTY_FOREGROUND_INPUT_AVAILABLE\" if select.select([0], [], [], 0.1)[0] "
+                "else \"PTY_FOREGROUND_INPUT_EMPTY\")'\n"
+                "printf 'PTY_AFTER_STDIN_CHECK\\n'\n"
+            ).encode()
+            os.write(master, b"\x1b[200~" + stdin_body + b"\x1b[201~")
+            stdin_payloads = wait_for_payload(clipboard_dir, stdin_before + 1)
+            stdin_payload = stdin_payloads[stdin_before]
+            check(
+                "foreground reader never receives a queued command",
+                len(clipboard_files(clipboard_dir)) == stdin_before + 1
+                and b"PTY_FOREGROUND_INPUT_EMPTY" in stdin_payload
+                and b"PTY_AFTER_STDIN_CHECK" in stdin_payload
+                and b"Command block: 2 passed, 0 failed, 0 incomplete." in stdin_payload,
+                stdin_payload,
+            )
+
             # A command paste may arrive in separate bursts. The ordinary
             # command buffer must not inherit the shorter patch-recognition
             # timeout while waiting for its closing bracketed-paste marker.
@@ -1055,6 +1096,37 @@ fi""",
             )
             os.write(master, b"\x03")
             drain_terminal()
+
+            # Ctrl+C must stop delivery of lines not yet submitted to Bash.
+            # The interrupted command gets its normal exit marker; later
+            # commands stay in CVB and appear only as "not started" in the report.
+            interrupted_block_before = len(clipboard_files(clipboard_dir))
+            buffer.clear()
+            os.write(
+                master,
+                b"\x1b[200~sleep 30\nprintf 'PTY_CANCELLED_COMMAND_RAN\\n'\n\x1b[201~",
+            )
+            read_until(START)
+            time.sleep(0.2)
+            os.write(master, b"\x03")
+            interrupted_block_payloads = wait_for_payload(
+                clipboard_dir, interrupted_block_before + 1, timeout=10
+            )
+            interrupted_block_payload = interrupted_block_payloads[interrupted_block_before]
+            drain_terminal()
+            check(
+                "Ctrl+C cancels all remaining command-block lines",
+                b"Not started (1 lines):" in interrupted_block_payload
+                and b"Command block:" in interrupted_block_payload
+                and b"PTY_CANCELLED_COMMAND_RAN" not in bytes(buffer),
+                (interrupted_block_payload, bytes(buffer)),
+            )
+            run_command(
+                "shell remains usable after cancelled command block",
+                "printf 'PTY_AFTER_CANCEL_OK\\n'",
+                clipboard_dir,
+                (b"PTY_AFTER_CANCEL_OK",),
+            )
 
             # Send several commands without waiting between them.
             burst_before = len(clipboard_files(clipboard_dir))
