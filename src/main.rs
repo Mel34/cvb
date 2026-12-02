@@ -264,7 +264,7 @@ fn target_paths(args: &[String]) -> Option<Vec<std::path::PathBuf>> {
 pub(crate) fn bridge_paths(paths: &[std::path::PathBuf]) -> Result<(), String> {
     let (contents, _message) = build_bridge_output(paths)?;
     let buffer = clipboard::ClipboardBuffer::new(contents);
-    clipboard::process_legacy(&buffer)?;
+    clipboard::process_with_service(&buffer)?;
     Ok(())
 }
 
