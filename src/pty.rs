@@ -2495,7 +2495,10 @@ fn proxy(
                                 restore_in_flight = false;
                                 match result {
                                     Ok(ClipboardResult::Restore) => {
-                                        debug_log("clipboard_report_recovered", "conditional recovery completed");
+                                        debug_log(
+                                            "clipboard_report_recovered",
+                                            "conditional recovery completed",
+                                        );
                                     }
                                     Ok(_) => debug_log("clipboard_restore_unexpected", "unexpected clipboard response"),
                                     Err(error) => debug_log("clipboard_restore_failed", &error),
@@ -2549,7 +2552,7 @@ fn proxy(
                                             )?;
                                         }
                                     }
-                            }
+                                }
                             }
                         }
                     }
