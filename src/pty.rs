@@ -2614,6 +2614,12 @@ fn proxy(
                 };
                 if let Some(pager) = chunk_pager.as_mut() {
                     let action = pager.feed_input(&typed, Instant::now());
+                    if pager.take_input_truncated() {
+                        debug_log(
+                            "clipboard_chunk_pager_input_truncated",
+                            "discarded keystrokes beyond the 64 KiB input buffer",
+                        );
+                    }
                     handle_chunk_pager_action(
                         master,
                         action,
@@ -2682,6 +2688,12 @@ fn proxy(
             if !focus_prefix.is_empty() {
                 if let Some(pager) = chunk_pager.as_mut() {
                     let action = pager.feed_input(&focus_prefix, now);
+                    if pager.take_input_truncated() {
+                        debug_log(
+                            "clipboard_chunk_pager_input_truncated",
+                            "discarded keystrokes beyond the 64 KiB input buffer",
+                        );
+                    }
                     handle_chunk_pager_action(
                         master,
                         action,
