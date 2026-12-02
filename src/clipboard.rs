@@ -1942,7 +1942,7 @@ mod tests {
         let (mut pager, _terminal) = async_pager();
         pager.mark_published();
 
-        let second = pager.feed_input(b"\\x1b[C", std::time::Instant::now());
+        let second = pager.feed_input(b"\x1b[C", std::time::Instant::now());
         let super::ChunkPagerAction::Publish(second) = second else {
             panic!("right arrow should publish the next part");
         };
@@ -1951,7 +1951,7 @@ mod tests {
             .starts_with("Message part 2 of"));
 
         pager.mark_published();
-        let first = pager.feed_input(b"\\x1b[D", std::time::Instant::now());
+        let first = pager.feed_input(b"\x1b[D", std::time::Instant::now());
         let super::ChunkPagerAction::Publish(first) = first else {
             panic!("left arrow should republish the previous part");
         };
@@ -2032,7 +2032,7 @@ mod tests {
         pager.mark_published();
         let now = std::time::Instant::now();
         assert_eq!(
-            pager.feed_input(b"\\x1b[", now),
+            pager.feed_input(b"\x1b[", now),
             super::ChunkPagerAction::None
         );
         assert!(pager.poll_timeout_ms(now).is_some());
