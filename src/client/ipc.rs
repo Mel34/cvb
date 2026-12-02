@@ -483,7 +483,7 @@ impl SessionClient {
             ClipboardResult::Read(bytes) => Ok(bytes),
             ClipboardResult::Write | ClipboardResult::Restore => {
                 Err("unexpected clipboard result during read".into())
-            },
+            }
         }
     }
 
@@ -494,7 +494,7 @@ impl SessionClient {
             ClipboardResult::Write => Ok(()),
             ClipboardResult::Read(_) | ClipboardResult::Restore => {
                 Err("unexpected clipboard result during write".into())
-            },
+            }
         }
     }
 
@@ -1492,7 +1492,10 @@ mod tests {
         )
         .unwrap();
         client.on_readable(Instant::now()).unwrap();
-        assert_eq!(client.take_clipboard_result(), Some(Ok(ClipboardResult::Restore)));
+        assert_eq!(
+            client.take_clipboard_result(),
+            Some(Ok(ClipboardResult::Restore))
+        );
         assert!(!client.has_clipboard_transfer());
     }
 
