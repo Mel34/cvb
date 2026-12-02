@@ -822,13 +822,15 @@ impl Service {
             .map_err(|error| format!("clipboard read request timed out: {error}"))?
     }
 
-    pub(super) fn snapshot(&self) -> Result<SelectionSnapshot, String> {
+    fn snapshot(&self) -> Result<SelectionSnapshot, String> {
         let (reply, response) = mpsc::sync_channel(1);
         self.sender
             .try_send(Command::Snapshot(reply))
             .map_err(|error| match error {
                 mpsc::TrySendError::Full(_) => "clipboard service busy".to_string(),
-                mpsc::TrySendError::Disconnected(_) => "clipboard service is not running".to_string(),
+                mpsc::TrySendError::Disconnected(_) => {
+                    "clipboard service is not running".to_string()
+                }
             })?;
         self.wake.notify()?;
         response
@@ -840,7 +842,11 @@ impl Service {
         self.write_text_at_generation(bytes, None)
     }
 
-    fn write_text_at_generation(&self, bytes: Vec<u8>, expected: Option<u64>) -> Result<(), String> {
+    fn write_text_at_generation(
+        &self,
+        bytes: Vec<u8>,
+        expected: Option<u64>,
+    ) -> Result<(), String> {
         let (reply, response) = mpsc::sync_channel(1);
         self.sender
             .try_send(Command::WriteText(bytes, expected, reply))
@@ -1023,11 +1029,15 @@ impl Supervisor {
             .try_send(SupervisorRequest::Restore(digest, reply))
             .map_err(|error| match error {
                 mpsc::TrySendError::Full(_) => "clipboard service busy".to_string(),
-                mpsc::TrySendError::Disconnected(_) => "clipboard supervisor is stopping".to_string(),
+                mpsc::TrySendError::Disconnected(_) => {
+                    "clipboard supervisor is stopping".to_string()
+                }
             })?;
         drop(ready);
         response
-            .recv_timeout(Duration::from_secs(crate::clipboard_ipc::TRANSFER_TIMEOUT_SECS))
+            .recv_timeout(Duration::from_secs(
+                crate::clipboard_ipc::TRANSFER_TIMEOUT_SECS,
+            ))
             .map_err(|error| format!("clipboard restore timed out: {error}"))?
     }
 
@@ -1201,8 +1211,10 @@ where
                                 match service.snapshot() {
                                     Ok(selection) if selection.ours => {
                                         let previous = recovery.displaced.as_ref().unwrap().clone();
-                                        let result = service
-                                            .write_text_at_generation(previous, selection.generation);
+                                        let result = service.write_text_at_generation(
+                                            previous,
+                                            selection.generation,
+                                        );
                                         if result.is_ok() {
                                             recovery = RecoveryTracker::default();
                                         }
@@ -1360,17 +1372,26 @@ mod tests {
     #[test]
     fn recovery_tracker_keeps_displaced_text_across_own_reports() {
         let mut tracker = RecoveryTracker::default();
-        tracker.record(b"first", Some(SelectionSnapshot {
-            bytes: Some(b"echo original".to_vec()),
-            generation: 1,
-            ours: false,
-        }));
-        tracker.record(b"second", Some(SelectionSnapshot {
-            bytes: None,
-            generation: 2,
-            ours: true,
-        }));
-        assert_eq!(tracker.displaced.as_deref(), Some(b"echo original".as_slice()));
+        tracker.record(
+            b"first",
+            Some(SelectionSnapshot {
+                bytes: Some(b"echo original".to_vec()),
+                generation: 1,
+                ours: false,
+            }),
+        );
+        tracker.record(
+            b"second",
+            Some(SelectionSnapshot {
+                bytes: None,
+                generation: 2,
+                ours: true,
+            }),
+        );
+        assert_eq!(
+            tracker.displaced.as_deref(),
+            Some(b"echo original".as_slice())
+        );
         assert!(tracker.eligible(crate::clipboard_ipc::report_digest(b"second")));
         assert!(!tracker.eligible(crate::clipboard_ipc::report_digest(b"first")));
         tracker.record(b"third", None);
