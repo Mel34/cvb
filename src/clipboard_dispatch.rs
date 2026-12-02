@@ -54,6 +54,15 @@ impl ClipboardDispatch {
         self.in_flight_is_pager
     }
 
+    /// Retain a failed pager's original capture only when no newer capture
+    /// arrived while the user was navigating it.
+    pub(crate) fn retain_failed_pager(&mut self, buffer: ClipboardBuffer) {
+        if self.pending.is_none() {
+            self.pending = Some(buffer);
+            self.chunked_retry_blocked = true;
+        }
+    }
+
     pub(crate) fn block_chunked_retry(&mut self) {
         self.chunked_retry_blocked = true;
     }
