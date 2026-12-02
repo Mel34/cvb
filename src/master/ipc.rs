@@ -1439,7 +1439,11 @@ fn handle_client(
                         continue;
                     }
                     if let Err(status) = authenticate_clipboard_request(
-                        &registry, connection_id, uid, pid, &frame.payload,
+                        &registry,
+                        connection_id,
+                        uid,
+                        pid,
+                        &frame.payload,
                     ) {
                         send_status(&mut stream, operation, frame.request_id, status)?;
                         continue;
