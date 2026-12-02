@@ -41,9 +41,9 @@ impl ClipboardDispatch {
     ) -> Result<(), String> {
         match result {
             Ok(ClipboardResult::Write) => {
-                self.in_flight
-                    .take()
-                    .ok_or_else(|| "clipboard write completed without an in-flight capture".to_string())?;
+                self.in_flight.take().ok_or_else(|| {
+                    "clipboard write completed without an in-flight capture".to_string()
+                })?;
                 Ok(())
             }
             Ok(ClipboardResult::Read(_)) => {
@@ -90,8 +90,8 @@ impl ClipboardDispatch {
 #[cfg(test)]
 mod tests {
     use super::ClipboardDispatch;
-    use crate::client::ipc::ClipboardResult;
     use crate::clipboard::ClipboardBuffer;
+    use crate::client::ipc::ClipboardResult;
 
     fn buffer(bytes: &[u8]) -> ClipboardBuffer {
         ClipboardBuffer::new(bytes.to_vec())
@@ -182,11 +182,7 @@ mod tests {
     #[test]
     fn successful_completion_without_in_flight_transfer_is_rejected() {
         let mut dispatch = ClipboardDispatch::default();
-        assert!(
-            dispatch
-                .complete(Ok(ClipboardResult::Write))
-                .is_err()
-        );
+        assert!(dispatch.complete(Ok(ClipboardResult::Write)).is_err());
     }
 
     #[test]
@@ -195,11 +191,7 @@ mod tests {
         dispatch.queue(buffer(b"capture"));
         dispatch.begin(true, true).unwrap();
 
-        assert!(
-            dispatch
-                .complete(Ok(ClipboardResult::Read(None)))
-                .is_err()
-        );
+        assert!(dispatch.complete(Ok(ClipboardResult::Read(None))).is_err());
         assert_eq!(dispatch.pending_bytes(), Some(b"capture".as_slice()));
     }
 
