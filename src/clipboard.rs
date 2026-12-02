@@ -774,7 +774,7 @@ impl ChunkPager {
                 .iter()
                 .enumerate()
                 .skip(2)
-                .find(|(_, byte)| (0x40..=0x7e).contains(byte))
+                .find(|(_, byte)| (0x40..=0x7e).contains(*byte))
                 .map(|(index, _)| index + 1)
         } else if second == b'O' {
             (self.input.len() >= 3).then_some(3)
