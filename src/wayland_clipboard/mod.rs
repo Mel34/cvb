@@ -20,6 +20,10 @@ impl Supervisor {
         self.0.write_text(bytes)
     }
 
+    pub fn restore_displaced(&self, digest: [u8; 32]) -> Result<(), String> {
+        self.0.restore_displaced(digest)
+    }
+
     pub fn shutdown(self) -> Result<(), String> {
         self.0.shutdown()
     }
