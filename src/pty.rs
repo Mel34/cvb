@@ -1627,7 +1627,13 @@ fn apply_and_present(
     clipboard_dispatch: &mut ClipboardDispatch,
 ) -> Result<(), String> {
     let (report, picker) = crate::patch::deliver::apply_offering_picker(text, child.as_raw());
-    present_patch_report(&report, master, stdout, screen_terminal, clipboard_dispatch)?;
+    present_patch_report(
+        &report,
+        master,
+        stdout,
+        screen_terminal,
+        clipboard_dispatch,
+    )?;
     if let Some(picker) = picker {
         debug_log(
             "patch_picker_open",
@@ -1670,7 +1676,15 @@ fn gate_input(
     if bytes.is_empty() {
         return Ok(bytes);
     }
-    picker_input(state, bytes, master, child, stdout, screen_terminal, clipboard_dispatch)
+    picker_input(
+        state,
+        bytes,
+        master,
+        child,
+        stdout,
+        screen_terminal,
+        clipboard_dispatch,
+    )
 }
 
 fn review_input(
