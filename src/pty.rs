@@ -2280,8 +2280,16 @@ fn proxy(
             let keyboard_fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(keyboard.fd()) };
             let keybind_fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(keybind_watcher.fd()) };
 
+            let stdin_poll_flags = if chunk_pager
+                .as_ref()
+                .is_some_and(|pager| pager.is_publishing())
+            {
+                nix::poll::PollFlags::empty()
+            } else {
+                nix::poll::PollFlags::POLLIN
+            };
             let mut poll_fds = vec![
-                nix::poll::PollFd::new(stdin.as_fd(), nix::poll::PollFlags::POLLIN),
+                nix::poll::PollFd::new(stdin.as_fd(), stdin_poll_flags),
                 nix::poll::PollFd::new(master.as_fd(), nix::poll::PollFlags::POLLIN),
                 nix::poll::PollFd::new(signal_read.as_fd(), nix::poll::PollFlags::POLLIN),
                 nix::poll::PollFd::new(control.fd().as_fd(), nix::poll::PollFlags::POLLIN),
@@ -2577,8 +2585,16 @@ fn proxy(
 
             let mut expired_focus_prefix = None;
             if stdin_events.contains(nix::poll::PollFlags::POLLIN) {
+                // While the pager is active, read exactly one byte. This keeps
+                // keys typed after Space/q in the terminal queue so they return
+                // through the normal shell input pipeline after the pager exits.
+                let input_buffer: &mut [u8] = if chunk_pager.is_some() {
+                    &mut buffer[..1]
+                } else {
+                    &mut buffer
+                };
                 let count = loop {
-                    match read(stdin.as_fd(), &mut buffer) {
+                    match read(stdin.as_fd(), input_buffer) {
                         Ok(count) => break count,
                         Err(nix::errno::Errno::EINTR) => continue,
                         Err(error) => {
@@ -2614,12 +2630,6 @@ fn proxy(
                 };
                 if let Some(pager) = chunk_pager.as_mut() {
                     let action = pager.feed_input(&typed, Instant::now());
-                    if pager.take_input_truncated() {
-                        debug_log(
-                            "clipboard_chunk_pager_input_truncated",
-                            "discarded keystrokes beyond the 64 KiB input buffer",
-                        );
-                    }
                     handle_chunk_pager_action(
                         master,
                         action,
@@ -2688,12 +2698,6 @@ fn proxy(
             if !focus_prefix.is_empty() {
                 if let Some(pager) = chunk_pager.as_mut() {
                     let action = pager.feed_input(&focus_prefix, now);
-                    if pager.take_input_truncated() {
-                        debug_log(
-                            "clipboard_chunk_pager_input_truncated",
-                            "discarded keystrokes beyond the 64 KiB input buffer",
-                        );
-                    }
                     handle_chunk_pager_action(
                         master,
                         action,
