@@ -324,7 +324,7 @@ mod tests {
     #[test]
     fn blocked_chunked_capture_waits_for_explicit_retry() {
         let mut dispatch = ClipboardDispatch::default();
-        let oversized = buffer(&vec![b'x'; 20_000]);
+        let oversized = buffer(&vec![b'x'; crate::clipboard_ipc::MAX_TRANSFER_SIZE + 1]);
         dispatch.queue(oversized);
         dispatch.block_chunked_retry();
 
