@@ -16,6 +16,7 @@ pub(crate) const CLIPBOARD_READ: u16 = 4;
 pub(crate) const CLIPBOARD_WRITE_BEGIN: u16 = 5;
 pub(crate) const CLIPBOARD_WRITE_CHUNK: u16 = 6;
 pub(crate) const CLIPBOARD_CANCEL: u16 = 7;
+pub(crate) const CLIPBOARD_RESTORE: u16 = 8;
 
 pub(crate) const STATUS_OK: u16 = 0;
 pub(crate) const STATUS_BAD_REQUEST: u16 = 1;
@@ -27,6 +28,17 @@ pub(crate) const STATUS_UNAVAILABLE: u16 = 6;
 pub(crate) const STATUS_TOO_LARGE: u16 = 7;
 pub(crate) const STATUS_CANCELLED: u16 = 8;
 pub(crate) const STATUS_TIMED_OUT: u16 = 9;
+
+/// Correlate a suppressed report with the latest publication recorded by
+/// the service. The session token, not this digest, authenticates the caller.
+pub(crate) fn report_digest(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let normalized = bytes
+        .strip_suffix(b"\r\n")
+        .or_else(|| bytes.strip_suffix(b"\n"))
+        .unwrap_or(bytes);
+    Sha256::digest(normalized).into()
+}
 
 const NO_CLIPBOARD_LENGTH: u32 = u32::MAX;
 const READ_METADATA_SIZE: usize = 6;
@@ -196,6 +208,13 @@ impl ChunkAssembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_digest_normalizes_final_line_ending() {
+        assert_eq!(report_digest(b"report\n"), report_digest(b"report\r\n"));
+        assert_eq!(report_digest(b"report"), report_digest(b"report\n"));
+        assert_ne!(report_digest(b"report\nmore"), report_digest(b"report"));
+    }
 
     #[test]
     fn read_metadata_distinguishes_absent_empty_and_nonempty_clipboard() {
