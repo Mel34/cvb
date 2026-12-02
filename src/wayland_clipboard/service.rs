@@ -668,11 +668,17 @@ impl Owner {
         }
     }
 
-    fn start_write(&mut self, bytes: Vec<u8>, expected_generation: Option<u64>) -> Result<(), String> {
+    fn start_write(
+        &mut self,
+        bytes: Vec<u8>,
+        expected_generation: Option<u64>,
+    ) -> Result<(), String> {
         self.queue
             .dispatch_pending(&mut self.state)
             .map_err(|error| format!("clipboard service dispatch failed: {error}"))?;
-        if expected_generation.is_some_and(|generation| generation != self.state.selection_generation) {
+        if expected_generation
+            .is_some_and(|generation| generation != self.state.selection_generation)
+        {
             return Err("clipboard selection changed during publication snapshot".into());
         }
         if self.state.finished {
@@ -1181,7 +1187,8 @@ where
                         Ok(SupervisorRequest::WriteText(bytes, reply)) => {
                             let snapshot = service.snapshot();
                             let result = match snapshot.as_ref() {
-                                Ok(selection) => service.write_text_at_generation(bytes.clone(), selection.generation),
+                                Ok(selection) => service
+                                    .write_text_at_generation(bytes.clone(), selection.generation),
                                 Err(error) => Err(error.clone()),
                             };
                             if result.is_ok() {
@@ -1194,7 +1201,8 @@ where
                                 match service.snapshot() {
                                     Ok(selection) if selection.ours => {
                                         let previous = recovery.displaced.as_ref().unwrap().clone();
-                                        let result = service.write_text_at_generation(previous, selection.generation);
+                                        let result = service
+                                            .write_text_at_generation(previous, selection.generation);
                                         if result.is_ok() {
                                             recovery = RecoveryTracker::default();
                                         }
