@@ -2580,49 +2580,58 @@ fn proxy(
                     }
                     None => buffer[..count].to_vec(),
                 };
-                // A patch waiting for review, or a picker, sees the input first.
-                let incoming = if typed.is_empty() {
-                    Vec::new()
-                } else {
-                    gate_input(
-                        &mut patch_state,
-                        typed,
-                        master,
-                        child,
-                        &stdout,
-                        &mut screen_terminal,
+                if let Some(pager) = chunk_pager.as_mut() {
+                    let action = pager.feed_input(&typed, Instant::now());
+                    handle_chunk_pager_action(
+                        action,
+                        &mut chunk_pager,
                         &mut clipboard_dispatch,
-                    )?
-                };
-                if !incoming.is_empty() {
-                    let (guarded, suppressed) = report_paste.feed(&incoming, Instant::now());
-                    if suppressed {
-                        if idle {
-                            show_note(
-                                "CVB: Own report detected. Restoring previous command block.",
-                                master,
-                                &stdout,
-                                &mut screen_terminal,
-                            )?;
-                        } else {
-                            debug_log(
-                                "clipboard_report_suppressed",
-                                "foreground application active",
-                            );
-                        }
-                    }
-                    if !guarded.is_empty() {
-                        let events = patch_input.feed(&guarded, idle, Instant::now());
-                        dispatch_paste_events(
-                            events,
+                    )?;
+                } else {
+                    // A patch waiting for review, or a picker, sees the input first.
+                    let incoming = if typed.is_empty() {
+                        Vec::new()
+                    } else {
+                        gate_input(
+                            &mut patch_state,
+                            typed,
                             master,
                             child,
                             &stdout,
                             &mut screen_terminal,
-                            &mut patch_state,
-                            &mut command_block,
                             &mut clipboard_dispatch,
-                        )?;
+                        )?
+                    };
+                    if !incoming.is_empty() {
+                        let (guarded, suppressed) = report_paste.feed(&incoming, Instant::now());
+                        if suppressed {
+                            if idle {
+                                show_note(
+                                    "CVB: Own report detected. Restoring previous command block.",
+                                    master,
+                                    &stdout,
+                                    &mut screen_terminal,
+                                )?;
+                            } else {
+                                debug_log(
+                                    "clipboard_report_suppressed",
+                                    "foreground application active",
+                                );
+                            }
+                        }
+                        if !guarded.is_empty() {
+                            let events = patch_input.feed(&guarded, idle, Instant::now());
+                            dispatch_paste_events(
+                                events,
+                                master,
+                                child,
+                                &stdout,
+                                &mut screen_terminal,
+                                &mut patch_state,
+                                &mut command_block,
+                                &mut clipboard_dispatch,
+                            )?;
+                        }
                     }
                 }
             } else if stdin_events
