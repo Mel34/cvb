@@ -361,6 +361,16 @@ impl SessionClient {
         Ok(client)
     }
 
+    /// Establish and register a short-lived native clipboard client for
+    /// synchronous CLI paths that run outside the PTY proxy loop.
+    pub(crate) fn connect_blocking() -> Result<Self, String> {
+        let mut client = Self::connect()?;
+        while client.state != ConnectionState::Registered {
+            client.wait_for_io()?;
+        }
+        Ok(client)
+    }
+
     pub(crate) fn fd(&self) -> RawFd {
         self.stream.as_raw_fd()
     }
@@ -433,6 +443,34 @@ impl SessionClient {
             phase: WritePhase::BeginQueued,
         });
         Ok(())
+    }
+
+    /// Read the current text offer using the same authenticated service IPC
+    /// protocol as the nonblocking proxy path.
+    pub(crate) fn read_text_blocking(&mut self) -> Result<Option<Vec<u8>>, String> {
+        self.start_clipboard_read()?;
+        match self.wait_for_clipboard_result()? {
+            ClipboardResult::Read(bytes) => Ok(bytes),
+            ClipboardResult::Write => Err("unexpected clipboard write result during read".into()),
+        }
+    }
+
+    /// Publish text and wait for the native service's publication acknowledgement.
+    pub(crate) fn write_text_blocking(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        self.start_clipboard_write(bytes)?;
+        match self.wait_for_clipboard_result()? {
+            ClipboardResult::Write => Ok(()),
+            ClipboardResult::Read(_) => Err("unexpected clipboard read result during write".into()),
+        }
+    }
+
+    fn wait_for_clipboard_result(&mut self) -> Result<ClipboardResult, String> {
+        loop {
+            if let Some(result) = self.take_clipboard_result() {
+                return result;
+            }
+            self.wait_for_io()?;
+        }
     }
 
     pub(crate) fn take_clipboard_result(&mut self) -> Option<Result<ClipboardResult, String>> {
@@ -652,6 +690,51 @@ impl SessionClient {
             })
         {
             return Err("CVB clipboard transfer timed out".into());
+        }
+        Ok(())
+    }
+
+    /// Wait for socket readiness and advance the same state machine used by
+    /// the PTY poll loop. This is reserved for one-shot CLI operations outside
+    /// an interactive session; the proxy itself remains fully nonblocking.
+    fn wait_for_io(&mut self) -> Result<(), String> {
+        let now = Instant::now();
+        self.check_deadline(now)?;
+
+        let mut descriptor = libc::pollfd {
+            fd: self.fd(),
+            events: libc::POLLIN | if self.wants_write() { libc::POLLOUT } else { 0 },
+            revents: 0,
+        };
+        let remaining = self.deadline().saturating_duration_since(now);
+        let timeout = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let ready = unsafe { libc::poll(&mut descriptor, 1, timeout) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                return Ok(());
+            }
+            return Err(format!("CVB master IPC poll failed: {error}"));
+        }
+        if ready == 0 {
+            return self.check_deadline(Instant::now());
+        }
+
+        let events = descriptor.revents;
+        if events & libc::POLLNVAL != 0 {
+            return Err("CVB master IPC socket became invalid".into());
+        }
+        if events & libc::POLLOUT != 0 {
+            self.on_writable(Instant::now())?;
+        }
+        if events & libc::POLLIN != 0 {
+            self.on_readable(Instant::now())?;
+        } else if events & (libc::POLLERR | libc::POLLHUP) != 0 {
+            if self.state == ConnectionState::Connecting {
+                self.on_writable(Instant::now())?;
+            } else {
+                self.on_readable(Instant::now())?;
+            }
         }
         Ok(())
     }
