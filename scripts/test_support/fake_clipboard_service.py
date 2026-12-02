@@ -80,7 +80,11 @@ class FakeClipboardService:
 
     @staticmethod
     def _digest(contents):
-        return hashlib.sha256(contents.removesuffix(b"\r\n").removesuffix(b"\n")).digest()
+        if contents.endswith(b"\r\n"):
+            contents = contents[:-2]
+        elif contents.endswith(b"\n"):
+            contents = contents[:-1]
+        return hashlib.sha256(contents).digest()
 
     def _publish(self, contents):
         with self.lock:
