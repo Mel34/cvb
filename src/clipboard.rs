@@ -725,6 +725,14 @@ impl ChunkPager {
     }
 }
 
+fn copy_chunk_sequence_with<C, R>(chunks: &[String], copy: C, read_key: R) -> Result<(), String>
+where
+    C: FnMut(&ClipboardBuffer) -> Result<(), String>,
+    R: FnMut() -> Result<ChunkKey, String>,
+{
+    copy_chunk_sequence_with_outcome(chunks, copy, read_key).map(|_| ())
+}
+
 pub(crate) fn clear_chunk_status() -> Result<(), String> {
     eprint!("\r\x1b[2K");
     std::io::stderr()
