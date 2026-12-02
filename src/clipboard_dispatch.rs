@@ -28,7 +28,11 @@ impl ClipboardDispatch {
         if self.in_flight.is_some() || self.chunked_retry_blocked {
             return None;
         }
-        if !self.pending.as_ref().is_some_and(crate::clipboard::needs_chunking) {
+        let oversized = self.pending.as_ref().is_some_and(|buffer| {
+            crate::clipboard::needs_chunking(buffer)
+                || buffer.len() > crate::clipboard_ipc::MAX_TRANSFER_SIZE
+        });
+        if !oversized {
             return None;
         }
         self.pending.take()
