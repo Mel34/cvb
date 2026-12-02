@@ -11,12 +11,35 @@ use crate::client::ipc::ClipboardResult;
 pub(crate) struct ClipboardDispatch {
     pending: Option<ClipboardBuffer>,
     in_flight: Option<ClipboardBuffer>,
+    chunked_retry_blocked: bool,
 }
 
 impl ClipboardDispatch {
     pub(crate) fn queue(&mut self, buffer: ClipboardBuffer) {
         crate::clipboard::remember(&buffer);
         self.pending = Some(buffer);
+        self.chunked_retry_blocked = false;
+    }
+
+    /// Take a pending oversized capture for the transitional interactive
+    /// chunk pager. This path remains synchronous until its key handling is
+    /// integrated into the proxy poll loop.
+    pub(crate) fn take_chunked_pending(&mut self) -> Option<ClipboardBuffer> {
+        if self.in_flight.is_some() || self.chunked_retry_blocked {
+            return None;
+        }
+        if !self.pending.as_ref().is_some_and(crate::clipboard::needs_chunking) {
+            return None;
+        }
+        self.pending.take()
+    }
+
+    pub(crate) fn block_chunked_retry(&mut self) {
+        self.chunked_retry_blocked = true;
+    }
+
+    pub(crate) fn retry_chunked(&mut self) {
+        self.chunked_retry_blocked = false;
     }
 
     /// Move the latest pending capture into the in-flight slot when the
