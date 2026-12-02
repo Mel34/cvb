@@ -70,6 +70,14 @@ impl ClipboardDispatch {
         if !focused || !registered || self.in_flight.is_some() {
             return None;
         }
+        if self.chunked_retry_blocked
+            && self.pending.as_ref().is_some_and(|buffer| {
+                crate::clipboard::needs_chunking(buffer)
+                    || buffer.len() > crate::clipboard_ipc::MAX_TRANSFER_SIZE
+            })
+        {
+            return None;
+        }
 
         let (buffer, is_pager) = if let Some(buffer) = self.pager_pending.take() {
             (buffer, true)
@@ -266,6 +274,64 @@ mod tests {
 
         assert!(dispatch.complete(Ok(ClipboardResult::Read(None))).is_err());
         assert!(dispatch.pending_bytes().is_none());
+    }
+
+    #[test]
+    fn pager_chunk_is_prioritized_without_replacing_newer_capture() {
+        let mut dispatch = ClipboardDispatch::default();
+        dispatch.queue(buffer(b"newer capture"));
+        dispatch.queue_pager_chunk(buffer(b"pager part"));
+
+        assert_eq!(dispatch.begin(true, true), Some(b"pager part".to_vec()));
+        assert!(dispatch.in_flight_is_pager());
+        assert_eq!(dispatch.pending_bytes(), Some(b"newer capture".as_slice()));
+
+        dispatch.complete(Ok(ClipboardResult::Write)).unwrap();
+        assert!(!dispatch.in_flight_is_pager());
+        assert_eq!(
+            dispatch.begin(true, true),
+            Some(b"newer capture".to_vec())
+        );
+    }
+
+    #[test]
+    fn failed_pager_transfer_restores_only_the_pager_part() {
+        let mut dispatch = ClipboardDispatch::default();
+        dispatch.queue_pager_chunk(buffer(b"part"));
+        assert_eq!(dispatch.begin(true, true), Some(b"part".to_vec()));
+
+        dispatch.transfer_failed();
+
+        assert!(dispatch.has_pager_pending());
+        assert_eq!(dispatch.begin(true, true), Some(b"part".to_vec()));
+        assert!(dispatch.in_flight_is_pager());
+    }
+
+    #[test]
+    fn disconnect_discards_uncertain_pager_part_but_keeps_newer_capture() {
+        let mut dispatch = ClipboardDispatch::default();
+        dispatch.queue_pager_chunk(buffer(b"uncertain part"));
+        dispatch.begin(true, true).unwrap();
+        dispatch.queue(buffer(b"newer capture"));
+
+        dispatch.disconnected();
+
+        assert!(!dispatch.has_pager_pending());
+        assert!(dispatch.in_flight_bytes().is_none());
+        assert_eq!(dispatch.pending_bytes(), Some(b"newer capture".as_slice()));
+    }
+
+    #[test]
+    fn blocked_chunked_capture_waits_for_explicit_retry() {
+        let mut dispatch = ClipboardDispatch::default();
+        let oversized = buffer(&vec![b'x'; 20_000]);
+        dispatch.queue(oversized);
+        dispatch.block_chunked_retry();
+
+        assert!(dispatch.begin(true, true).is_none());
+
+        dispatch.retry_chunked();
+        assert!(dispatch.begin(true, true).is_some());
     }
 
     #[test]
