@@ -23,9 +23,8 @@ impl ClipboardDispatch {
         self.chunked_retry_blocked = false;
     }
 
-    /// Take a pending oversized capture for the transitional interactive
-    /// chunk pager. This path remains synchronous until its key handling is
-    /// integrated into the proxy poll loop.
+    /// Take a pending oversized capture for the nonblocking interactive
+    /// chunk pager, which now owns key handling in the proxy poll loop.
     pub(crate) fn take_chunked_pending(&mut self) -> Option<ClipboardBuffer> {
         if self.in_flight.is_some() || self.chunked_retry_blocked {
             return None;
