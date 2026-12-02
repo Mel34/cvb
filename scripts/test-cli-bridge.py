@@ -7,6 +7,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from test_support.fake_clipboard_service import FakeClipboardService, clipboard_files
+
 ROOT = Path(__file__).resolve().parents[1]
 PASSED = 0
 FAILED = 0
@@ -45,66 +47,44 @@ def main():
         work = Path(temporary)
         home = work / "home"
         config = work / "config"
-        fake_bin = work / "bin"
         home.mkdir()
         config.mkdir()
-        fake_bin.mkdir()
-
-        # Record every clipboard payload instead of touching the real clipboard.
-        fake_wl_copy = fake_bin / "wl-copy"
-        fake_wl_copy.write_text(
-            f"""#!{sys.executable}
-import os
-import sys
-from pathlib import Path
-
-directory = Path(os.environ["CVB_TEST_CLIPBOARD_DIR"])
-directory.mkdir(parents=True, exist_ok=True)
-counter = directory / "counter"
-number = int(counter.read_text()) + 1 if counter.exists() else 1
-counter.write_text(str(number))
-(directory / f"capture-{{number:03}}.bin").write_bytes(sys.stdin.buffer.read())
-
-if os.environ.get("CVB_TEST_WL_COPY_FAIL") == "1":
-    sys.exit(7)
-"""
-        )
-        fake_wl_copy.chmod(0o755)
 
         base_env = os.environ.copy()
         base_env.update({
             "HOME": str(home),
             "XDG_CONFIG_HOME": str(config),
-            "PATH": str(fake_bin) + os.pathsep + base_env.get("PATH", ""),
         })
 
         def invoke(label, args, *, input_bytes=None, fail_copy=False,
                    limit=None, cwd=None):
             clipboard_dir = work / "clipboard" / label.replace("/", "_")
             clipboard_dir.mkdir(parents=True, exist_ok=True)
+            runtime = work / "runtime" / label.replace("/", "_")
+            runtime.mkdir(parents=True, exist_ok=True)
+            service = FakeClipboardService(runtime, clipboard_dir, fail_writes=fail_copy)
 
             env = base_env.copy()
-            env["CVB_TEST_CLIPBOARD_DIR"] = str(clipboard_dir)
-            env.pop("CVB_TEST_WL_COPY_FAIL", None)
-            if fail_copy:
-                env["CVB_TEST_WL_COPY_FAIL"] = "1"
+            env["XDG_RUNTIME_DIR"] = str(runtime)
 
             if limit is not None:
                 limit_file = config / "cvb" / "limit"
                 limit_file.parent.mkdir(parents=True, exist_ok=True)
                 limit_file.write_text(f"{limit}\n")
 
-            result = subprocess.run(
-                [str(binary), *map(str, args)],
-                cwd=cwd or work,
-                env=env,
-                input=input_bytes,
-                capture_output=True,
-                timeout=15,
-            )
-            captures = sorted(clipboard_dir.glob("capture-*.bin"))
-            payloads = [path.read_bytes() for path in captures]
-            return result, payloads
+            try:
+                result = subprocess.run(
+                    [str(binary), *map(str, args)],
+                    cwd=cwd or work,
+                    env=env,
+                    input=input_bytes,
+                    capture_output=True,
+                    timeout=15,
+                )
+                payloads = [path.read_bytes() for path in clipboard_files(clipboard_dir)]
+                return result, payloads
+            finally:
+                service.stop()
 
         result, _ = invoke("help", ["--help"])
         check(
@@ -188,7 +168,7 @@ if os.environ.get("CVB_TEST_WL_COPY_FAIL") == "1":
         check(
             "clipboard failure propagation",
             result.returncode == 1
-            and b"wl-copy exited with status" in result.stderr,
+            and b"CVB clipboard owner is unavailable" in result.stderr,
             f"status={result.returncode}, stderr={result.stderr!r}",
         )
 
@@ -267,8 +247,8 @@ if os.environ.get("CVB_TEST_WL_COPY_FAIL") == "1":
         check(
             "chunk clipboard failure stops sequence",
             result.returncode == 1
-            and len(payloads) == 1
-            and b"wl-copy exited with status" in result.stderr,
+            and len(payloads) == 0
+            and b"CVB clipboard owner is unavailable" in result.stderr,
             f"status={result.returncode}, parts={len(payloads)}, "
             f"stderr={result.stderr!r}",
         )
