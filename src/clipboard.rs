@@ -844,12 +844,6 @@ pub(crate) fn take_restore_request() -> Option<[u8; 32]> {
     RESTORE_PENDING.lock().ok().and_then(|mut pending| pending.take())
 }
 
-pub(crate) fn clear_restore_request() {
-    if let Ok(mut pending) = RESTORE_PENDING.lock() {
-        *pending = None;
-    }
-}
-
 /// Returns true when the complete pasted body is a report published by CVB.
 /// The report is suppressed even if restoring the displaced offer fails.
 pub(crate) fn report_prefix_matches(body: &[u8]) -> bool {
