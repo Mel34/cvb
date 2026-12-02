@@ -844,7 +844,11 @@ fn restore_displaced_if_ours(
     state: &mut RecoveryState,
     client: &std::cell::RefCell<SessionClient>,
 ) {
-    match client.borrow_mut().read_text_blocking() {
+    let current = {
+        let mut client = client.borrow_mut();
+        client.read_text_blocking()
+    };
+    match current {
         Ok(Some(current)) if state.published.as_deref() == Some(current.as_slice()) => {
             if let Some(displaced) = state.displaced.take() {
                 if write_clipboard(client, &ClipboardBuffer::new(displaced.clone())).is_err() {
