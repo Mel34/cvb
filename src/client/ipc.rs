@@ -361,8 +361,8 @@ impl SessionClient {
         Ok(client)
     }
 
-    /// Establish and register a short-lived native clipboard client for
-    /// synchronous CLI paths that run outside the PTY proxy loop.
+    /// Establish and register a native clipboard client for synchronous
+    /// startup/CLI work before handing it to the PTY proxy or dropping it.
     pub(crate) fn connect_blocking() -> Result<Self, String> {
         let mut client = Self::connect()?;
         client.finish_registration_blocking()?;
