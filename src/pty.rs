@@ -1944,6 +1944,32 @@ fn start_pending_clipboard_write(
     Ok(true)
 }
 
+fn finish_chunk_pager(
+    master: &OwnedFd,
+    pager: &mut Option<crate::clipboard::ChunkPager>,
+    completed: bool,
+) -> Result<(), String> {
+    let remaining = pager
+        .as_mut()
+        .map(crate::clipboard::ChunkPager::take_remaining_input)
+        .unwrap_or_default();
+    crate::clipboard::clear_chunk_status()?;
+    pager.take();
+    write_to_master(master, crate::patch::deliver::REDRAW_SEQUENCE)?;
+    if !remaining.is_empty() {
+        write_to_master(master, &remaining)?;
+    }
+    debug_log(
+        if completed {
+            "clipboard_chunk_pager_completed"
+        } else {
+            "clipboard_chunk_pager_cancelled"
+        },
+        &format!("remaining_input_bytes={}", remaining.len()),
+    );
+    Ok(())
+}
+
 fn handle_chunk_pager_action(
     master: &OwnedFd,
     action: crate::clipboard::ChunkPagerAction,
@@ -1955,27 +1981,11 @@ fn handle_chunk_pager_action(
         crate::clipboard::ChunkPagerAction::Publish(buffer) => {
             dispatch.queue_pager_chunk(buffer);
         }
-        crate::clipboard::ChunkPagerAction::Completed
-        | crate::clipboard::ChunkPagerAction::Cancelled => {
-            let completed = matches!(action, crate::clipboard::ChunkPagerAction::Completed);
-            let remaining = pager
-                .as_mut()
-                .map(crate::clipboard::ChunkPager::take_remaining_input)
-                .unwrap_or_default();
-            crate::clipboard::clear_chunk_status()?;
-            pager.take();
-            write_to_master(master, crate::patch::deliver::REDRAW_SEQUENCE)?;
-            if !remaining.is_empty() {
-                write_to_master(master, &remaining)?;
-            }
-            debug_log(
-                if completed {
-                    "clipboard_chunk_pager_completed"
-                } else {
-                    "clipboard_chunk_pager_cancelled"
-                },
-                &format!("remaining_input_bytes={}", remaining.len()),
-            );
+        crate::clipboard::ChunkPagerAction::Completed => {
+            finish_chunk_pager(master, pager, true)?;
+        }
+        crate::clipboard::ChunkPagerAction::Cancelled => {
+            finish_chunk_pager(master, pager, false)?;
         }
     }
     Ok(())
