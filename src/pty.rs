@@ -246,23 +246,28 @@ impl CommandBlockCapture {
         self.cancelled || self.finished()
     }
 
+    /// Select at most one physical line, only after the preceding shell marker.
+    fn next_line(&mut self) -> Option<Vec<u8>> {
+        if self.cancelled || self.dispatched != self.consumed {
+            return None;
+        }
+        let line = self.lines.get(self.dispatched)?;
+        let mut bytes = line.as_bytes().to_vec();
+        bytes.push(b'\n');
+        self.dispatched += 1;
+        Some(bytes)
+    }
+
     /// Never submit a second line until the shell acknowledges the first.
     /// This ensures even a terminal-flushing command cannot discard the rest.
     fn send_next_line(&mut self, master: &OwnedFd) -> Result<(), String> {
-        if self.cancelled || self.dispatched != self.consumed {
-            return Ok(());
+        if let Some(bytes) = self.next_line() {
+            write_to_master(master, &bytes)?;
+            debug_log(
+                "command_block_line_dispatched",
+                &format!("dispatched={} total={}", self.dispatched, self.lines.len()),
+            );
         }
-        let Some(line) = self.lines.get(self.dispatched) else {
-            return Ok(());
-        };
-        let mut bytes = line.as_bytes().to_vec();
-        bytes.push(b'\n');
-        write_to_master(master, &bytes)?;
-        self.dispatched += 1;
-        debug_log(
-            "command_block_line_dispatched",
-            &format!("dispatched={} total={}", self.dispatched, self.lines.len()),
-        );
         Ok(())
     }
 }
@@ -331,6 +336,7 @@ mod command_block_notification_tests {
     #[test]
     fn only_blocks_that_executed_a_command_are_notification_candidates() {
         let mut block = CommandBlockCapture::new(b"true\n");
+        block.dispatched = block.lines.len();
         assert!(!block.executed_any);
         assert!(block.started_at.is_none());
 
@@ -341,6 +347,49 @@ mod command_block_notification_tests {
 
         block.line_completes(Some((0, Vec::new())), 0);
         assert!(block.executed_any);
+    }
+
+    #[test]
+    fn command_block_submits_only_one_line_per_shell_acknowledgement() {
+        let mut block = CommandBlockCapture::new(b"first\n\nlast\n");
+        assert_eq!(block.next_line().unwrap(), b"first\n");
+        assert!(block.next_line().is_none());
+        assert_eq!(block.dispatched, 1);
+
+        block.line_completes(Some((0, Vec::new())), 0);
+        assert_eq!(block.next_line().unwrap(), b"\n");
+        assert!(block.next_line().is_none());
+
+        block.line_completes(None, 0);
+        assert_eq!(block.next_line().unwrap(), b"last\n");
+        assert!(block.next_line().is_none());
+
+        block.line_completes(Some((0, Vec::new())), 0);
+        assert!(block.finished());
+        assert!(block.next_line().is_none());
+    }
+
+    #[test]
+    fn cancelled_block_cannot_submit_queued_lines() {
+        let mut block = CommandBlockCapture::new(b"sleep 30\necho UNSAFE\n");
+        assert_eq!(block.next_line().unwrap(), b"sleep 30\n");
+        block.cancel_pending();
+        assert!(block.next_line().is_none());
+        block.line_completes(Some((130, Vec::new())), 130);
+        assert!(block.ready_to_publish());
+        assert_eq!(block.consumed, 1);
+        assert!(block.next_line().is_none());
+    }
+
+    #[test]
+    fn unsolicited_marker_does_not_consume_an_unsent_line() {
+        let mut block = CommandBlockCapture::new(b"first\nsecond\n");
+        block.line_completes(None, 0);
+        block.line_continues();
+        block.line_completes_ignored();
+        assert_eq!(block.consumed, 0);
+        assert_eq!(block.next_line().unwrap(), b"first\n");
+        assert!(block.next_line().is_none());
     }
 
     #[test]
@@ -368,9 +417,11 @@ fn render_command_block_report(block: &CommandBlockCapture) -> Vec<u8> {
     // command it was reading or running, then lines it never reached.
     let mut running = block.open.clone();
     let mut not_started_from = block.consumed;
-    if let Some(line) = block.lines.get(block.consumed) {
-        running.push(line.clone());
-        not_started_from = block.consumed + 1;
+    if block.dispatched > block.consumed {
+        if let Some(line) = block.lines.get(block.consumed) {
+            running.push(line.clone());
+            not_started_from = block.consumed + 1;
+        }
     }
     if !running.iter().any(|line| is_command_line(line)) {
         running.clear();
@@ -634,6 +685,7 @@ mod transcript_tests {
     fn command_block_report_marks_the_unfinished_command_and_lists_unstarted_lines() {
         let mut block =
             CommandBlockCapture::new(b"printf one\nexec sleep 30\n# note\ntrue\nfalse\n");
+        block.dispatched = block.lines.len();
         block.line_completes(Some((0, b"one\n".to_vec())), 0);
 
         let report = String::from_utf8(render_command_block_report(&block)).unwrap();
@@ -651,6 +703,7 @@ mod transcript_tests {
         let mut block = CommandBlockCapture::new(
             b"if true; then\n  echo yes\nfi\n\n# note\ncat <<EOF\n\nbody\nEOF\ntrue\n",
         );
+        block.dispatched = block.lines.len();
         // if / echo continue, fi completes the command.
         block.line_continues();
         block.line_continues();
@@ -682,6 +735,7 @@ mod transcript_tests {
     #[test]
     fn command_block_reports_input_the_shell_refused_to_run() {
         let mut block = CommandBlockCapture::new(b"fi\n");
+        block.dispatched = block.lines.len();
         block.line_completes(None, 2);
 
         let report = String::from_utf8(render_command_block_report(&block)).unwrap();
@@ -695,6 +749,7 @@ mod transcript_tests {
     fn ignored_internal_command_is_consumed_without_a_result() {
         let mut block = CommandBlockCapture::new(b"cvb repaste\n");
 
+        block.dispatched = block.lines.len();
         block.line_completes_ignored();
 
         assert!(block.finished());
@@ -704,6 +759,7 @@ mod transcript_tests {
     #[test]
     fn ignored_internal_command_preserves_other_command_results() {
         let mut block = CommandBlockCapture::new(b"printf before\ncvb repaste\n");
+        block.dispatched = block.lines.len();
         block.line_completes(Some((0, b"before\n".to_vec())), 0);
 
         block.line_completes_ignored();
@@ -716,6 +772,7 @@ mod transcript_tests {
     #[test]
     fn command_block_that_ends_inside_a_compound_command_is_reported_incomplete() {
         let mut block = CommandBlockCapture::new(b"true\nif true; then\n");
+        block.dispatched = block.lines.len();
         block.line_completes(Some((0, Vec::new())), 0);
         block.line_continues();
 
