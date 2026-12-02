@@ -94,7 +94,7 @@ impl ClipboardDispatch {
     /// for an explicit repaste. A newer capture queued during the transfer is
     /// independent and remains eligible for publication.
     pub(crate) fn disconnected(&mut self) {
-        self.in_flight.take();
+        self.in_flight = None;
     }
 
     fn restore_in_flight(&mut self) {
