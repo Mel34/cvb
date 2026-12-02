@@ -573,6 +573,215 @@ impl Drop for ChunkKeyTerminal {
     }
 }
 
+
+/// Result of advancing the nonblocking chunk pager.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ChunkPagerAction {
+    None,
+    Publish(ClipboardBuffer),
+    Completed,
+    Cancelled,
+}
+
+/// Interactive chunk pager whose clipboard writes are driven by the proxy's
+/// authenticated IPC poll loop. Input received while a chunk is being
+/// published is buffered until the publication acknowledgement arrives.
+pub(crate) struct ChunkPager {
+    original: Option<ClipboardBuffer>,
+    chunks: Vec<String>,
+    index: usize,
+    publishing: bool,
+    input: std::collections::VecDeque<u8>,
+    escape_deadline: Option<std::time::Instant>,
+    _terminal: Option<ChunkKeyTerminal>,
+}
+
+impl ChunkPager {
+    pub(crate) fn new(
+        original: ClipboardBuffer,
+        limit: usize,
+        fd: std::os::fd::BorrowedFd<'_>,
+    ) -> Result<Self, (ClipboardBuffer, String)> {
+        let text = match std::str::from_utf8(original.as_bytes()) {
+            Ok(text) => text,
+            Err(_) => {
+                return Err((
+                    original,
+                    "CVB: oversized capture is not valid UTF-8; cannot split it safely".into(),
+                ));
+            }
+        };
+        let chunks = match chunk_messages(text, limit) {
+            Ok(chunks) if chunks.len() > 1 => chunks,
+            Ok(_) => {
+                return Err((
+                    original,
+                    "CVB: chunk pager was started for a capture that fits in one part".into(),
+                ));
+            }
+            Err(error) => return Err((original, error)),
+        };
+
+        Ok(Self {
+            original: Some(original),
+            chunks,
+            index: 0,
+            publishing: true,
+            input: std::collections::VecDeque::new(),
+            escape_deadline: None,
+            _terminal: ChunkKeyTerminal::enter_on(fd),
+        })
+    }
+
+    pub(crate) fn first_chunk(&self) -> ClipboardBuffer {
+        ClipboardBuffer::new(self.chunks[self.index].as_bytes().to_vec())
+    }
+
+    pub(crate) fn is_publishing(&self) -> bool {
+        self.publishing
+    }
+
+    /// Called only after the service acknowledges the current chunk.
+    /// Returns the status line to display before processing buffered keys.
+    pub(crate) fn mark_published(&mut self) -> String {
+        self.publishing = false;
+        chunk_status_line(self.index, self.chunks.len())
+    }
+
+    pub(crate) fn feed_input(
+        &mut self,
+        bytes: &[u8],
+        now: std::time::Instant,
+    ) -> ChunkPagerAction {
+        if !bytes.is_empty() {
+            self.input.extend(bytes.iter().copied());
+            if self.input.front() == Some(&0x1b) {
+                self.escape_deadline = Some(now + std::time::Duration::from_millis(
+                    ESCAPE_SEQUENCE_TIMEOUT_MS.into(),
+                ));
+            }
+        }
+        self.drive(now)
+    }
+
+    pub(crate) fn poll_timeout_ms(&self, now: std::time::Instant) -> Option<u16> {
+        if self.publishing || self.escape_deadline.is_none() {
+            return None;
+        }
+        let remaining = self
+            .escape_deadline
+            .unwrap()
+            .saturating_duration_since(now);
+        Some(remaining.as_millis().clamp(1, u16::MAX as u128) as u16)
+    }
+
+    pub(crate) fn expire_input(&mut self, now: std::time::Instant) -> ChunkPagerAction {
+        self.drive(now)
+    }
+
+    /// Process input buffered while the previous chunk was in flight.
+    pub(crate) fn process_buffered(&mut self, now: std::time::Instant) -> ChunkPagerAction {
+        self.drive(now)
+    }
+
+    pub(crate) fn take_original(&mut self) -> Option<ClipboardBuffer> {
+        self._terminal.take();
+        self.publishing = false;
+        self.original.take()
+    }
+
+    /// An uncertain disconnect ends the pager without replaying its current
+    /// chunk. The original remains available through the session's repaste
+    /// buffer, but is not automatically sent again.
+    pub(crate) fn abort_uncertain(&mut self) {
+        self._terminal.take();
+        self.original.take();
+        self.publishing = false;
+        self.input.clear();
+        self.escape_deadline = None;
+    }
+
+    fn drive(&mut self, now: std::time::Instant) -> ChunkPagerAction {
+        if self.publishing {
+            return ChunkPagerAction::None;
+        }
+
+        loop {
+            let Some(key) = self.next_key(now) else {
+                return ChunkPagerAction::None;
+            };
+
+            match navigate(self.index, self.chunks.len(), key) {
+                ChunkMove::Ignore => {}
+                ChunkMove::To(index) => {
+                    self.index = index;
+                    self.publishing = true;
+                    return ChunkPagerAction::Publish(self.first_chunk());
+                }
+                ChunkMove::Done => {
+                    self._terminal.take();
+                    self.original.take();
+                    return ChunkPagerAction::Completed;
+                }
+                ChunkMove::Cancel => {
+                    self._terminal.take();
+                    self.original.take();
+                    return ChunkPagerAction::Cancelled;
+                }
+            }
+        }
+    }
+
+    fn next_key(&mut self, now: std::time::Instant) -> Option<ChunkKey> {
+        let first = *self.input.front()?;
+        if first != 0x1b {
+            self.input.pop_front();
+            self.escape_deadline = None;
+            return Some(decode_chunk_key(first, || None));
+        }
+
+        let expired = self
+            .escape_deadline
+            .is_some_and(|deadline| now >= deadline);
+        if self.input.len() == 1 {
+            if expired {
+                self.input.pop_front();
+                self.escape_deadline = None;
+                return Some(ChunkKey::Other);
+            }
+            return None;
+        }
+
+        let second = self.input[1];
+        let sequence_len = if second == b'[' {
+            self.input
+                .iter()
+                .enumerate()
+                .skip(2)
+                .find(|(_, byte)| (0x40..=0x7e).contains(byte))
+                .map(|(index, _)| index + 1)
+        } else if second == b'O' {
+            (self.input.len() >= 3).then_some(3)
+        } else {
+            Some(2)
+        };
+
+        let Some(sequence_len) = sequence_len else {
+            if expired {
+                self.input.clear();
+                self.escape_deadline = None;
+                return Some(ChunkKey::Other);
+            }
+            return None;
+        };
+
+        let sequence: Vec<u8> = self.input.drain(..sequence_len).collect();
+        self.escape_deadline = None;
+        let mut rest = sequence[1..].iter().copied();
+        Some(decode_chunk_key(0x1b, || rest.next()))
+    }
+}
+
 fn copy_chunk_sequence(chunks: &[String]) -> Result<(), String> {
     use std::os::fd::AsFd;
 
