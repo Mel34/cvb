@@ -5,8 +5,8 @@ use crate::client::ipc::ClipboardResult;
 ///
 /// Only one transfer may be in flight. A newer capture replaces an older
 /// pending capture, but never mutates the bytes already owned by the IPC
-/// client. If a transfer fails or its connection disappears, the in-flight
-/// capture is restored only when no newer capture is waiting.
+/// client. Explicit server rejection restores the in-flight capture only when
+/// no newer capture is waiting; an uncertain disconnect never replays it.
 #[derive(Default)]
 pub(crate) struct ClipboardDispatch {
     pending: Option<ClipboardBuffer>,
