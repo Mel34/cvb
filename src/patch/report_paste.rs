@@ -191,15 +191,15 @@ mod tests {
     fn ordinary_partial_paste_stays_buffered_until_timeout() {
         let mut guard = ReportPasteGuard::new();
         let now = Instant::now();
-        assert!(guard.feed(b"\\x1b[200~ordinary", now).0.is_empty());
-        assert_eq!(guard.flush_if_due(now + STALL).0, b"\\x1b[200~ordinary");
+        assert!(guard.feed(b"\x1b[200~ordinary", now).0.is_empty());
+        assert_eq!(guard.flush_if_due(now + STALL).0, b"\x1b[200~ordinary");
     }
 
     #[test]
     fn partial_patch_paste_streams_to_the_patch_recognizer() {
         let mut guard = ReportPasteGuard::new();
         let now = Instant::now();
-        let head = b"\\x1b[200~*** Begin Patch\\n*** Delete File: stalled.txt\\n";
+        let head = b"\x1b[200~*** Begin Patch\n*** Delete File: stalled.txt\n";
         assert_eq!(guard.feed(head, now).0, head);
     }
 
