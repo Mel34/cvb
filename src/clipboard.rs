@@ -87,6 +87,7 @@ fn snapshot_clipboard_with(
 }
 
 #[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(crate) struct ClipboardBuffer {
     contents: Vec<u8>,
 }
