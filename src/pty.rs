@@ -1900,7 +1900,9 @@ fn start_pending_clipboard_write(
         if let Some(buffer) = dispatch.take_chunked_pending() {
             match crate::clipboard::ChunkPager::new(
                 buffer,
-                crate::clipboard::configured_copy_limit(),
+                crate::clipboard::configured_copy_limit().min(
+                    crate::clipboard_ipc::MAX_TRANSFER_SIZE / 4 - 256,
+                ),
                 stdin_fd,
             ) {
                 Ok(new_pager) => {
