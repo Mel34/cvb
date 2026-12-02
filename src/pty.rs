@@ -1942,6 +1942,69 @@ fn start_pending_clipboard_write(
     Ok(true)
 }
 
+fn handle_chunk_pager_action(
+    action: crate::clipboard::ChunkPagerAction,
+    pager: &mut Option<crate::clipboard::ChunkPager>,
+    dispatch: &mut ClipboardDispatch,
+) -> Result<(), String> {
+    match action {
+        crate::clipboard::ChunkPagerAction::None => {}
+        crate::clipboard::ChunkPagerAction::Publish(buffer) => {
+            dispatch.queue_pager_chunk(buffer);
+        }
+        crate::clipboard::ChunkPagerAction::Completed => {
+            crate::clipboard::clear_chunk_status()?;
+            pager.take();
+            debug_log("clipboard_chunk_pager_completed", "");
+        }
+        crate::clipboard::ChunkPagerAction::Cancelled => {
+            crate::clipboard::clear_chunk_status()?;
+            pager.take();
+            debug_log("clipboard_chunk_pager_cancelled", "");
+        }
+    }
+    Ok(())
+}
+
+fn show_chunk_pager_status(status: &str) -> Result<(), String> {
+    eprint!("\\r\\x1b[2K{status}");
+    std::io::stderr()
+        .flush()
+        .map_err(|error| format!("CVB: unable to update chunk status: {error}"))
+}
+
+fn fail_chunk_pager(
+    pager: &mut Option<crate::clipboard::ChunkPager>,
+    dispatch: &mut ClipboardDispatch,
+    error: &str,
+) -> Result<(), String> {
+    crate::clipboard::clear_chunk_status()?;
+    if let Some(mut pager) = pager.take()
+        && let Some(original) = pager.take_original()
+    {
+        dispatch.queue(original);
+        dispatch.block_chunked_retry();
+    }
+    debug_log("clipboard_chunk_pager_failed", error);
+    Ok(())
+}
+
+fn abort_chunk_pager_uncertain(
+    pager: &mut Option<crate::clipboard::ChunkPager>,
+    dispatch: &mut ClipboardDispatch,
+) -> Result<(), String> {
+    if let Some(mut pager) = pager.take() {
+        pager.abort_uncertain();
+        dispatch.block_chunked_retry();
+        crate::clipboard::clear_chunk_status()?;
+        debug_log(
+            "clipboard_chunk_pager_aborted",
+            "IPC disconnected; current chunk publication outcome is uncertain",
+        );
+    }
+    Ok(())
+}
+
 fn append_master_ipc_poll_fd<'fd>(
     poll_fds: &mut Vec<nix::poll::PollFd<'fd>>,
     ipc_fd: Option<(std::os::fd::BorrowedFd<'fd>, bool)>,
