@@ -1173,6 +1173,8 @@ mod tests {
             stream
                 .write_all(&registration_frame(request.request_id, 42))
                 .unwrap();
+            let mut byte = [0u8; 1];
+            let _ = stream.read(&mut byte);
         });
 
         let mut client = SessionClient::connect_at(&path).unwrap();
@@ -1249,11 +1251,14 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
+            let mut byte = [0u8; 1];
+            let _ = peer.read(&mut byte);
         });
 
         assert_eq!(client.read_text_blocking().unwrap(), Some(expected_read));
         client.write_text_blocking(expected_write).unwrap();
 
+        drop(client);
         server.join().unwrap();
     }
 
