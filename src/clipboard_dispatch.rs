@@ -1,5 +1,5 @@
-use crate::clipboard::ClipboardBuffer;
 use crate::client::ipc::ClipboardResult;
+use crate::clipboard::ClipboardBuffer;
 
 /// Owns the latest capture awaiting native clipboard publication.
 ///
@@ -120,8 +120,8 @@ impl ClipboardDispatch {
 #[cfg(test)]
 mod tests {
     use super::ClipboardDispatch;
-    use crate::clipboard::ClipboardBuffer;
     use crate::client::ipc::ClipboardResult;
+    use crate::clipboard::ClipboardBuffer;
 
     fn buffer(bytes: &[u8]) -> ClipboardBuffer {
         ClipboardBuffer::new(bytes.to_vec())
