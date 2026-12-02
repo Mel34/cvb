@@ -1076,6 +1076,21 @@ mod marker_scanner_tests {
     }
 
     #[test]
+    fn repaste_command_metadata_precedes_its_end_marker() {
+        let mut scanner = MarkerScanner::new();
+
+        assert_eq!(
+            scanner.process(
+                b"\\x1b]777;CVB;COMMAND;6376622072657061737465\\x07\\x1b]777;CVB;END;000\\x07"
+            ),
+            vec![
+                MarkerEvent::Command("cvb repaste".to_string()),
+                MarkerEvent::End(0),
+            ]
+        );
+    }
+
+    #[test]
     fn recognizes_command_metadata_split_across_reads() {
         let marker = b"\x1b]777;CVB;COMMAND;7072696e7466202768656c6c6f2727\x07";
         let mut scanner = MarkerScanner::new();
