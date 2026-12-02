@@ -46,7 +46,7 @@ pub(crate) fn initialize() {
     match prepare_context_with(
         Path::new(&bash_source),
         clipboard::needs_chunking,
-        clipboard::process_legacy_with_outcome,
+        clipboard::process_with_service_outcome,
     ) {
         Ok(Outcome::Ready) => eprintln!("{READY_MESSAGE}"),
         Ok(Outcome::SentInParts | Outcome::Cancelled) => {}
