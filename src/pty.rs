@@ -2936,6 +2936,52 @@ fn proxy(
                             let repaste = std::mem::take(&mut repaste_requested);
 
                             if !capturing_before {
+                                // Repaste commonly produces no shell output, so its
+                                // marker-end event reaches this branch. Handle it before
+                                // the ordinary no-capture command-block accounting.
+                                if repaste {
+                                    let repaste_buffer = crate::clipboard::last_copy();
+                                    let block_finished = if let Some(block) = command_block.as_mut() {
+                                        block.line_completes_ignored();
+                                        block.finished()
+                                    } else {
+                                        false
+                                    };
+
+                                    if block_finished {
+                                        if let Some(block) = command_block.as_ref()
+                                            && !block.results.is_empty()
+                                        {
+                                            notify_command_block_completion(
+                                                block,
+                                                focus.as_ref().is_some_and(|focus| !focus.is_focused()),
+                                                sound,
+                                            );
+                                            let rendered = render_command_block_report(block);
+                                            let buffer =
+                                                crate::clipboard::ClipboardBuffer::new(rendered);
+                                            retain_or_dispatch_capture(
+                                                buffer,
+                                                focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                                &mut clipboard_dispatch,
+                                            )?;
+                                        }
+                                        command_block = None;
+                                    }
+
+                                    if let Some(last) = repaste_buffer {
+                                        debug_log("repaste", &format!("bytes={}", last.len()));
+                                        retain_or_dispatch_capture(
+                                            last,
+                                            focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                            &mut clipboard_dispatch,
+                                        )?;
+                                    }
+                                    transcript = Transcript::default();
+                                    commands.clear();
+                                    continue;
+                                }
+
                                 debug_log(
                                     "marker_end_no_capture",
                                     &format!(
