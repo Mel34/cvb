@@ -84,15 +84,17 @@ impl ClipboardDispatch {
         }
     }
 
-    /// Restore an attempt that could not be started or whose session ended.
-    /// Replaying the latest complete capture is idempotent; an older capture
-    /// is discarded when a newer one is already pending.
+    /// Restore an attempt rejected before the IPC transfer could begin.
     pub(crate) fn transfer_failed(&mut self) {
         self.restore_in_flight();
     }
 
+    /// A disconnect leaves publication outcome uncertain. Do not replay that
+    /// write automatically; the session-local saved buffer remains available
+    /// for an explicit repaste. A newer capture queued during the transfer is
+    /// independent and remains eligible for publication.
     pub(crate) fn disconnected(&mut self) {
-        self.restore_in_flight();
+        self.in_flight.take();
     }
 
     fn restore_in_flight(&mut self) {
@@ -192,17 +194,27 @@ mod tests {
     }
 
     #[test]
-    fn disconnect_restores_unacknowledged_capture_for_retry() {
+    fn disconnect_does_not_replay_an_uncertain_write() {
         let mut dispatch = ClipboardDispatch::default();
-        dispatch.queue(buffer(b"unacknowledged"));
+        dispatch.queue(buffer(b"uncertain"));
         dispatch.begin(true, true).unwrap();
 
         dispatch.disconnected();
 
-        assert_eq!(
-            dispatch.pending_bytes(),
-            Some(b"unacknowledged".as_slice())
-        );
+        assert!(dispatch.pending_bytes().is_none());
+        assert!(dispatch.in_flight_bytes().is_none());
+    }
+
+    #[test]
+    fn disconnect_preserves_a_newer_capture_queued_during_the_write() {
+        let mut dispatch = ClipboardDispatch::default();
+        dispatch.queue(buffer(b"uncertain"));
+        dispatch.begin(true, true).unwrap();
+        dispatch.queue(buffer(b"newer"));
+
+        dispatch.disconnected();
+
+        assert_eq!(dispatch.pending_bytes(), Some(b"newer".as_slice()));
         assert!(dispatch.in_flight_bytes().is_none());
     }
 
