@@ -670,13 +670,13 @@ impl ChunkPager {
     }
 
     pub(crate) fn poll_timeout_ms(&self, now: std::time::Instant) -> Option<u16> {
-        if self.publishing || self.escape_deadline.is_none() {
+        if self.publishing {
             return None;
         }
-        let remaining = self
-            .escape_deadline
-            .unwrap()
-            .saturating_duration_since(now);
+        let Some(deadline) = self.escape_deadline else {
+            return None;
+        };
+        let remaining = deadline.saturating_duration_since(now);
         Some(remaining.as_millis().clamp(1, u16::MAX as u128) as u16)
     }
 
