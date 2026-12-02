@@ -2009,8 +2009,7 @@ fn fail_chunk_pager(
     if let Some(mut pager) = pager.take()
         && let Some(original) = pager.take_original()
     {
-        dispatch.queue(original);
-        dispatch.block_chunked_retry();
+        dispatch.retain_failed_pager(original);
     }
     debug_log("clipboard_chunk_pager_failed", error);
     Ok(())
@@ -2023,7 +2022,6 @@ fn abort_chunk_pager_uncertain(
 ) -> Result<(), String> {
     if let Some(mut pager) = pager.take() {
         pager.abort_uncertain();
-        dispatch.block_chunked_retry();
         crate::clipboard::clear_chunk_status()?;
         write_to_master(master, crate::patch::deliver::REDRAW_SEQUENCE)?;
         debug_log(
