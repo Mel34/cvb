@@ -69,6 +69,14 @@ impl ClipboardDispatch {
         self.in_flight_is_pager
     }
 
+    pub(crate) fn in_flight_is_ordered(&self) -> bool {
+        self.in_flight_is_ordered
+    }
+
+    pub(crate) fn has_ordered_pending(&self) -> bool {
+        !self.ordered.is_empty()
+    }
+
     /// Retain a failed pager's original capture only when no newer capture
     /// arrived while the user was navigating it.
     pub(crate) fn retain_failed_pager(&mut self, buffer: ClipboardBuffer) {
