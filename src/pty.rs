@@ -2546,6 +2546,34 @@ fn proxy(
                 }
             }
 
+            // The shell's cvb repaste child sends its request and waits for
+            // this response before exiting. Bash emits the command END marker
+            // only after that exit. Service the control socket before reading
+            // PTY output so a simultaneously-ready END marker cannot be
+            // consumed before repaste_requested is set.
+            if control_events.intersects(
+                nix::poll::PollFlags::POLLIN
+                    | nix::poll::PollFlags::POLLHUP
+                    | nix::poll::PollFlags::POLLERR,
+            ) {
+                for message in control.receive()? {
+                    handle_control_message(
+                        message,
+                        control,
+                        &mut transcript,
+                        &mut repaste_requested,
+                    )?;
+                }
+
+                if control_events.contains(nix::poll::PollFlags::POLLERR) {
+                    return Err(format!("CVB: control socket failed: {:?}", control_events));
+                }
+
+                if control_events.contains(nix::poll::PollFlags::POLLHUP) {
+                    break;
+                }
+            }
+
             if keybind_events.contains(nix::poll::PollFlags::POLLIN) && keybind_watcher.changed()? {
                 match keybind::load() {
                     Ok(bindings) => keyboard.set_bindings(bindings),
@@ -3167,28 +3195,6 @@ fn proxy(
                 }
             }
 
-            if control_events.intersects(
-                nix::poll::PollFlags::POLLIN
-                    | nix::poll::PollFlags::POLLHUP
-                    | nix::poll::PollFlags::POLLERR,
-            ) {
-                for message in control.receive()? {
-                    handle_control_message(
-                        message,
-                        control,
-                        &mut transcript,
-                        &mut repaste_requested,
-                    )?;
-                }
-
-                if control_events.contains(nix::poll::PollFlags::POLLERR) {
-                    return Err(format!("CVB: control socket failed: {:?}", control_events));
-                }
-
-                if control_events.contains(nix::poll::PollFlags::POLLHUP) {
-                    break;
-                }
-            }
         }
         Ok(())
     })();
