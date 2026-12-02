@@ -11,6 +11,8 @@ use crate::clipboard::ClipboardBuffer;
 pub(crate) struct ClipboardDispatch {
     pending: Option<ClipboardBuffer>,
     in_flight: Option<ClipboardBuffer>,
+    pager_pending: Option<ClipboardBuffer>,
+    in_flight_is_pager: bool,
     chunked_retry_blocked: bool,
 }
 
@@ -38,6 +40,21 @@ impl ClipboardDispatch {
         self.pending.take()
     }
 
+    /// Queue one pager part ahead of ordinary captures. Pager parts are never
+    /// coalesced or replaced by a newer capture.
+    pub(crate) fn queue_pager_chunk(&mut self, buffer: ClipboardBuffer) {
+        debug_assert!(self.pager_pending.is_none());
+        self.pager_pending = Some(buffer);
+    }
+
+    pub(crate) fn has_pager_pending(&self) -> bool {
+        self.pager_pending.is_some()
+    }
+
+    pub(crate) fn in_flight_is_pager(&self) -> bool {
+        self.in_flight_is_pager
+    }
+
     pub(crate) fn block_chunked_retry(&mut self) {
         self.chunked_retry_blocked = true;
     }
@@ -54,9 +71,14 @@ impl ClipboardDispatch {
             return None;
         }
 
-        let buffer = self.pending.take()?;
+        let (buffer, is_pager) = if let Some(buffer) = self.pager_pending.take() {
+            (buffer, true)
+        } else {
+            (self.pending.take()?, false)
+        };
         let bytes = buffer.as_bytes().to_vec();
         self.in_flight = Some(buffer);
+        self.in_flight_is_pager = is_pager;
         Some(bytes)
     }
 
@@ -69,6 +91,7 @@ impl ClipboardDispatch {
     ) -> Result<(), String> {
         match result {
             Ok(ClipboardResult::Write) => {
+                self.in_flight_is_pager = false;
                 self.in_flight.take().ok_or_else(|| {
                     "clipboard write completed without an in-flight capture".to_string()
                 })?;
@@ -76,10 +99,12 @@ impl ClipboardDispatch {
             }
             Ok(ClipboardResult::Read(_)) => {
                 self.in_flight = None;
+                self.in_flight_is_pager = false;
                 Err("unexpected clipboard read result in capture dispatch".into())
             }
             Err(error) => {
                 self.in_flight = None;
+                self.in_flight_is_pager = false;
                 Err(error)
             }
         }
@@ -96,14 +121,22 @@ impl ClipboardDispatch {
     /// independent and remains eligible for publication.
     pub(crate) fn disconnected(&mut self) {
         self.in_flight = None;
+        self.in_flight_is_pager = false;
+        // A pager's current part may have reached the compositor before the
+        // connection was lost. Never replay that uncertain publication.
+        self.pager_pending = None;
     }
 
     fn restore_in_flight(&mut self) {
-        if let Some(buffer) = self.in_flight.take()
+        let buffer = self.in_flight.take();
+        if self.in_flight_is_pager {
+            self.pager_pending = buffer;
+        } else if let Some(buffer) = buffer
             && self.pending.is_none()
         {
             self.pending = Some(buffer);
         }
+        self.in_flight_is_pager = false;
     }
 
     #[cfg(test)]
