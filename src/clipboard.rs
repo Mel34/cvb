@@ -728,6 +728,7 @@ impl ChunkPager {
     }
 }
 
+#[cfg(test)]
 fn copy_chunk_sequence_with<C, R>(chunks: &[String], copy: C, read_key: R) -> Result<(), String>
 where
     C: FnMut(&ClipboardBuffer) -> Result<(), String>,
