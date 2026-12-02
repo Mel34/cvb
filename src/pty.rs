@@ -2717,6 +2717,7 @@ fn proxy(
                         action,
                         &mut chunk_pager,
                         &mut clipboard_dispatch,
+                        !capture.capturing,
                     )?;
                 } else {
                     let events = patch_input.feed(&focus_prefix, !capture.capturing, now);
