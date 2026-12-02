@@ -15,7 +15,7 @@ use nix::sys::termios::{self, SetArg, Termios};
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::{Pid, pipe, read, write};
 
-use crate::client::ipc::{ConnectionState, ReconnectBackoff, SessionClient};
+use crate::client::ipc::{ClipboardResult, ConnectionState, ReconnectBackoff, SessionClient};
 use crate::clipboard_dispatch::ClipboardDispatch;
 use crate::control::{ControlChannel, ControlMessage};
 use crate::keybind::{self, KeybindWatcher};
@@ -1948,6 +1948,10 @@ fn start_pending_clipboard_write(
     };
 
     let registered = client.state() == ConnectionState::Registered;
+    // A conditional recovery uses the same single-transfer IPC lane.
+    if client.has_clipboard_transfer() {
+        return Ok(false);
+    }
     if pager.is_none() && focused && registered {
         if let Some(buffer) = dispatch.take_chunked_pending() {
             match crate::clipboard::ChunkPager::new(
@@ -2239,6 +2243,7 @@ fn proxy(
     let mut transcript = Transcript::default();
     let mut capture = CaptureState::default();
     let mut clipboard_dispatch = ClipboardDispatch::default();
+    let mut restore_in_flight = false;
     let mut chunk_pager: Option<crate::clipboard::ChunkPager> = None;
     let mut commands = Vec::new();
     // Set by the SKIP marker: the finished command line consisted only of
@@ -2310,6 +2315,24 @@ fn proxy(
                     &mut master_retry_at,
                     &error,
                 );
+            }
+
+            if master_client.is_none() {
+                restore_in_flight = false;
+            }
+            // A suppressed paste requests recovery without blocking PTY input.
+            // The owner, not the proxy, decides whether the selection is still
+            // CVB's acknowledged report and safe to restore.
+            if let Some(client) = master_client.as_mut()
+                && client.state() == ConnectionState::Registered
+                && !client.has_clipboard_transfer()
+                && !restore_in_flight
+                && let Some(digest) = crate::clipboard::take_restore_request()
+            {
+                match client.start_clipboard_restore(digest) {
+                    Ok(()) => restore_in_flight = true,
+                    Err(error) => debug_log("clipboard_restore_enqueue_failed", &error),
+                }
             }
 
             let focused = focus.as_ref().is_none_or(|focus| focus.is_focused());
@@ -2465,6 +2488,16 @@ fn proxy(
                         if let Err(error) = client.on_readable(Instant::now()) {
                             failure = Some(error);
                         } else if let Some(result) = client.take_clipboard_result() {
+                            if restore_in_flight {
+                                restore_in_flight = false;
+                                match result {
+                                    Ok(ClipboardResult::Restore) => {
+                                        debug_log("clipboard_report_recovered", "conditional recovery completed");
+                                    }
+                                    Ok(_) => debug_log("clipboard_restore_unexpected", "unexpected clipboard response"),
+                                    Err(error) => debug_log("clipboard_restore_failed", &error),
+                                }
+                            } else {
                             let pager_write = clipboard_dispatch.in_flight_is_pager();
                             let ordered_write = clipboard_dispatch.in_flight_is_ordered();
                             match clipboard_dispatch.complete(result) {
@@ -2513,6 +2546,7 @@ fn proxy(
                                         )?;
                                     }
                                 }
+                            }
                             }
                         }
                     }
@@ -2742,19 +2776,7 @@ fn proxy(
                     if !incoming.is_empty() {
                         let (guarded, suppressed) = report_paste.feed(&incoming, Instant::now());
                         if suppressed {
-                            if idle {
-                                show_note(
-                                    "CVB: Own report detected. Restoring previous command block.",
-                                    master,
-                                    &stdout,
-                                    &mut screen_terminal,
-                                )?;
-                            } else {
-                                debug_log(
-                                    "clipboard_report_suppressed",
-                                    "foreground application active",
-                                );
-                            }
+                            debug_log("clipboard_report_suppressed", "service recovery requested");
                         }
                         if !guarded.is_empty() {
                             let events = patch_input.feed(&guarded, idle, Instant::now());
@@ -2818,19 +2840,7 @@ fn proxy(
                 (Vec::new(), false)
             };
             if suppressed {
-                if !capture.capturing {
-                    show_note(
-                        "CVB: Own report detected. Restoring previous command block.",
-                        master,
-                        &stdout,
-                        &mut screen_terminal,
-                    )?;
-                } else {
-                    debug_log(
-                        "clipboard_report_suppressed",
-                        "foreground application active",
-                    );
-                }
+                debug_log("clipboard_report_suppressed", "service recovery requested");
             }
             if !guard_due.is_empty() {
                 let events = patch_input.feed(&guard_due, !capture.capturing, now);
