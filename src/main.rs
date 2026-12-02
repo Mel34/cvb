@@ -8,7 +8,6 @@ mod cli;
 mod client;
 pub(crate) mod clipboard;
 mod clipboard_dispatch;
-mod clipboard_pager;
 // Shared transfer primitives are integrated into the client and service in Phase 2.
 #[allow(dead_code)]
 pub(crate) mod clipboard_ipc;
