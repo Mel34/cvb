@@ -159,7 +159,8 @@ fn looks_like_patch_prefix(body: &[u8]) -> bool {
     body.windows(b"*** Begin Patch".len())
         .any(|window| window == b"*** Begin Patch")
         || body.starts_with(b"diff --git ")
-        || (body.starts_with(b"--- ") && body.windows(b"+++ ".len()).any(|window| window == b"+++ "))
+        || (body.starts_with(b"--- ")
+            && body.windows(b"+++ ".len()).any(|window| window == b"+++ "))
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
