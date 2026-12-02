@@ -2499,7 +2499,12 @@ fn proxy(
                 let pager_was_active = chunk_pager.is_some();
                 clipboard_dispatch.disconnected();
                 if pager_was_active {
-                    abort_chunk_pager_uncertain(master, &mut chunk_pager, &mut clipboard_dispatch)?;
+                    abort_chunk_pager_uncertain(
+                        master,
+                        &mut chunk_pager,
+                        &mut clipboard_dispatch,
+                        !capture.capturing,
+                    )?;
                 }
                 schedule_master_reconnect(
                     &mut master_client,
@@ -2643,6 +2648,7 @@ fn proxy(
                         action,
                         &mut chunk_pager,
                         &mut clipboard_dispatch,
+                        !capture.capturing,
                     )?;
                 } else {
                     // A patch waiting for review, or a picker, sees the input first.
@@ -2789,6 +2795,7 @@ fn proxy(
                     action,
                     &mut chunk_pager,
                     &mut clipboard_dispatch,
+                    !capture.capturing,
                 )?;
             }
 
