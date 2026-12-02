@@ -1470,6 +1470,33 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_restore_is_authenticated_and_nonblocking() {
+        let (mut client, mut peer) = registered_client_pair();
+        let digest = clipboard_ipc::report_digest(b"test report\n");
+        client.start_clipboard_restore(digest).unwrap();
+        assert!(client.has_clipboard_transfer());
+        client.on_writable(Instant::now()).unwrap();
+
+        let request = read_request(&mut peer);
+        assert_eq!(request.operation, clipboard_ipc::CLIPBOARD_RESTORE);
+        assert_eq!(&request.payload[..TOKEN_SIZE], &[0x5a; TOKEN_SIZE]);
+        assert_eq!(&request.payload[TOKEN_SIZE..], &digest);
+
+        peer.write_all(
+            &encode_frame(
+                clipboard_ipc::CLIPBOARD_RESTORE | RESPONSE_BIT,
+                request.request_id,
+                &clipboard_ipc::STATUS_OK.to_be_bytes(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        client.on_readable(Instant::now()).unwrap();
+        assert_eq!(client.take_clipboard_result(), Some(Ok(ClipboardResult::Restore)));
+        assert!(!client.has_clipboard_transfer());
+    }
+
+    #[test]
     fn clipboard_read_reassembles_multiple_response_frames() {
         let (mut client, mut peer) = registered_client_pair();
         client.start_clipboard_read().unwrap();
