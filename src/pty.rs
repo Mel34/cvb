@@ -2238,7 +2238,8 @@ fn proxy(
     // Set by the SKIP marker: the finished command line consisted only of
     // commands from the skip list. Consumed by the next END marker.
     let mut skip_requested = false;
-    // Set while `cvb repaste` runs: its capture is replaced by the last copy.
+    // Both the shell command marker and matching control request are required
+    // before replacing the command's own capture with the last copy.
     let mut repaste_command_pending = false;
     let mut repaste_request_confirmed = false;
     let mut command_block: Option<CommandBlockCapture> = None;
@@ -2565,19 +2566,14 @@ fn proxy(
             // The cvb repaste child waits for this response before exiting.
             // Service the control socket before PTY output so the request is
             // acknowledged before Bash can emit the command's END marker. The
-            // ordered COMMAND marker independently identifies the repaste.
+            // ordered COMMAND marker supplies the matching shell-side identity.
             if control_events.intersects(
                 nix::poll::PollFlags::POLLIN
                     | nix::poll::PollFlags::POLLHUP
                     | nix::poll::PollFlags::POLLERR,
             ) {
                 for message in control.receive()? {
-                    handle_control_message(
-                        message,
-                        control,
-                        &mut transcript,
-                        &mut repaste_request_confirmed,
-                    )?;
+                    handle_control_message(message, control, &mut transcript, &mut repaste_request_confirmed)?;
                 }
 
                 if control_events.contains(nix::poll::PollFlags::POLLERR) {
@@ -3495,26 +3491,17 @@ mod tests {
     fn repaste_requires_both_command_marker_and_control_request() {
         let mut command_pending = true;
         let mut request_confirmed = false;
-        assert!(!take_repaste_request(
-            &mut command_pending,
-            &mut request_confirmed
-        ));
+        assert!(!take_repaste_request(&mut command_pending, &mut request_confirmed));
         assert!(!command_pending);
         assert!(!request_confirmed);
 
         command_pending = false;
         request_confirmed = true;
-        assert!(!take_repaste_request(
-            &mut command_pending,
-            &mut request_confirmed
-        ));
+        assert!(!take_repaste_request(&mut command_pending, &mut request_confirmed));
 
         command_pending = true;
         request_confirmed = true;
-        assert!(take_repaste_request(
-            &mut command_pending,
-            &mut request_confirmed
-        ));
+        assert!(take_repaste_request(&mut command_pending, &mut request_confirmed));
         assert!(!command_pending);
         assert!(!request_confirmed);
     }
