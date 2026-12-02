@@ -2724,6 +2724,15 @@ fn proxy(
                 )?;
             }
 
+            if let Some(pager) = chunk_pager.as_mut() {
+                let action = pager.expire_input(now);
+                handle_chunk_pager_action(
+                    action,
+                    &mut chunk_pager,
+                    &mut clipboard_dispatch,
+                )?;
+            }
+
             if master_events.intersects(
                 nix::poll::PollFlags::POLLIN
                     | nix::poll::PollFlags::POLLHUP
