@@ -2486,7 +2486,7 @@ fn proxy(
                 let pager_was_active = chunk_pager.is_some();
                 clipboard_dispatch.disconnected();
                 if pager_was_active {
-                    abort_chunk_pager_uncertain(&mut chunk_pager, &mut clipboard_dispatch)?;
+                    abort_chunk_pager_uncertain(master, &mut chunk_pager, &mut clipboard_dispatch)?;
                 }
                 schedule_master_reconnect(
                     &mut master_client,
@@ -2685,6 +2685,7 @@ fn proxy(
                 if let Some(pager) = chunk_pager.as_mut() {
                     let action = pager.feed_input(&focus_prefix, now);
                     handle_chunk_pager_action(
+                        master,
                         action,
                         &mut chunk_pager,
                         &mut clipboard_dispatch,
