@@ -2647,24 +2647,37 @@ fn proxy(
             let focus_prefix =
                 expired_focus_prefix.unwrap_or_else(|| focus_reports.flush_if_due(now));
             if !focus_prefix.is_empty() {
-                let events = patch_input.feed(&focus_prefix, !capture.capturing, now);
-                dispatch_paste_events(
-                    events,
-                    master,
-                    child,
-                    &stdout,
-                    &mut screen_terminal,
-                    &mut patch_state,
-                    &mut command_block,
-                    &mut clipboard_dispatch,
-                )?;
+                if let Some(pager) = chunk_pager.as_mut() {
+                    let action = pager.feed_input(&focus_prefix, now);
+                    handle_chunk_pager_action(
+                        action,
+                        &mut chunk_pager,
+                        &mut clipboard_dispatch,
+                    )?;
+                } else {
+                    let events = patch_input.feed(&focus_prefix, !capture.capturing, now);
+                    dispatch_paste_events(
+                        events,
+                        master,
+                        child,
+                        &stdout,
+                        &mut screen_terminal,
+                        &mut patch_state,
+                        &mut command_block,
+                        &mut clipboard_dispatch,
+                    )?;
+                }
             }
 
             // Consume bytes reported readable by poll() before expiring a paste.
             // The closing marker may already be queued when the paste deadline
             // passes; feeding it first lets the recognizer complete the block.
             let now = Instant::now();
-            let (guard_due, suppressed) = report_paste.flush_if_due(now);
+            let (guard_due, suppressed) = if chunk_pager.is_none() {
+                report_paste.flush_if_due(now)
+            } else {
+                (Vec::new(), false)
+            };
             if suppressed {
                 if !capture.capturing {
                     show_note(
@@ -2693,7 +2706,11 @@ fn proxy(
                     &mut clipboard_dispatch,
                 )?;
             }
-            let paste_due = patch_input.flush_if_due(now);
+            let paste_due = if chunk_pager.is_none() {
+                patch_input.flush_if_due(now)
+            } else {
+                Vec::new()
+            };
             if !paste_due.is_empty() {
                 dispatch_paste_events(
                     paste_due,
