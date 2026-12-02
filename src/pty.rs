@@ -1266,7 +1266,7 @@ fn capture_terminal_output(capture: &mut CaptureState, transcript: &mut Transcri
         capture.push(output);
     }
 }
-pub fn run(rcfile: &Path, service_client: Option<SessionClient>) -> Result<i32, String> {
+pub(crate) fn run(rcfile: &Path, service_client: Option<SessionClient>) -> Result<i32, String> {
     let stdin = io::stdin();
 
     let original_termios = termios::tcgetattr(stdin.as_fd())
