@@ -3219,7 +3219,6 @@ fn proxy(
                     show_chunk_pager_status(&pager.status_line())?;
                 }
             }
-
         }
         Ok(())
     })();
@@ -3496,17 +3495,26 @@ mod tests {
     fn repaste_requires_both_command_marker_and_control_request() {
         let mut command_pending = true;
         let mut request_confirmed = false;
-        assert!(!take_repaste_request(&mut command_pending, &mut request_confirmed));
+        assert!(!take_repaste_request(
+            &mut command_pending,
+            &mut request_confirmed
+        ));
         assert!(!command_pending);
         assert!(!request_confirmed);
 
         command_pending = false;
         request_confirmed = true;
-        assert!(!take_repaste_request(&mut command_pending, &mut request_confirmed));
+        assert!(!take_repaste_request(
+            &mut command_pending,
+            &mut request_confirmed
+        ));
 
         command_pending = true;
         request_confirmed = true;
-        assert!(take_repaste_request(&mut command_pending, &mut request_confirmed));
+        assert!(take_repaste_request(
+            &mut command_pending,
+            &mut request_confirmed
+        ));
         assert!(!command_pending);
         assert!(!request_confirmed);
     }
