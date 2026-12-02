@@ -7,7 +7,9 @@ import os
 import pty
 import select
 import signal
+import socket
 import struct
+import threading
 import subprocess
 import sys
 import tempfile
@@ -104,6 +106,145 @@ def read_until_end_marker(timeout=10):
 
 def clipboard_files(directory):
     return sorted(directory.glob("capture-*.bin"))
+
+
+def publish_clipboard(directory, contents):
+    files = clipboard_files(directory)
+    path = directory / f"capture-{len(files) + 1:03}.bin"
+    path.write_bytes(contents)
+    return path
+
+
+def read_exact(stream, length):
+    contents = bytearray()
+    while len(contents) < length:
+        chunk = stream.recv(length - len(contents))
+        if not chunk:
+            raise EOFError("clipboard client disconnected")
+        contents.extend(chunk)
+    return bytes(contents)
+
+
+def read_ipc_frame(stream):
+    header = read_exact(stream, 20)
+    magic, version, operation, request_id, length = struct.unpack(">4sHHQI", header)
+    if magic != b"CVBI" or version != 1 or length > 64 * 1024:
+        raise ValueError("invalid CVB IPC frame")
+    return operation, request_id, read_exact(stream, length)
+
+
+def send_ipc_frame(stream, operation, request_id, payload):
+    header = struct.pack(">4sHHQI", b"CVBI", 1, operation, request_id, len(payload))
+    stream.sendall(header + payload)
+
+
+class FakeClipboardService:
+    """Small authenticated IPC peer for PTY tests; no Wayland or wl-clipboard."""
+
+    def __init__(self, runtime, clipboard_dir):
+        self.path = runtime / "cvb" / "service" / "cvb.sock"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.clipboard_dir = clipboard_dir
+        self.lock = threading.Lock()
+        self.next_session = 1
+        self.stopping = threading.Event()
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(str(self.path))
+        self.listener.listen()
+        self.listener.settimeout(0.2)
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        while not self.stopping.is_set():
+            try:
+                stream, _ = self.listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle, args=(stream,), daemon=True).start()
+
+    def _publish(self, contents):
+        with self.lock:
+            return publish_clipboard(self.clipboard_dir, contents)
+
+    def _read_current(self):
+        with self.lock:
+            files = clipboard_files(self.clipboard_dir)
+            return files[-1].read_bytes() if files else None
+
+    def _handle(self, stream):
+        token = os.urandom(32)
+        try:
+            with stream:
+                operation, request_id, payload = read_ipc_frame(stream)
+                if operation != 1 or payload:
+                    return
+                with self.lock:
+                    session_id = self.next_session
+                    self.next_session += 1
+                registration = struct.pack(">HHQ", 0, 1, session_id) + token
+                send_ipc_frame(stream, 0x8001, request_id, registration)
+
+                while not self.stopping.is_set():
+                    operation, request_id, payload = read_ipc_frame(stream)
+                    if operation == 4:
+                        if payload != token:
+                            send_ipc_frame(stream, 0x8004, request_id, struct.pack(">HI", 3, 0))
+                            continue
+                        contents = self._read_current()
+                        length = 0xFFFFFFFF if contents is None else len(contents)
+                        send_ipc_frame(stream, 0x8004, request_id, struct.pack(">HI", 0, length))
+                        if contents is not None:
+                            for index, offset in enumerate(range(0, len(contents), 60 * 1024)):
+                                chunk = struct.pack(">I", index) + contents[offset:offset + 60 * 1024]
+                                send_ipc_frame(stream, 0x8004, request_id, chunk)
+                    elif operation == 5:
+                        if len(payload) != 36 or payload[:32] != token:
+                            send_ipc_frame(stream, 0x8005, request_id, struct.pack(">H", 3))
+                            continue
+                        declared = struct.unpack(">I", payload[32:])[0]
+                        if declared > 16 * 1024 * 1024:
+                            send_ipc_frame(stream, 0x8005, request_id, struct.pack(">H", 7))
+                            continue
+                        contents = bytearray()
+                        expected_index = 0
+                        while len(contents) < declared:
+                            chunk_operation, chunk_request, chunk_payload = read_ipc_frame(stream)
+                            if (
+                                chunk_operation != 6
+                                or chunk_request != request_id
+                                or len(chunk_payload) <= 4
+                                or struct.unpack(">I", chunk_payload[:4])[0] != expected_index
+                            ):
+                                raise ValueError("invalid clipboard write chunk")
+                            contents.extend(chunk_payload[4:])
+                            expected_index += 1
+                            if len(contents) > declared:
+                                raise ValueError("clipboard write exceeded declared length")
+                        if len(contents) != declared:
+                            raise ValueError("clipboard write length mismatch")
+                        self._publish(bytes(contents))
+                        send_ipc_frame(stream, 0x8005, request_id, struct.pack(">H", 0))
+                    elif operation == 2:
+                        send_ipc_frame(stream, 0x8002, request_id, struct.pack(">H", 0))
+                        return
+                    elif operation == 3:
+                        send_ipc_frame(stream, 0x8003, request_id, struct.pack(">H", 0))
+                    else:
+                        send_ipc_frame(stream, operation | 0x8000, request_id, struct.pack(">H", 4))
+        except (EOFError, OSError, ValueError):
+            return
+
+    def stop(self):
+        self.stopping.set()
+        self.listener.close()
+        self.thread.join(timeout=2)
+        try:
+            self.path.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def resize_terminal(rows, cols):
@@ -243,37 +384,6 @@ def main():
         for path in (init_file, history_file, parent_history_file):
             path.write_text("")
 
-        fake_copy = fake_bin / "wl-copy"
-        fake_copy.write_text(
-            f"""#!{sys.executable}
-import os
-import sys
-from pathlib import Path
-
-directory = Path(os.environ["CVB_TEST_CLIPBOARD_DIR"])
-files = sorted(directory.glob("capture-*.bin"))
-number = len(files) + 1
-(directory / f"capture-{{number:03}}.bin").write_bytes(
-    sys.stdin.buffer.read()
-)
-"""
-        )
-        fake_copy.chmod(0o755)
-
-        fake_paste = fake_bin / "wl-paste"
-        fake_paste.write_text(
-            f"""#!{sys.executable}
-import sys
-from pathlib import Path
-
-files = sorted(Path(os.environ["CVB_TEST_CLIPBOARD_DIR"]).glob("capture-*.bin"))
-if not files:
-    raise SystemExit(1)
-sys.stdout.buffer.write(files[-1].read_bytes())
-""".replace("import sys", "import os\nimport sys")
-        )
-        fake_paste.chmod(0o755)
-
         # The session shell has no `cvb` of its own: the real function comes
         # from data/cvb.bash in the user's parent shell, which this harness
         # does not source. A shim on PATH stands in for the installed binary.
@@ -295,11 +405,12 @@ sys.stdout.buffer.write(files[-1].read_bytes())
                 control_source.read_bytes()
             ).hexdigest(),
             "CVB_CONTROL_BASH_SOURCE": str(ROOT / "data" / "cvb-control.bash"),
-            "CVB_TEST_CLIPBOARD_DIR": str(clipboard_dir),
             "TERM": "xterm",
             "HISTFILE": str(home / ".bash_history"),
             "PATH": str(fake_bin) + os.pathsep + env.get("PATH", ""),
         })
+
+        service = FakeClipboardService(runtime, clipboard_dir)
 
         pid, master_fd = pty.fork()
         if pid == 0:
@@ -378,7 +489,7 @@ sys.stdout.buffer.write(files[-1].read_bytes())
             os.write(master, b"printf 'DEFERRED_REPORT_MARKER\\n'\n")
             read_until_end_marker()
             displaced = b"printf 'RECOVERED_COMMAND_OK\\n'\n"
-            subprocess.run([str(fake_copy)], input=displaced, env=env, check=True)
+            publish_clipboard(clipboard_dir, displaced)
             report_before = len(clipboard_files(clipboard_dir))
             os.write(master, b"\x1b[I")
             report_payloads = wait_for_payload(clipboard_dir, report_before + 1)
@@ -1367,6 +1478,7 @@ fi""",
                     pass
             if master is not None:
                 os.close(master)
+            service.stop()
 
     print(f"\n{passed} passed, {failed} failed", flush=True)
     return 1 if failed else 0
