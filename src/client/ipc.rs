@@ -44,9 +44,14 @@ struct Frame {
 pub(crate) enum ClipboardResult {
     Read(Option<Vec<u8>>),
     Write,
+    Restore,
 }
 
 enum ClipboardTransfer {
+    Restore {
+        request_id: u64,
+        deadline: Instant,
+    },
     Read {
         request_id: u64,
         deadline: Instant,
@@ -450,13 +455,35 @@ impl SessionClient {
         Ok(())
     }
 
+    /// Request a conditional, service-owned recovery. This operation never
+    /// blocks the PTY and cannot race with another clipboard transfer.
+    pub(crate) fn start_clipboard_restore(&mut self, digest: [u8; 32]) -> Result<(), String> {
+        self.ensure_transfer_available()?;
+        let request_id = next_request_id()?;
+        let token = self
+            .token
+            .ok_or_else(|| "CVB master IPC session has no authentication token".to_string())?;
+        let mut payload = Vec::with_capacity(TOKEN_SIZE + digest.len());
+        payload.extend_from_slice(&token);
+        payload.extend_from_slice(&digest);
+        self.write_buffer = encode_frame(clipboard_ipc::CLIPBOARD_RESTORE, request_id, &payload)?;
+        self.write_offset = 0;
+        self.transfer = Some(ClipboardTransfer::Restore {
+            request_id,
+            deadline: Instant::now() + Duration::from_secs(clipboard_ipc::TRANSFER_TIMEOUT_SECS),
+        });
+        Ok(())
+    }
+
     /// Read the current text offer using the same authenticated service IPC
     /// protocol as the nonblocking proxy path.
     pub(crate) fn read_text_blocking(&mut self) -> Result<Option<Vec<u8>>, String> {
         self.start_clipboard_read()?;
         match self.wait_for_clipboard_result()? {
             ClipboardResult::Read(bytes) => Ok(bytes),
-            ClipboardResult::Write => Err("unexpected clipboard write result during read".into()),
+            ClipboardResult::Write | ClipboardResult::Restore => {
+                Err("unexpected clipboard result during read".into())
+            },
         }
     }
 
@@ -465,7 +492,9 @@ impl SessionClient {
         self.start_clipboard_write(bytes)?;
         match self.wait_for_clipboard_result()? {
             ClipboardResult::Write => Ok(()),
-            ClipboardResult::Read(_) => Err("unexpected clipboard read result during write".into()),
+            ClipboardResult::Read(_) | ClipboardResult::Restore => {
+                Err("unexpected clipboard result during write".into())
+            },
         }
     }
 
@@ -562,6 +591,23 @@ impl SessionClient {
         })?;
 
         match transfer {
+            ClipboardTransfer::Restore { request_id, .. } => {
+                if frame.operation != clipboard_ipc::CLIPBOARD_RESTORE | RESPONSE_BIT {
+                    return Err("CVB clipboard restore response operation mismatch".into());
+                }
+                if frame.request_id != request_id {
+                    return Err("CVB clipboard restore response request ID mismatch".into());
+                }
+                if frame.payload.len() != 2 {
+                    return Err("CVB clipboard restore response is malformed".into());
+                }
+                let status = u16::from_be_bytes([frame.payload[0], frame.payload[1]]);
+                self.clipboard_result = Some(if status == clipboard_ipc::STATUS_OK {
+                    Ok(ClipboardResult::Restore)
+                } else {
+                    Err(clipboard_status_error(status))
+                });
+            }
             ClipboardTransfer::Read {
                 request_id,
                 deadline,
@@ -668,7 +714,8 @@ impl SessionClient {
     pub(crate) fn deadline(&self) -> Instant {
         match self.transfer.as_ref() {
             Some(ClipboardTransfer::Read { deadline, .. })
-            | Some(ClipboardTransfer::Write { deadline, .. }) => *deadline,
+            | Some(ClipboardTransfer::Write { deadline, .. })
+            | Some(ClipboardTransfer::Restore { deadline, .. }) => *deadline,
             None => self.deadline,
         }
     }
@@ -691,7 +738,8 @@ impl SessionClient {
             .as_ref()
             .is_some_and(|transfer| match transfer {
                 ClipboardTransfer::Read { deadline, .. }
-                | ClipboardTransfer::Write { deadline, .. } => now >= *deadline,
+                | ClipboardTransfer::Write { deadline, .. }
+                | ClipboardTransfer::Restore { deadline, .. } => now >= *deadline,
             })
         {
             return Err("CVB clipboard transfer timed out".into());
