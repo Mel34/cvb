@@ -1967,7 +1967,7 @@ fn handle_chunk_pager_action(
 }
 
 fn show_chunk_pager_status(status: &str) -> Result<(), String> {
-    eprint!("\\r\\x1b[2K{status}");
+    eprint!("\r\x1b[2K{status}");
     std::io::stderr()
         .flush()
         .map_err(|error| format!("CVB: unable to update chunk status: {error}"))
