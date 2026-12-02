@@ -10,6 +10,10 @@ impl super::ipc::ClipboardOperations for crate::wayland_clipboard::Supervisor {
     fn write_text(&self, bytes: Vec<u8>) -> Result<(), String> {
         crate::wayland_clipboard::Supervisor::write_text(self, bytes)
     }
+
+    fn restore_displaced(&self, digest: [u8; 32]) -> Result<(), String> {
+        crate::wayland_clipboard::Supervisor::restore_displaced(self, digest)
+    }
 }
 
 pub(super) fn run() -> Result<(), String> {
