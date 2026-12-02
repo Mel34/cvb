@@ -1,7 +1,7 @@
 # CVB 0.9.0 Integration Plan
 
 Status: Phase 1 complete; Phase 2 in progress
-Base: `feat/session-registry` (includes the native Wayland clipboard prototype and completed Phase 3 session-registry hardening)
+Base: `fix/cvb-repaste-preserves-clipboard` (integrated native service IPC, asynchronous PTY pager and repaste correlation)
 Target: CVB 0.9.0
 
 ## Release boundary
@@ -18,7 +18,7 @@ The 0.3 design work is historical and is not a release prerequisite.
 - `feat/native-wayland-clipboard` at `99313c5` is an ancestor of `feat/session-registry`; no cherry-pick is needed.
 - `src/wayland_clipboard/` contains the native EXT/WLR data-control implementation and a threaded clipboard owner, currently exposed through the standalone `clipboard_probe`.
 - `cvb-service` currently runs only the authenticated session registry. `src/master/mod.rs` does not instantiate the Wayland clipboard owner or route clipboard requests.
-- `src/clipboard.rs` still invokes `wl-paste` for snapshots and `wl-copy` for publication. Its displaced-offer recovery state is process-local.
+- At the integrated repaste base, startup context initialization, explicit file bridging and shutdown-time incomplete-report publication still reached synchronous `wl-copy`/`wl-paste` helpers. This branch migrates those one-shot paths onto authenticated `SessionClient` IPC; process-local displaced-offer recovery remains transitional until Phase 3.
 - The master IPC protocol currently supports REGISTER, UNREGISTER and PING, with a 64 KiB frame limit. Clipboard transfer sizing and concurrency must be designed explicitly; simply raising the frame limit without bounded admission would create an avoidable memory-amplification risk.
 - The native clipboard `Service::start` currently expects a Wayland connection at startup and reports startup failure if it cannot connect. The production service must instead start and serve session IPC without Wayland, then establish/re-establish the optional clipboard subsystem as a compositor becomes available.
 - The existing proxy already has a nonblocking, readiness-driven master IPC client. Clipboard requests must not turn the terminal proxy's poll loop into a blocking request/response path.
@@ -59,7 +59,7 @@ Packaging audit:
 - The Arch recipe is maintained locally at `~/Projects/cvb/PKGBUILD`, not in the repository.
 - It currently builds both `cvb` and `cvb-service`.
 - It declares `depends=('bash' 'wl-clipboard')`.
-- Keeping `wl-clipboard` is correct for now: `src/clipboard.rs` still launches `wl-paste` in `snapshot_clipboard_with` and `wl-copy` in `write_clipboard`. The native service supervisor is integrated, but production CLI clipboard read/write/recovery is not yet routed through it.
+- The dependency is now obsolete in production code after the CLI-path migration in this branch. Remove `wl-clipboard` from the local recipe after the code and PTY test harness pass; the recipe itself is maintained outside this repository.
 
 Phase 1 closure:
 
@@ -67,7 +67,7 @@ Phase 1 closure:
 - Full formatting, test, release-build and diff validation passed on the user's Arch build.
 - Live tests confirmed operation both without a Wayland compositor and with the active compositor. The service remained ready without Wayland, connected with `protocol=auto` when Wayland was available, and removed its IPC socket on clean shutdown.
 - A live compositor restart was not separately exercised; deterministic supervisor recovery coverage is the accepted Phase 1 lifecycle test.
-- The local Arch package correctly retains `wl-clipboard` for now because legacy CLI clipboard operations still invoke `wl-copy`/`wl-paste`. Migrating those operations to authenticated service IPC is explicitly deferred to Phases 2–3.
+- The 0.8.5 local Arch package still declares `wl-clipboard`; update that external PKGBUILD to remove the dependency once this branch passes validation. The production source no longer needs either executable.
 
 ## Target architecture
 
@@ -126,8 +126,9 @@ Server-side batches 1–2 are implemented and validated. Client transport batch 
 - The asynchronous bridge is an initial integration batch, not Phase 2 closure. Normal command captures, repaste dispatch, screen-hotkey captures, patch reports and patch-picker review bundles now enter the same focused, authenticated, nonblocking `ClipboardDispatch` path.
 - Replaced the interactive oversized-capture pager's blocking clipboard/key loop with a proxy-poll-loop state machine. It publishes one chunk at a time through authenticated native IPC and accepts navigation only after the service acknowledges that part. Space, Left/Right, `q`, Ctrl+C, progress display and the original final-part semantics are preserved. Escape/CSI/SS3 input is decoded incrementally with a poll deadline. Stdin polling is paused while a chunk is being published, and the pager reads one key byte at a time, leaving subsequent keystrokes in the terminal queue for the normal shell input pipeline after exit. The PTY continues servicing shell output, signals, focus reports, hotkeys and IPC while the pager is active. Temporary terminal mode is restored on completion, cancellation, publication failure, disconnect and proxy exit; the progress line is redrawn after PTY output and the shell prompt is redisplayed on exit when Bash is idle (no redraw sequence is sent to a foreground application).
 - Pager chunks have priority over ordinary pending captures without replacing them. A failed part retains the original capture only if no newer capture arrived; uncertain disconnects never replay a possibly published part. The original complete capture remains the session's repaste buffer.
-- Startup context initialization, the explicit file-bridge command and shutdown-time incomplete command-block publication still use legacy synchronous clipboard helpers. These paths remain to be migrated or deliberately retained as standalone fallbacks; the production `wl-copy`/`wl-paste` dependency remains until the migration and shared recovery flow are complete.
-- The asynchronous bridge and pager commits are pushed; local formatting, test and release-build validation is pending. Do not treat Phase 2 as release-ready until the remaining paths are resolved and tested.
+- Migrated startup context initialization, `cvb FILE` bridging and shutdown-time incomplete command-block publication to a short-lived authenticated `SessionClient` using the service's native read/write IPC. The one-shot helper reuses the same nonblocking transfer state machine and waits for publication acknowledgement; no production `wl-copy`/`wl-paste` subprocess remains. Startup's oversized manual pager still uses its synchronous key loop and should be moved into the proxy poll loop in a follow-up.
+- Added blocking wrappers only for one-shot operations outside the PTY proxy; the interactive proxy remains readiness-driven and nonblocking. Unit tests cover blocking registration plus authenticated native clipboard read/write. The PTY integration harness now uses a small authenticated fake IPC service instead of fake `wl-copy`/`wl-paste` executables.
+- This migration batch has not yet been validated locally. Run formatting, all tests, release builds, `scripts/test-pty-capture.py` and a live Arch/Wayland test before considering Phase 2 closed.
 
 
 - Added `src/clipboard_ipc.rs`, shared by the client and service binaries.
