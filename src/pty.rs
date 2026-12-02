@@ -1580,12 +1580,12 @@ fn dispatch_paste_events(
                         }
                         Err(report) => {
                             present_patch_report(
-                        &report,
-                        master,
-                        stdout,
-                        screen_terminal,
-                        clipboard_dispatch,
-                    )?;
+                                &report,
+                                master,
+                                stdout,
+                                screen_terminal,
+                                clipboard_dispatch,
+                            )?;
                         }
                     }
                 } else {
@@ -1627,13 +1627,7 @@ fn apply_and_present(
     clipboard_dispatch: &mut ClipboardDispatch,
 ) -> Result<(), String> {
     let (report, picker) = crate::patch::deliver::apply_offering_picker(text, child.as_raw());
-    present_patch_report(
-        &report,
-        master,
-        stdout,
-        screen_terminal,
-        clipboard_dispatch,
-    )?;
+    present_patch_report(&report, master, stdout, screen_terminal, clipboard_dispatch)?;
     if let Some(picker) = picker {
         debug_log(
             "patch_picker_open",
@@ -1816,13 +1810,7 @@ fn picker_step(
             // report is shown as it is. Files changed since the picker opened
             // are refused.
             let report = deliver::apply_for_shell(&text, child.as_raw(), &expected);
-            present_patch_report(
-                &report,
-                master,
-                stdout,
-                screen_terminal,
-                clipboard_dispatch,
-            )?;
+            present_patch_report(&report, master, stdout, screen_terminal, clipboard_dispatch)?;
             Ok(rest)
         }
         Step::Cancel { rest } => {
@@ -3015,7 +3003,9 @@ fn capture_screen(
         text
     };
 
-    Ok(crate::clipboard::ClipboardBuffer::new(processed.into_bytes()))
+    Ok(crate::clipboard::ClipboardBuffer::new(
+        processed.into_bytes(),
+    ))
 }
 
 fn screen_viewport_to_text(terminal: &mut vt100::Parser) -> String {
