@@ -1932,9 +1932,8 @@ fn start_pending_clipboard_write(
         if let Some(buffer) = dispatch.take_chunked_pending() {
             match crate::clipboard::ChunkPager::new(
                 buffer,
-                crate::clipboard::configured_copy_limit().min(
-                    crate::clipboard_ipc::MAX_TRANSFER_SIZE / 4 - 256,
-                ),
+                crate::clipboard::configured_copy_limit()
+                    .min(crate::clipboard_ipc::MAX_TRANSFER_SIZE / 4 - 256),
                 stdin_fd,
             ) {
                 Ok(new_pager) => {
@@ -1958,9 +1957,7 @@ fn start_pending_clipboard_write(
 
     // While the user is navigating a pager, ordinary captures wait in the
     // normal pending slot. They must not replace the currently published part.
-    if pager.as_ref().is_some_and(|pager| !pager.is_publishing())
-        && !dispatch.has_pager_pending()
-    {
+    if pager.as_ref().is_some_and(|pager| !pager.is_publishing()) && !dispatch.has_pager_pending() {
         return Ok(false);
     }
 
@@ -2285,11 +2282,7 @@ fn proxy(
             if let Some(error) = deadline_failure {
                 clipboard_dispatch.disconnected();
                 if chunk_pager.is_some() {
-                    abort_chunk_pager_uncertain(
-                        master,
-                        &mut chunk_pager,
-                        !capture.capturing,
-                    )?;
+                    abort_chunk_pager_uncertain(master, &mut chunk_pager, !capture.capturing)?;
                 }
                 schedule_master_reconnect(
                     &mut master_client,
@@ -2461,9 +2454,7 @@ fn proxy(
                                         "clipboard_dispatch_acknowledged",
                                         "native clipboard write completed",
                                     );
-                                    if pager_write
-                                        && let Some(pager) = chunk_pager.as_mut()
-                                    {
+                                    if pager_write && let Some(pager) = chunk_pager.as_mut() {
                                         let status = pager.mark_published();
                                         show_chunk_pager_status(&status)?;
                                         let action = pager.process_buffered(Instant::now());
@@ -3011,7 +3002,8 @@ fn proxy(
                                             sound,
                                         );
                                         let rendered = render_command_block_report(block);
-                                        let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
+                                        let buffer =
+                                            crate::clipboard::ClipboardBuffer::new(rendered);
                                         retain_or_dispatch_capture(
                                             buffer,
                                             focus.as_ref().is_none_or(|focus| focus.is_focused()),
@@ -3161,7 +3153,10 @@ fn proxy(
     // Always restore both if the proxy exits while a part is awaiting input.
     if chunk_pager.take().is_some() {
         let _ = crate::clipboard::clear_chunk_status();
-        debug_log("clipboard_chunk_pager_interrupted", "proxy event loop ended");
+        debug_log(
+            "clipboard_chunk_pager_interrupted",
+            "proxy event loop ended",
+        );
     }
 
     // Socket closure is authoritative for session revocation. Never delay
