@@ -1948,10 +1948,13 @@ fn finish_chunk_pager(
     master: &OwnedFd,
     pager: &mut Option<crate::clipboard::ChunkPager>,
     completed: bool,
+    shell_idle: bool,
 ) -> Result<(), String> {
     crate::clipboard::clear_chunk_status()?;
     pager.take();
-    write_to_master(master, crate::patch::deliver::REDRAW_SEQUENCE)?;
+    if shell_idle {
+        write_to_master(master, crate::patch::deliver::REDRAW_SEQUENCE)?;
+    }
     debug_log(
         if completed {
             "clipboard_chunk_pager_completed"
@@ -1968,6 +1971,7 @@ fn handle_chunk_pager_action(
     action: crate::clipboard::ChunkPagerAction,
     pager: &mut Option<crate::clipboard::ChunkPager>,
     dispatch: &mut ClipboardDispatch,
+    shell_idle: bool,
 ) -> Result<(), String> {
     match action {
         crate::clipboard::ChunkPagerAction::None => {}
@@ -1975,10 +1979,10 @@ fn handle_chunk_pager_action(
             dispatch.queue_pager_chunk(buffer);
         }
         crate::clipboard::ChunkPagerAction::Completed => {
-            finish_chunk_pager(master, pager, true)?;
+            finish_chunk_pager(master, pager, true, shell_idle)?;
         }
         crate::clipboard::ChunkPagerAction::Cancelled => {
-            finish_chunk_pager(master, pager, false)?;
+            finish_chunk_pager(master, pager, false, shell_idle)?;
         }
     }
     Ok(())
@@ -1996,9 +2000,12 @@ fn fail_chunk_pager(
     pager: &mut Option<crate::clipboard::ChunkPager>,
     dispatch: &mut ClipboardDispatch,
     error: &str,
+    shell_idle: bool,
 ) -> Result<(), String> {
     crate::clipboard::clear_chunk_status()?;
-    write_to_master(master, crate::patch::deliver::REDRAW_SEQUENCE)?;
+    if shell_idle {
+        write_to_master(master, crate::patch::deliver::REDRAW_SEQUENCE)?;
+    }
     if let Some(mut pager) = pager.take()
         && let Some(original) = pager.take_original()
     {
@@ -2012,11 +2019,14 @@ fn abort_chunk_pager_uncertain(
     master: &OwnedFd,
     pager: &mut Option<crate::clipboard::ChunkPager>,
     dispatch: &mut ClipboardDispatch,
+    shell_idle: bool,
 ) -> Result<(), String> {
     if let Some(mut pager) = pager.take() {
         pager.abort_uncertain();
         crate::clipboard::clear_chunk_status()?;
-        write_to_master(master, crate::patch::deliver::REDRAW_SEQUENCE)?;
+        if shell_idle {
+            write_to_master(master, crate::patch::deliver::REDRAW_SEQUENCE)?;
+        }
         debug_log(
             "clipboard_chunk_pager_aborted",
             "IPC disconnected; current chunk publication outcome is uncertain",
