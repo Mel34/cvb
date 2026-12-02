@@ -70,6 +70,9 @@ enum Authentication {
 pub(super) trait ClipboardOperations: Send + Sync {
     fn read_text(&self) -> Result<Option<Vec<u8>>, String>;
     fn write_text(&self, bytes: Vec<u8>) -> Result<(), String>;
+    fn restore_displaced(&self, _digest: [u8; 32]) -> Result<(), String> {
+        Err("clipboard recovery unsupported".into())
+    }
 }
 
 #[cfg(test)]
@@ -1429,6 +1432,28 @@ fn handle_client(
                         clipboard.as_ref(),
                         Arc::clone(&active_transfers),
                     )?;
+                }
+                operation if operation == clipboard_protocol::CLIPBOARD_RESTORE => {
+                    if frame.request_id == 0 {
+                        send_status(&mut stream, operation, frame.request_id, STATUS_BAD_REQUEST)?;
+                        continue;
+                    }
+                    if let Err(status) = authenticate_clipboard_request(
+                        &registry, connection_id, uid, pid, &frame.payload,
+                    ) {
+                        send_status(&mut stream, operation, frame.request_id, status)?;
+                        continue;
+                    }
+                    if frame.payload.len() != TOKEN_SIZE + 32 {
+                        send_status(&mut stream, operation, frame.request_id, STATUS_BAD_REQUEST)?;
+                        continue;
+                    }
+                    let digest: [u8; 32] = frame.payload[TOKEN_SIZE..].try_into().unwrap();
+                    let status = match clipboard.restore_displaced(digest) {
+                        Ok(()) => clipboard_protocol::STATUS_OK,
+                        Err(_) => clipboard_protocol::STATUS_UNAVAILABLE,
+                    };
+                    send_status(&mut stream, operation, frame.request_id, status)?;
                 }
                 operation if operation == clipboard_protocol::CLIPBOARD_WRITE_BEGIN => {
                     if frame.request_id == 0 {
