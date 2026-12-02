@@ -44,9 +44,16 @@ fn main() {
     match cli::parse() {
         cli::Command::Start => match shell::create_rcfile() {
             Ok(rcfile) => {
-                context::initialize();
+                let service_client = match client::ipc::SessionClient::connect_blocking() {
+                    Ok(client) => Some(client),
+                    Err(error) => {
+                        eprintln!("{error}");
+                        None
+                    }
+                };
+                let service_client = context::initialize(service_client);
 
-                let result = pty::run(&rcfile);
+                let result = pty::run(&rcfile, service_client);
                 let _ = std::fs::remove_file(&rcfile);
 
                 if let Err(error) = result {
