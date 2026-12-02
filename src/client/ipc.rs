@@ -1190,6 +1190,8 @@ mod tests {
         let (mut client, mut peer) = registered_client_pair();
         let expected_read = b"previous clipboard offer".to_vec();
         let expected_write = b"new clipboard publication".to_vec();
+        let server_read = expected_read.clone();
+        let server_write = expected_write.clone();
         let server = thread::spawn(move || {
             let read = read_request(&mut peer);
             assert_eq!(read.operation, clipboard_ipc::CLIPBOARD_READ);
@@ -1197,7 +1199,7 @@ mod tests {
 
             let metadata = ReadMetadata {
                 status: clipboard_ipc::STATUS_OK,
-                length: Some(expected_read.len()),
+                length: Some(server_read.len()),
             }
             .encode()
             .unwrap();
@@ -1213,7 +1215,7 @@ mod tests {
 
             let mut chunk = Vec::with_capacity(4 + expected_read.len());
             chunk.extend_from_slice(&0u32.to_be_bytes());
-            chunk.extend_from_slice(&expected_read);
+            chunk.extend_from_slice(&server_read);
             peer.write_all(
                 &encode_frame(
                     clipboard_ipc::CLIPBOARD_READ | RESPONSE_BIT,
@@ -1229,14 +1231,14 @@ mod tests {
             assert_eq!(&begin.payload[..TOKEN_SIZE], &[0x5a; TOKEN_SIZE]);
             assert_eq!(
                 u32::from_be_bytes(begin.payload[TOKEN_SIZE..].try_into().unwrap()) as usize,
-                expected_write.len()
+                server_write.len()
             );
 
             let write_chunk = read_request(&mut peer);
             assert_eq!(write_chunk.operation, clipboard_ipc::CLIPBOARD_WRITE_CHUNK);
             assert_eq!(write_chunk.request_id, begin.request_id);
             assert_eq!(&write_chunk.payload[..4], &0u32.to_be_bytes());
-            assert_eq!(&write_chunk.payload[4..], expected_write.as_slice());
+            assert_eq!(&write_chunk.payload[4..], server_write.as_slice());
 
             peer.write_all(
                 &encode_frame(
