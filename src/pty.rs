@@ -1081,7 +1081,7 @@ mod marker_scanner_tests {
 
         assert_eq!(
             scanner.process(
-                b"\\x1b]777;CVB;COMMAND;6376622072657061737465\\x07\\x1b]777;CVB;END;000\\x07"
+                b"\x1b]777;CVB;COMMAND;6376622072657061737465\x07\x1b]777;CVB;END;000\x07"
             ),
             vec![
                 MarkerEvent::Command("cvb repaste".to_string()),
@@ -2561,22 +2561,17 @@ fn proxy(
                 }
             }
 
-            // The shell's cvb repaste child sends its request and waits for
-            // this response before exiting. Bash emits the command END marker
-            // only after that exit. Service the control socket before reading
-            // PTY output so a simultaneously-ready END marker cannot be
-            // consumed before repaste_command_pending is set.
+            // The cvb repaste child waits for this response before exiting.
+            // Service the control socket before PTY output so the request is
+            // acknowledged before Bash can emit the command's END marker. The
+            // ordered COMMAND marker independently identifies the repaste.
             if control_events.intersects(
                 nix::poll::PollFlags::POLLIN
                     | nix::poll::PollFlags::POLLHUP
                     | nix::poll::PollFlags::POLLERR,
             ) {
                 for message in control.receive()? {
-                    handle_control_message(
-                        message,
-                        control,
-                        &mut transcript,
-                    )?;
+                    handle_control_message(message, control, &mut transcript)?;
                 }
 
                 if control_events.contains(nix::poll::PollFlags::POLLERR) {
