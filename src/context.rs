@@ -13,6 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::clipboard::{self, ClipboardBuffer};
+use crate::client::ipc::SessionClient;
 
 pub(crate) const CONTEXT_MAX_CHARS: usize = 20_000;
 const MANUAL_FILE: &str = "manual.md";
@@ -37,21 +38,44 @@ enum Outcome {
 ///
 /// Failure is reported but never fatal: the session still starts, and the user
 /// is not told to paste anything that was not prepared.
-pub(crate) fn initialize() {
+pub(crate) fn initialize(client: Option<SessionClient>) -> Option<SessionClient> {
     let Some(bash_source) = env::var_os("CVB_BASH_SOURCE") else {
         eprintln!("{NOT_PREPARED_MESSAGE}: CVB_BASH_SOURCE is not set");
-        return;
+        return client;
+    };
+    let Some(client) = client else {
+        eprintln!("{NOT_PREPARED_MESSAGE}: native clipboard service is unavailable");
+        return None;
     };
 
-    match prepare_context_with(
-        Path::new(&bash_source),
-        clipboard::needs_chunking,
-        clipboard::process_with_service_outcome,
-    ) {
-        Ok(Outcome::Ready) => eprintln!("{READY_MESSAGE}"),
-        Ok(Outcome::SentInParts | Outcome::Cancelled) => {}
-        Err(error) => eprintln!("{error}\n{NOT_PREPARED_MESSAGE}"),
+    match prepare_context_with_service(Path::new(&bash_source), client) {
+        Ok((Outcome::Ready, client)) => {
+            eprintln!("{READY_MESSAGE}");
+            Some(client)
+        }
+        Ok((Outcome::SentInParts | Outcome::Cancelled, client)) => Some(client),
+        Err(error) => {
+            eprintln!("{error}\n{NOT_PREPARED_MESSAGE}");
+            None
+        }
     }
+}
+
+fn prepare_context_with_service(
+    bash_source: &Path,
+    client: SessionClient,
+) -> Result<(Outcome, SessionClient), String> {
+    let manual = load_manual_text(Some(bash_source))?;
+    let context = assemble_context(&manual)?;
+    let buffer = ClipboardBuffer::new(context.into_bytes());
+    let chunked = clipboard::needs_chunking(&buffer);
+    let (result, client) = clipboard::process_with_service_outcome(&buffer, client)?;
+    let outcome = match result {
+        clipboard::ChunkSequenceOutcome::Completed if chunked => Outcome::SentInParts,
+        clipboard::ChunkSequenceOutcome::Completed => Outcome::Ready,
+        clipboard::ChunkSequenceOutcome::Cancelled => Outcome::Cancelled,
+    };
+    Ok((outcome, client))
 }
 
 fn prepare_context_with(
