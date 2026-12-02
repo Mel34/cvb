@@ -2819,11 +2819,15 @@ fn proxy(
                 block.results.len()
             ),
         );
-        retain_or_dispatch_capture(
-            buffer,
-            focus.as_ref().is_none_or(|focus| focus.is_focused()),
-            &mut clipboard_dispatch,
-        )
+        if focus.as_ref().is_none_or(|focus| focus.is_focused()) {
+            // The proxy event loop has ended, so retain the existing bounded
+            // finalization path until shutdown publication is moved onto the
+            // same asynchronous drain in a follow-up batch.
+            crate::clipboard::process(&buffer)
+        } else {
+            crate::clipboard::remember(&buffer);
+            Ok(())
+        }
     } else {
         Ok(())
     };
