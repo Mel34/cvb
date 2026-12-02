@@ -28,8 +28,39 @@ const MAX_READERS: usize = 4;
 enum Command {
     Ping(SyncSender<Result<(), String>>),
     ReadText(SyncSender<Result<Option<Vec<u8>>, String>>),
-    WriteText(Vec<u8>, SyncSender<Result<(), String>>),
+    Snapshot(SyncSender<Result<SelectionSnapshot, String>>),
+    WriteText(Vec<u8>, Option<u64>, SyncSender<Result<(), String>>),
     Shutdown(SyncSender<()>),
+}
+
+#[derive(Debug)]
+struct SelectionSnapshot {
+    bytes: Option<Vec<u8>>,
+    generation: u64,
+    ours: bool,
+}
+
+#[derive(Clone)]
+enum ReadReply {
+    Text(SyncSender<Result<Option<Vec<u8>>, String>>),
+    Snapshot(SyncSender<Result<SelectionSnapshot, String>>, u64),
+}
+
+impl ReadReply {
+    fn send(&self, result: Result<Option<Vec<u8>>, String>) {
+        match self {
+            Self::Text(reply) => {
+                let _ = reply.send(result);
+            }
+            Self::Snapshot(reply, generation) => {
+                let _ = reply.send(result.map(|bytes| SelectionSnapshot {
+                    bytes,
+                    generation: *generation,
+                    ours: false,
+                }));
+            }
+        }
+    }
 }
 
 struct WakeFd(OwnedFd);
@@ -109,6 +140,39 @@ struct RegistryState {
     offers: HashMap<ObjectId, Vec<String>>,
     sources: HashMap<ObjectId, ClipboardSource>,
     publications: HashMap<ObjectId, Publication>,
+    active_source: Option<ObjectId>,
+    active_marker: Option<String>,
+}
+
+impl RegistryState {
+    fn owns_selection(&self) -> bool {
+        self.active_source
+            .as_ref()
+            .is_some_and(|source| self.sources.contains_key(source))
+            && self.active_marker.as_ref().is_some_and(|marker| {
+                self.selection
+                    .as_ref()
+                    .and_then(|selection| self.offers.get(selection))
+                    .is_some_and(|types| types.contains(marker))
+            })
+    }
+}
+
+/// A private marker tied to a live source avoids restoring over another owner
+/// merely because their clipboard text happens to equal a CVB report.
+fn publication_marker() -> Result<String, String> {
+    let mut nonce = [0u8; 16];
+    let count = unsafe { libc::getrandom(nonce.as_mut_ptr().cast(), nonce.len(), 0) };
+    if count != nonce.len() as isize {
+        return Err(format!(
+            "clipboard publication marker generation failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(format!(
+        "application/x-cvb-owned-{:032x}",
+        u128::from_ne_bytes(nonce)
+    ))
 }
 
 enum ClipboardSource {
@@ -265,6 +329,10 @@ macro_rules! source_dispatch {
                     }
                     $source::Event::Cancelled => {
                         let id = proxy.id();
+                        if state.active_source.as_ref() == Some(&id) {
+                            state.active_source = None;
+                            state.active_marker = None;
+                        }
                         state.publications.remove(&id);
                         if let Some(source) = state.sources.remove(&id) {
                             source.destroy();
@@ -465,6 +533,14 @@ impl Owner {
                 drop(guard);
             }
 
+            // Apply events already read before evaluating ownership/generation.
+            self.queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|error| format!("clipboard service dispatch failed: {error}"))?;
+            if self.state.finished {
+                return Err("clipboard data-control device finished".into());
+            }
+
             if wake_events.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL)
             {
                 return Err("clipboard service wake descriptor failed".into());
@@ -479,10 +555,22 @@ impl Owner {
                             let _ = reply.send(Ok(()));
                         }
                         Ok(Command::ReadText(reply)) => {
-                            self.start_read(reply);
+                            self.start_read(ReadReply::Text(reply));
                         }
-                        Ok(Command::WriteText(bytes, reply)) => {
-                            let result = self.start_write(bytes);
+                        Ok(Command::Snapshot(reply)) => {
+                            let generation = self.state.selection_generation;
+                            if self.state.owns_selection() {
+                                let _ = reply.send(Ok(SelectionSnapshot {
+                                    bytes: None,
+                                    generation,
+                                    ours: true,
+                                }));
+                            } else {
+                                self.start_read(ReadReply::Snapshot(reply, generation));
+                            }
+                        }
+                        Ok(Command::WriteText(bytes, expected_generation, reply)) => {
+                            let result = self.start_write(bytes, expected_generation);
                             let _ = reply.send(result);
                         }
                         Ok(Command::Shutdown(reply)) => {
@@ -497,7 +585,7 @@ impl Owner {
         }
     }
 
-    fn start_read(&mut self, reply: SyncSender<Result<Option<Vec<u8>>, String>>) {
+    fn start_read(&mut self, reply: ReadReply) {
         let Some(selection) = self.state.selection.clone() else {
             let _ = reply.send(Ok(None));
             return;
@@ -577,8 +665,18 @@ impl Owner {
         }
     }
 
-    fn start_write(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+    fn start_write(&mut self, bytes: Vec<u8>, expected_generation: Option<u64>) -> Result<(), String> {
+        self.queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|error| format!("clipboard service dispatch failed: {error}"))?;
+        if expected_generation.is_some_and(|generation| generation != self.state.selection_generation) {
+            return Err("clipboard selection changed during publication snapshot".into());
+        }
+        if self.state.finished {
+            return Err("clipboard data-control device finished".into());
+        }
         let publication = Publication::from_bytes(bytes, Duration::from_secs(2))?;
+        let marker = publication_marker()?;
         let handle = self.queue.handle();
         let previous_generation = self.state.selection_generation;
 
@@ -588,6 +686,7 @@ impl Owner {
                 for mime_type in MIME_TYPES {
                     source.offer((*mime_type).to_owned());
                 }
+                source.offer(marker.clone());
                 _device.set_selection(Some(&source));
                 ClipboardSource::Ext(source)
             }
@@ -596,6 +695,7 @@ impl Owner {
                 for mime_type in MIME_TYPES {
                     source.offer((*mime_type).to_owned());
                 }
+                source.offer(marker.clone());
                 _device.set_selection(Some(&source));
                 ClipboardSource::Wlr(source)
             }
@@ -604,6 +704,8 @@ impl Owner {
         let id = source.id();
         self.state.sources.insert(id.clone(), source);
         self.state.publications.insert(id.clone(), publication);
+        self.state.active_source = Some(id);
+        self.state.active_marker = Some(marker);
 
         self.connection
             .flush()
@@ -614,7 +716,10 @@ impl Owner {
             &mut self.queue,
             &mut self.state,
             std::time::Instant::now() + REQUEST_TIMEOUT,
-            |state| state.selection_generation != previous_generation || state.finished,
+            |state| {
+                (state.selection_generation != previous_generation && state.owns_selection())
+                    || state.finished
+            },
         )?;
 
         if self.state.finished {
@@ -708,10 +813,28 @@ impl Service {
             .map_err(|error| format!("clipboard read request timed out: {error}"))?
     }
 
-    pub(super) fn write_text(&self, bytes: Vec<u8>) -> Result<(), String> {
+    pub(super) fn snapshot(&self) -> Result<SelectionSnapshot, String> {
         let (reply, response) = mpsc::sync_channel(1);
         self.sender
-            .try_send(Command::WriteText(bytes, reply))
+            .try_send(Command::Snapshot(reply))
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => "clipboard service busy".to_string(),
+                mpsc::TrySendError::Disconnected(_) => "clipboard service is not running".to_string(),
+            })?;
+        self.wake.notify()?;
+        response
+            .recv_timeout(REQUEST_TIMEOUT)
+            .map_err(|error| format!("clipboard snapshot timed out: {error}"))?
+    }
+
+    pub(super) fn write_text(&self, bytes: Vec<u8>) -> Result<(), String> {
+        self.write_text_at_generation(bytes, None)
+    }
+
+    fn write_text_at_generation(&self, bytes: Vec<u8>, expected: Option<u64>) -> Result<(), String> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.sender
+            .try_send(Command::WriteText(bytes, expected, reply))
             .map_err(|error| match error {
                 mpsc::TrySendError::Full(_) => "clipboard service busy".to_string(),
                 mpsc::TrySendError::Disconnected(_) => {
@@ -774,6 +897,28 @@ impl Drop for Service {
 enum SupervisorRequest {
     ReadText(SyncSender<Result<Option<Vec<u8>>, String>>),
     WriteText(Vec<u8>, SyncSender<Result<(), String>>),
+    Restore([u8; 32], SyncSender<Result<(), String>>),
+}
+
+#[derive(Default)]
+struct RecoveryTracker {
+    published: Option<[u8; 32]>,
+    displaced: Option<Vec<u8>>,
+}
+
+impl RecoveryTracker {
+    fn record(&mut self, bytes: &[u8], snapshot: Option<SelectionSnapshot>) {
+        self.published = Some(crate::clipboard_ipc::report_digest(bytes));
+        if !snapshot.as_ref().is_some_and(|selection| selection.ours) {
+            self.displaced = snapshot
+                .and_then(|selection| selection.bytes)
+                .filter(|previous| !previous.is_empty());
+        }
+    }
+
+    fn eligible(&self, digest: [u8; 32]) -> bool {
+        self.published == Some(digest) && self.displaced.is_some()
+    }
 }
 
 pub(super) struct Supervisor {
@@ -856,6 +1001,27 @@ impl Supervisor {
             .map_err(|error| format!("clipboard write request timed out: {error}"))?
     }
 
+    pub(super) fn restore_displaced(&self, digest: [u8; 32]) -> Result<(), String> {
+        let (reply, response) = mpsc::sync_channel(1);
+        let ready = self
+            .ready
+            .lock()
+            .map_err(|_| "clipboard readiness lock poisoned".to_string())?;
+        if !*ready {
+            return Err("clipboard owner is unavailable".into());
+        }
+        self.sender
+            .try_send(SupervisorRequest::Restore(digest, reply))
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => "clipboard service busy".to_string(),
+                mpsc::TrySendError::Disconnected(_) => "clipboard supervisor is stopping".to_string(),
+            })?;
+        drop(ready);
+        response
+            .recv_timeout(Duration::from_secs(crate::clipboard_ipc::TRANSFER_TIMEOUT_SECS))
+            .map_err(|error| format!("clipboard restore timed out: {error}"))?
+    }
+
     pub(super) fn shutdown(mut self) -> Result<(), String> {
         self.stop()
     }
@@ -924,6 +1090,12 @@ trait ManagedClipboard {
     fn shutdown(&mut self) -> Result<(), String>;
     fn read_text(&self) -> Result<Option<Vec<u8>>, String>;
     fn write_text(&self, bytes: Vec<u8>) -> Result<(), String>;
+    fn snapshot(&self) -> Result<SelectionSnapshot, String> {
+        Err("clipboard snapshot unavailable".into())
+    }
+    fn write_text_at_generation(&self, bytes: Vec<u8>, _expected: u64) -> Result<(), String> {
+        self.write_text(bytes)
+    }
 }
 
 impl ManagedClipboard for Service {
@@ -945,6 +1117,14 @@ impl ManagedClipboard for Service {
 
     fn write_text(&self, bytes: Vec<u8>) -> Result<(), String> {
         Service::write_text(self, bytes)
+    }
+
+    fn snapshot(&self) -> Result<SelectionSnapshot, String> {
+        Service::snapshot(self)
+    }
+
+    fn write_text_at_generation(&self, bytes: Vec<u8>, expected: u64) -> Result<(), String> {
+        Service::write_text_at_generation(self, bytes, Some(expected))
     }
 }
 
@@ -987,6 +1167,8 @@ where
                     .map_err(|_| "clipboard readiness lock poisoned".to_string())? = true;
                 eprintln!("CVB_SERVICE event=clipboard_ready protocol=auto");
                 retry.reset();
+                // Recovery state is tied to this compositor connection only.
+                let mut recovery = RecoveryTracker::default();
 
                 while !shutdown.load(Ordering::Acquire) && !service.is_finished() {
                     match requests.recv_timeout(check_interval) {
@@ -994,7 +1176,37 @@ where
                             let _ = reply.send(service.read_text());
                         }
                         Ok(SupervisorRequest::WriteText(bytes, reply)) => {
-                            let _ = reply.send(service.write_text(bytes));
+                            let snapshot = service.snapshot().ok();
+                            let result = match snapshot.as_ref() {
+                                Some(selection) => service.write_text_at_generation(bytes.clone(), selection.generation),
+                                None => service.write_text(bytes.clone()),
+                            };
+                            if result.is_ok() {
+                                recovery.record(&bytes, snapshot);
+                            }
+                            let _ = reply.send(result);
+                        }
+                        Ok(SupervisorRequest::Restore(digest, reply)) => {
+                            let result = if recovery.eligible(digest) {
+                                match service.snapshot() {
+                                    Ok(selection) if selection.ours => {
+                                        let previous = recovery.displaced.as_ref().unwrap().clone();
+                                        let result = service.write_text_at_generation(previous, selection.generation);
+                                        if result.is_ok() {
+                                            recovery = RecoveryTracker::default();
+                                        }
+                                        result
+                                    }
+                                    Ok(_) => {
+                                        recovery = RecoveryTracker::default();
+                                        Ok(())
+                                    }
+                                    Err(error) => Err(error),
+                                }
+                            } else {
+                                Ok(())
+                            };
+                            let _ = reply.send(result);
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -1034,6 +1246,9 @@ where
                         SupervisorRequest::WriteText(_, reply) => {
                             let _ = reply.send(Err("clipboard owner disconnected".into()));
                         }
+                        SupervisorRequest::Restore(_, reply) => {
+                            let _ = reply.send(Err("clipboard owner disconnected".into()));
+                        }
                     }
                 }
             }
@@ -1052,6 +1267,9 @@ where
                     let _ = reply.send(Err("clipboard owner is unavailable".into()));
                 }
                 Ok(SupervisorRequest::WriteText(_, reply)) => {
+                    let _ = reply.send(Err("clipboard owner is unavailable".into()));
+                }
+                Ok(SupervisorRequest::Restore(_, reply)) => {
                     let _ = reply.send(Err("clipboard owner is unavailable".into()));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1127,6 +1345,33 @@ pub(super) fn serve(preference: Preference, bytes: Vec<u8>) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_tracker_keeps_displaced_text_across_own_reports() {
+        let mut tracker = RecoveryTracker::default();
+        tracker.record(b"first", Some(SelectionSnapshot {
+            bytes: Some(b"echo original".to_vec()),
+            generation: 1,
+            ours: false,
+        }));
+        tracker.record(b"second", Some(SelectionSnapshot {
+            bytes: None,
+            generation: 2,
+            ours: true,
+        }));
+        assert_eq!(tracker.displaced.as_deref(), Some(b"echo original".as_slice()));
+        assert!(tracker.eligible(crate::clipboard_ipc::report_digest(b"second")));
+        assert!(!tracker.eligible(crate::clipboard_ipc::report_digest(b"first")));
+        tracker.record(b"third", None);
+        assert!(tracker.displaced.is_none());
+    }
+
+    #[test]
+    fn private_marker_is_unique_for_each_publication() {
+        let marker = publication_marker().unwrap();
+        assert!(marker.starts_with("application/x-cvb-owned-"));
+        assert_ne!(marker, publication_marker().unwrap());
+    }
 
     #[test]
     fn request_queue_is_bounded() {
