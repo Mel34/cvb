@@ -1901,4 +1901,154 @@ mod tests {
         assert_eq!(copy_attempts, 1);
         assert_eq!(key_reads, 0);
     }
+
+    fn async_pager() -> (super::ChunkPager, std::os::unix::net::UnixStream) {
+        use std::os::fd::AsFd;
+
+        let (terminal, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let original = super::ClipboardBuffer::new("capture ".repeat(2_000).into_bytes());
+        let pager = super::ChunkPager::new(original, 600, terminal.as_fd()).unwrap();
+        (pager, terminal)
+    }
+
+    #[test]
+    fn async_pager_waits_for_publication_ack_before_accepting_navigation() {
+        let (mut pager, _terminal) = async_pager();
+        let first = pager.first_chunk();
+        assert!(String::from_utf8(first.as_bytes().to_vec())
+            .unwrap()
+            .starts_with("Message part 1 of"));
+        assert!(pager.is_publishing());
+
+        assert_eq!(
+            pager.feed_input(b" ", std::time::Instant::now()),
+            super::ChunkPagerAction::None,
+            "keys typed before publication acknowledgement must be buffered"
+        );
+        assert!(pager.is_publishing());
+
+        let status = pager.mark_published();
+        assert!(status.contains("(1/"));
+        assert!(matches!(
+            pager.process_buffered(std::time::Instant::now()),
+            super::ChunkPagerAction::Publish(_)
+        ));
+        assert!(pager.is_publishing());
+    }
+
+    #[test]
+    fn async_pager_preserves_space_and_arrow_navigation() {
+        let (mut pager, _terminal) = async_pager();
+        pager.mark_published();
+
+        let second = pager.feed_input(b"\\x1b[C", std::time::Instant::now());
+        let super::ChunkPagerAction::Publish(second) = second else {
+            panic!("right arrow should publish the next part");
+        };
+        assert!(String::from_utf8(second.as_bytes().to_vec())
+            .unwrap()
+            .starts_with("Message part 2 of"));
+
+        pager.mark_published();
+        let first = pager.feed_input(b"\\x1b[D", std::time::Instant::now());
+        let super::ChunkPagerAction::Publish(first) = first else {
+            panic!("left arrow should republish the previous part");
+        };
+        assert!(String::from_utf8(first.as_bytes().to_vec())
+            .unwrap()
+            .starts_with("Message part 1 of"));
+
+        pager.mark_published();
+        assert!(matches!(
+            pager.feed_input(b" ", std::time::Instant::now()),
+            super::ChunkPagerAction::Publish(_)
+        ));
+    }
+
+    #[test]
+    fn async_pager_buffers_multiple_keys_until_each_acknowledgement() {
+        let (mut pager, _terminal) = async_pager();
+        pager.mark_published();
+
+        assert!(matches!(
+            pager.feed_input(b"  ", std::time::Instant::now()),
+            super::ChunkPagerAction::Publish(_)
+        ));
+        pager.mark_published();
+        assert!(matches!(
+            pager.process_buffered(std::time::Instant::now()),
+            super::ChunkPagerAction::Publish(_)
+        ));
+    }
+
+    #[test]
+    fn async_pager_keeps_quit_and_ctrl_c_semantics() {
+        let (mut pager, _terminal) = async_pager();
+        pager.mark_published();
+        assert_eq!(
+            pager.feed_input(b"q", std::time::Instant::now()),
+            super::ChunkPagerAction::Cancelled
+        );
+
+        let (mut pager, _terminal) = async_pager();
+        pager.mark_published();
+        assert_eq!(
+            pager.feed_input(&[0x03], std::time::Instant::now()),
+            super::ChunkPagerAction::Cancelled
+        );
+    }
+
+    #[test]
+    fn async_pager_completes_only_on_space_or_quit_at_final_part() {
+        let (mut pager, _terminal) = async_pager();
+        loop {
+            pager.mark_published();
+            match pager.feed_input(b" ", std::time::Instant::now()) {
+                super::ChunkPagerAction::Publish(_) => {}
+                super::ChunkPagerAction::Completed => break,
+                other => panic!("unexpected pager action: {other:?}"),
+            }
+        }
+
+        let (mut pager, _terminal) = async_pager();
+        loop {
+            pager.mark_published();
+            match pager.feed_input(b"q", std::time::Instant::now()) {
+                super::ChunkPagerAction::Publish(_) => {}
+                super::ChunkPagerAction::Completed => break,
+                other => panic!("quit before final part should cancel: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn async_pager_times_out_incomplete_escape_sequences_without_blocking() {
+        let (mut pager, _terminal) = async_pager();
+        pager.mark_published();
+        let now = std::time::Instant::now();
+        assert_eq!(
+            pager.feed_input(b"\\x1b[", now),
+            super::ChunkPagerAction::None
+        );
+        assert!(pager.poll_timeout_ms(now).is_some());
+
+        assert_eq!(
+            pager.expire_input(now + std::time::Duration::from_millis(60)),
+            super::ChunkPagerAction::None
+        );
+        assert!(pager.poll_timeout_ms(now).is_none());
+        assert!(matches!(
+            pager.feed_input(b" ", now + std::time::Duration::from_millis(61)),
+            super::ChunkPagerAction::Publish(_)
+        ));
+    }
+
+    #[test]
+    fn async_pager_retains_original_capture_for_a_failed_publication() {
+        let (mut pager, _terminal) = async_pager();
+        let original = pager.take_original().unwrap();
+        assert_eq!(original.as_bytes(), "capture ".repeat(2_000).as_bytes());
+        assert!(!pager.is_publishing());
+    }
+
 }
