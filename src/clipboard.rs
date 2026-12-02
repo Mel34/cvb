@@ -86,6 +86,7 @@ fn snapshot_clipboard_with(
     result
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct ClipboardBuffer {
     contents: Vec<u8>,
 }
@@ -2011,14 +2012,18 @@ mod tests {
         }
 
         let (mut pager, _terminal) = async_pager();
-        loop {
+        while pager.index + 1 < pager.chunks.len() {
             pager.mark_published();
-            match pager.feed_input(b"q", std::time::Instant::now()) {
-                super::ChunkPagerAction::Publish(_) => {}
-                super::ChunkPagerAction::Completed => break,
-                other => panic!("quit before final part should cancel: {other:?}"),
-            }
+            assert!(matches!(
+                pager.feed_input(b" ", std::time::Instant::now()),
+                super::ChunkPagerAction::Publish(_)
+            ));
         }
+        pager.mark_published();
+        assert_eq!(
+            pager.feed_input(b"q", std::time::Instant::now()),
+            super::ChunkPagerAction::Completed
+        );
     }
 
     #[test]
