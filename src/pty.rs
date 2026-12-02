@@ -2500,7 +2500,10 @@ fn proxy(
                                             "conditional recovery completed",
                                         );
                                     }
-                                    Ok(_) => debug_log("clipboard_restore_unexpected", "unexpected clipboard response"),
+                                    Ok(_) => debug_log(
+                                        "clipboard_restore_unexpected",
+                                        "unexpected clipboard response",
+                                    ),
                                     Err(error) => debug_log("clipboard_restore_failed", &error),
                                 }
                             } else {
@@ -2512,7 +2515,9 @@ fn proxy(
                                             "clipboard_dispatch_acknowledged",
                                             "native clipboard write completed",
                                         );
-                                        if ordered_write && !clipboard_dispatch.has_ordered_pending() {
+                                        if ordered_write
+                                            && !clipboard_dispatch.has_ordered_pending()
+                                        {
                                             show_note(
                                                 "CVB: all candidate comparisons copied",
                                                 master,
