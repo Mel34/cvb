@@ -380,6 +380,7 @@ where
 
 const ESCAPE_SEQUENCE_TIMEOUT_MS: u16 = 50;
 const PROGRESS_BAR_MAX_CELLS: usize = 30;
+const MAX_BUFFERED_CHUNK_INPUT: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChunkKey {
@@ -594,6 +595,7 @@ pub(crate) struct ChunkPager {
     publishing: bool,
     input: std::collections::VecDeque<u8>,
     escape_deadline: Option<std::time::Instant>,
+    input_truncated: bool,
     _terminal: Option<ChunkKeyTerminal>,
 }
 
@@ -630,6 +632,7 @@ impl ChunkPager {
             publishing: true,
             input: std::collections::VecDeque::new(),
             escape_deadline: None,
+            input_truncated: false,
             _terminal: ChunkKeyTerminal::enter_on(fd),
         })
     }
@@ -652,6 +655,11 @@ impl ChunkPager {
         self.input.drain(..).collect()
     }
 
+    pub(crate) fn take_input_truncated(&mut self) -> bool {
+        std::mem::take(&mut self.input_truncated)
+    }
+
+
     /// Called only after the service acknowledges the current chunk.
     /// Returns the status line to display before processing buffered keys.
     pub(crate) fn mark_published(&mut self) -> String {
@@ -665,7 +673,12 @@ impl ChunkPager {
         now: std::time::Instant,
     ) -> ChunkPagerAction {
         if !bytes.is_empty() {
-            self.input.extend(bytes.iter().copied());
+            let available = MAX_BUFFERED_CHUNK_INPUT.saturating_sub(self.input.len());
+            if bytes.len() > available {
+                self.input_truncated = true;
+            }
+            self.input
+                .extend(bytes.iter().take(available).copied());
             if self.input.front() == Some(&0x1b) {
                 self.escape_deadline = Some(now + std::time::Duration::from_millis(
                     ESCAPE_SEQUENCE_TIMEOUT_MS.into(),
