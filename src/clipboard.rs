@@ -2011,7 +2011,7 @@ mod tests {
             pager.feed_input(b"qtyped", std::time::Instant::now()),
             super::ChunkPagerAction::Cancelled
         );
-        assert_eq!(pager.take_remaining_input(), b"typed");
+        assert_eq!(pager.take_remaining_input(), b"typed".to_vec());
     }
 
     #[test]
