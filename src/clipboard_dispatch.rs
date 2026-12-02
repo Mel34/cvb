@@ -398,7 +398,10 @@ mod tests {
         dispatch.complete(Ok(ClipboardResult::Write)).unwrap();
         assert_eq!(dispatch.begin(true, true), Some(b"review bundle".to_vec()));
         dispatch.complete(Ok(ClipboardResult::Write)).unwrap();
-        assert_eq!(dispatch.begin(true, true), Some(b"newer terminal capture".to_vec()));
+        assert_eq!(
+            dispatch.begin(true, true),
+            Some(b"newer terminal capture".to_vec())
+        );
     }
 
     #[test]
