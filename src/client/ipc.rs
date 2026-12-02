@@ -1213,7 +1213,7 @@ mod tests {
             )
             .unwrap();
 
-            let mut chunk = Vec::with_capacity(4 + expected_read.len());
+            let mut chunk = Vec::with_capacity(4 + server_read.len());
             chunk.extend_from_slice(&0u32.to_be_bytes());
             chunk.extend_from_slice(&server_read);
             peer.write_all(
