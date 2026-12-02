@@ -796,7 +796,7 @@ fn copy_chunk_sequence(chunks: &[String]) -> Result<(), String> {
     })
 }
 
-fn clear_chunk_status() -> Result<(), String> {
+pub(crate) fn clear_chunk_status() -> Result<(), String> {
     eprint!("\r\x1b[2K");
     std::io::stderr()
         .flush()
