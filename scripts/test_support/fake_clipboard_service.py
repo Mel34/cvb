@@ -4,6 +4,7 @@ This deliberately implements only the CVB IPC operations exercised by tests.
 It implements the native service IPC contract directly without requiring Wayland.
 """
 
+import hashlib
 import os
 import socket
 import struct
@@ -54,6 +55,9 @@ class FakeClipboardService:
         self.clipboard_dir = clipboard_dir
         self.fail_writes = fail_writes
         self.lock = threading.Lock()
+        self.own_path = None
+        self.displaced = None
+        self.published_digest = None
         self.next_session = 1
         self.stopping = threading.Event()
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -74,9 +78,37 @@ class FakeClipboardService:
                 break
             threading.Thread(target=self._handle, args=(stream,), daemon=True).start()
 
+    @staticmethod
+    def _digest(contents):
+        return hashlib.sha256(contents.removesuffix(b"\r\n").removesuffix(b"\n")).digest()
+
     def _publish(self, contents):
         with self.lock:
-            return publish_clipboard(self.clipboard_dir, contents)
+            files = clipboard_files(self.clipboard_dir)
+            previous_path = files[-1] if files else None
+            if previous_path != self.own_path:
+                self.displaced = previous_path.read_bytes() if previous_path else None
+                if not self.displaced:
+                    self.displaced = None
+            path = publish_clipboard(self.clipboard_dir, contents)
+            self.own_path = path
+            self.published_digest = self._digest(contents)
+            return path
+
+    def _restore(self, digest):
+        with self.lock:
+            files = clipboard_files(self.clipboard_dir)
+            selected = files[-1] if files else None
+            if (
+                digest != self.published_digest
+                or selected != self.own_path
+                or self.displaced is None
+            ):
+                return
+            publish_clipboard(self.clipboard_dir, self.displaced)
+            self.own_path = None
+            self.published_digest = None
+            self.displaced = None
 
     def _read_current(self):
         with self.lock:
@@ -150,6 +182,16 @@ class FakeClipboardService:
                             self._publish(bytes(contents))
                         send_ipc_frame(
                             stream, 0x8005, request_id, struct.pack(">H", status)
+                        )
+                    elif operation == 8:
+                        if len(payload) != 64 or payload[:32] != token:
+                            send_ipc_frame(
+                                stream, 0x8008, request_id, struct.pack(">H", 3)
+                            )
+                            continue
+                        self._restore(payload[32:])
+                        send_ipc_frame(
+                            stream, 0x8008, request_id, struct.pack(">H", 0)
                         )
                     elif operation == 2:
                         send_ipc_frame(stream, 0x8002, request_id, struct.pack(">H", 0))
