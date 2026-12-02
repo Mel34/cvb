@@ -1888,34 +1888,49 @@ fn start_pending_clipboard_write(
     client: Option<&mut SessionClient>,
     dispatch: &mut ClipboardDispatch,
     focused: bool,
+    pager: &mut Option<crate::clipboard::ChunkPager>,
+    stdin_fd: std::os::fd::BorrowedFd<'_>,
 ) -> Result<bool, String> {
     let Some(client) = client else {
         return Ok(false);
     };
 
-    if focused && client.state() == ConnectionState::Registered {
+    let registered = client.state() == ConnectionState::Registered;
+    if pager.is_none() && focused && registered {
         if let Some(buffer) = dispatch.take_chunked_pending() {
-            match crate::clipboard::process_legacy(&buffer) {
-                Ok(()) => {
+            match crate::clipboard::ChunkPager::new(
+                buffer,
+                crate::clipboard::configured_copy_limit(),
+                stdin_fd,
+            ) {
+                Ok(new_pager) => {
+                    let first = new_pager.first_chunk();
                     debug_log(
-                        "clipboard_chunked_dispatch_completed",
-                        &format!("bytes={}", buffer.len()),
+                        "clipboard_chunk_pager_started",
+                        &format!("parts_pending=true bytes={}", first.len()),
                     );
+                    dispatch.queue_pager_chunk(first);
+                    *pager = Some(new_pager);
                 }
-                Err(error) => {
+                Err((buffer, error)) => {
                     dispatch.queue(buffer);
                     dispatch.block_chunked_retry();
-                    debug_log(
-                        "clipboard_chunked_dispatch_failed",
-                        &format!("pending capture retained: {error}"),
-                    );
+                    debug_log("clipboard_chunk_pager_failed", &error);
+                    return Ok(false);
                 }
             }
-            return Ok(false);
         }
     }
 
-    let Some(bytes) = dispatch.begin(focused, client.state() == ConnectionState::Registered) else {
+    // While the user is navigating a pager, ordinary captures wait in the
+    // normal pending slot. They must not replace the currently published part.
+    if pager.as_ref().is_some_and(|pager| !pager.is_publishing())
+        && !dispatch.has_pager_pending()
+    {
+        return Ok(false);
+    }
+
+    let Some(bytes) = dispatch.begin(focused, registered) else {
         return Ok(false);
     };
 
