@@ -2251,11 +2251,14 @@ fn proxy(
                                     );
                                 }
                                 Err(error) => {
+                                    // A valid clipboard response such as
+                                    // STATUS_UNAVAILABLE is an operation-level
+                                    // failure, not a broken session transport.
+                                    // Keep the authenticated session alive.
                                     debug_log(
                                         "clipboard_dispatch_failed",
-                                        &format!("capture retained for retry: {error}"),
+                                        &format!("clipboard write rejected: {error}"),
                                     );
-                                    failure = Some(error);
                                 }
                             }
                         }
