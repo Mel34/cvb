@@ -1987,7 +1987,7 @@ mod tests {
         pager.mark_published();
 
         assert_eq!(
-            pager.feed_input(b"\\x1b", std::time::Instant::now()),
+            pager.feed_input(b"\x1b", std::time::Instant::now()),
             super::ChunkPagerAction::None
         );
         assert_eq!(
