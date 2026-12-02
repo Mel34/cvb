@@ -723,20 +723,6 @@ impl ChunkPager {
     }
 }
 
-fn copy_chunk_sequence(chunks: &[String]) -> Result<(), String> {
-    use std::os::fd::AsFd;
-
-    let stdin = std::io::stdin();
-    let _terminal = ChunkKeyTerminal::enter_on(stdin.as_fd());
-
-    copy_chunk_sequence_with(chunks, copy_to_clipboard, || {
-        let first = read_stdin_byte()?;
-        Ok(decode_chunk_key(first, || {
-            read_stdin_byte_within(ESCAPE_SEQUENCE_TIMEOUT_MS)
-        }))
-    })
-}
-
 pub(crate) fn clear_chunk_status() -> Result<(), String> {
     eprint!("\r\x1b[2K");
     std::io::stderr()
