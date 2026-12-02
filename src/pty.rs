@@ -3018,6 +3018,13 @@ fn proxy(
         Ok(())
     })();
 
+    // The pager owns temporary cooked-terminal changes and a status line.
+    // Always restore both if the proxy exits while a part is awaiting input.
+    if chunk_pager.take().is_some() {
+        let _ = crate::clipboard::clear_chunk_status();
+        debug_log("clipboard_chunk_pager_interrupted", "proxy event loop ended");
+    }
+
     // Socket closure is authoritative for session revocation. Never delay
     // terminal restoration or child reaping to send a best-effort UNREGISTER.
     drop(master_client.take());
