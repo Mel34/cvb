@@ -648,7 +648,7 @@ mod transcript_tests {
 
     #[test]
     fn ignored_internal_command_is_consumed_without_a_result() {
-        let mut block = CommandBlockCapture::new(b"cvb repaste\\n");
+        let mut block = CommandBlockCapture::new(b"cvb repaste\n");
 
         block.line_completes_ignored();
 
@@ -658,8 +658,8 @@ mod transcript_tests {
 
     #[test]
     fn ignored_internal_command_preserves_other_command_results() {
-        let mut block = CommandBlockCapture::new(b"printf before\\ncvb repaste\\n");
-        block.line_completes(Some((0, b"before\\n".to_vec())), 0);
+        let mut block = CommandBlockCapture::new(b"printf before\ncvb repaste\n");
+        block.line_completes(Some((0, b"before\n".to_vec())), 0);
 
         block.line_completes_ignored();
 
