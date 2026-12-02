@@ -690,7 +690,7 @@ impl ChunkPager {
     }
 
     pub(crate) fn take_original(&mut self) -> Option<ClipboardBuffer> {
-        self._terminal.take();
+        drop(self._terminal.take());
         self.publishing = false;
         self.original.take()
     }
@@ -699,8 +699,8 @@ impl ChunkPager {
     /// chunk. The original remains available through the session's repaste
     /// buffer, but is not automatically sent again.
     pub(crate) fn abort_uncertain(&mut self) {
-        self._terminal.take();
-        self.original.take();
+        drop(self._terminal.take());
+        drop(self.original.take());
         self.publishing = false;
         self.input.clear();
         self.escape_deadline = None;
@@ -724,13 +724,13 @@ impl ChunkPager {
                     return ChunkPagerAction::Publish(self.first_chunk());
                 }
                 ChunkMove::Done => {
-                    self._terminal.take();
-                    self.original.take();
+                    drop(self._terminal.take());
+                    drop(self.original.take());
                     return ChunkPagerAction::Completed;
                 }
                 ChunkMove::Cancel => {
-                    self._terminal.take();
-                    self.original.take();
+                    drop(self._terminal.take());
+                    drop(self.original.take());
                     return ChunkPagerAction::Cancelled;
                 }
             }
