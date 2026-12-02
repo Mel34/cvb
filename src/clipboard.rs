@@ -1982,6 +1982,32 @@ mod tests {
     }
 
     #[test]
+    fn async_pager_finishes_a_preexisting_focus_prefix_after_acknowledgement() {
+        let (mut pager, _terminal) = async_pager();
+        let now = std::time::Instant::now();
+
+        assert_eq!(
+            pager.feed_input(b"\\x1b", now),
+            super::ChunkPagerAction::None
+        );
+        assert!(pager.is_publishing());
+
+        pager.mark_published();
+        assert_eq!(
+            pager.process_buffered(now),
+            super::ChunkPagerAction::None
+        );
+        assert_eq!(
+            pager.feed_input(b"[", now),
+            super::ChunkPagerAction::None
+        );
+        assert!(matches!(
+            pager.feed_input(b"C", now),
+            super::ChunkPagerAction::Publish(_)
+        ));
+    }
+
+    #[test]
     fn async_pager_decodes_arrow_sequences_across_poll_reads() {
         let (mut pager, _terminal) = async_pager();
         pager.mark_published();
