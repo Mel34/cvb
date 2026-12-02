@@ -2041,6 +2041,19 @@ mod tests {
     }
 
     #[test]
+    fn async_pager_bounds_input_buffer_while_publication_is_pending() {
+        let (mut pager, _terminal) = async_pager();
+        let input = vec![b'x'; 64 * 1024 + 10];
+
+        assert_eq!(
+            pager.feed_input(&input, std::time::Instant::now()),
+            super::ChunkPagerAction::None
+        );
+        assert!(pager.take_input_truncated());
+        assert_eq!(pager.take_remaining_input().len(), 64 * 1024);
+    }
+
+    #[test]
     fn async_pager_keeps_quit_and_ctrl_c_semantics() {
         let (mut pager, _terminal) = async_pager();
         pager.mark_published();
