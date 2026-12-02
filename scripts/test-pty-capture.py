@@ -383,6 +383,25 @@ def main():
                 execution_payloads[-1],
             )
 
+            # An external clipboard owner must win over a stale CVB report.
+            # Suppressing our own report is still correct; publishing a
+            # recovery over the new owner's selection is not.
+            newer_owner = b"printf 'EXTERNAL_CLIPBOARD_OWNER\\n'\n"
+            publish_clipboard(clipboard_dir, newer_owner)
+            takeover_count = len(clipboard_files(clipboard_dir))
+            os.write(
+                master,
+                b"\x1b[200~" + execution_payloads[-1] + b"\x1b[201~",
+            )
+            time.sleep(0.3)
+            current_files = clipboard_files(clipboard_dir)
+            check(
+                "stale report paste does not replace newer external clipboard ownership",
+                len(current_files) == takeover_count
+                and current_files[-1].read_bytes() == newer_owner,
+                current_files[-1].read_bytes(),
+            )
+
             run_command(
                 "focus reports typed into a command never reach the shell",
                 "printf 'PTY_FOCUS_%s\\n' \x1b[Oab\x1b[Ic\x1b[O",
