@@ -2254,7 +2254,12 @@ fn proxy(
             if let Some(error) = deadline_failure {
                 clipboard_dispatch.disconnected();
                 if chunk_pager.is_some() {
-                    abort_chunk_pager_uncertain(master, &mut chunk_pager, &mut clipboard_dispatch, !capture.capturing)?;
+                    abort_chunk_pager_uncertain(
+                        master,
+                        &mut chunk_pager,
+                        &mut clipboard_dispatch,
+                        !capture.capturing,
+                    )?;
                 }
                 schedule_master_reconnect(
                     &mut master_client,
