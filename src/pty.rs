@@ -2505,7 +2505,6 @@ fn proxy(
                     abort_chunk_pager_uncertain(
                         master,
                         &mut chunk_pager,
-                        &mut clipboard_dispatch,
                         !capture.capturing,
                     )?;
                 }
