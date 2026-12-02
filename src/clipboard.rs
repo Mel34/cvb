@@ -268,7 +268,10 @@ pub(crate) fn last_copy() -> Option<ClipboardBuffer> {
         .map(ClipboardBuffer::new)
 }
 
-pub(crate) fn process(buffer: &ClipboardBuffer) -> Result<(), String> {
+/// Transitional synchronous publisher used only by the interactive chunk pager
+/// and shutdown finalization. Normal proxy captures are dispatched through the
+/// authenticated native clipboard IPC path in `ClipboardDispatch`.
+pub(crate) fn process_legacy(buffer: &ClipboardBuffer) -> Result<(), String> {
     remember(buffer);
     process_with(
         buffer,
@@ -278,7 +281,9 @@ pub(crate) fn process(buffer: &ClipboardBuffer) -> Result<(), String> {
     )
 }
 
-pub(crate) fn process_with_outcome(
+/// Transitional synchronous chunk-pager entry point. Its clipboard transport
+/// remains on wl-clipboard until the pager itself is driven by the proxy poll loop.
+pub(crate) fn process_legacy_with_outcome(
     buffer: &ClipboardBuffer,
 ) -> Result<ChunkSequenceOutcome, String> {
     remember(buffer);
