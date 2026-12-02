@@ -2466,12 +2466,21 @@ fn proxy(
                             failure = Some(error);
                         } else if let Some(result) = client.take_clipboard_result() {
                             let pager_write = clipboard_dispatch.in_flight_is_pager();
+                            let ordered_write = clipboard_dispatch.in_flight_is_ordered();
                             match clipboard_dispatch.complete(result) {
                                 Ok(()) => {
                                     debug_log(
                                         "clipboard_dispatch_acknowledged",
                                         "native clipboard write completed",
                                     );
+                                    if ordered_write && !clipboard_dispatch.has_ordered_pending() {
+                                        show_note(
+                                            "CVB: all candidate comparisons copied",
+                                            master,
+                                            stdout,
+                                            screen_terminal,
+                                        )?;
+                                    }
                                     if pager_write && let Some(pager) = chunk_pager.as_mut() {
                                         let status = pager.mark_published();
                                         show_chunk_pager_status(&status)?;
