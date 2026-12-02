@@ -95,17 +95,21 @@ struct BlockResult {
     rendered: Vec<u8>,
 }
 
-/// A pasted block of commands. CVB does not parse the text. It hands the lines
-/// to the shell and lets the shell say where each command ends: every line
-/// read ends in either a continuation prompt (CONT marker) or a completed
-/// prompt (END marker), so counting those markers accounts for every line,
-/// whatever the line holds (a compound command, a heredoc, an open quote, a
-/// trailing backslash, a blank line, a comment).
+/// A pasted block of commands. CVB does not parse the text. It sends one
+/// physical line at a time, advancing only after Bash emits a continuation
+/// (CONT) or completed-prompt (END) marker. This prevents foreground programs
+/// from consuming or flushing the rest of the paste before Bash reads it.
+/// The shell still decides which lines form a command: compound expressions,
+/// heredocs, quotes, continuations, blank lines and comments.
 struct CommandBlockCapture {
     /// Every line of the paste as written to the shell, blank ones included.
     lines: Vec<String>,
+    /// Lines actually submitted to the PTY (at most one ahead of consumed).
+    dispatched: usize,
     /// Lines the shell has finished reading.
     consumed: usize,
+    /// Ctrl+C stops future dispatch, while leaving the in-flight line to Bash.
+    cancelled: bool,
     /// Lines of the command the shell is still reading.
     open: Vec<String>,
     results: Vec<BlockResult>,
@@ -149,7 +153,9 @@ impl CommandBlockCapture {
     fn new(bytes: &[u8]) -> Self {
         Self {
             lines: split_pasted_lines(&String::from_utf8_lossy(bytes)),
+            dispatched: 0,
             consumed: 0,
+            cancelled: false,
             open: Vec::new(),
             results: Vec::new(),
             started_at: None,
@@ -164,6 +170,9 @@ impl CommandBlockCapture {
 
     /// The shell read the next line and wants more input for the command.
     fn line_continues(&mut self) {
+        if self.consumed >= self.dispatched {
+            return;
+        }
         if let Some(line) = self.lines.get(self.consumed) {
             self.open.push(line.clone());
             self.consumed += 1;
@@ -174,6 +183,9 @@ impl CommandBlockCapture {
     /// exit status and output when a command ran; it is `None` for a blank
     /// line, a comment, or input the shell refused to run.
     fn line_completes(&mut self, executed: Option<(i32, Vec<u8>)>, status: i32) {
+        if self.consumed >= self.dispatched {
+            return;
+        }
         let mut source = std::mem::take(&mut self.open);
         if let Some(line) = self.lines.get(self.consumed) {
             source.push(line.clone());
@@ -209,6 +221,9 @@ impl CommandBlockCapture {
     /// Repaste republishes the previous capture; its own command result must
     /// never replace that clipboard content.
     fn line_completes_ignored(&mut self) {
+        if self.consumed >= self.dispatched {
+            return;
+        }
         self.open.clear();
         if self.lines.get(self.consumed).is_some() {
             self.consumed += 1;
@@ -219,6 +234,36 @@ impl CommandBlockCapture {
     /// paste ended inside a compound command.
     fn finished(&self) -> bool {
         self.consumed >= self.lines.len()
+    }
+
+    /// An interrupt stops the remaining lines; Bash still owns the current
+    /// line and emits its usual completion marker after handling Ctrl+C.
+    fn cancel_pending(&mut self) {
+        self.cancelled = true;
+    }
+
+    fn ready_to_publish(&self) -> bool {
+        self.cancelled || self.finished()
+    }
+
+    /// Never submit a second line until the shell acknowledges the first.
+    /// This ensures even a terminal-flushing command cannot discard the rest.
+    fn send_next_line(&mut self, master: &OwnedFd) -> Result<(), String> {
+        if self.cancelled || self.dispatched != self.consumed {
+            return Ok(());
+        }
+        let Some(line) = self.lines.get(self.dispatched) else {
+            return Ok(());
+        };
+        let mut bytes = line.as_bytes().to_vec();
+        bytes.push(b'\n');
+        write_to_master(master, &bytes)?;
+        self.dispatched += 1;
+        debug_log(
+            "command_block_line_dispatched",
+            &format!("dispatched={} total={}", self.dispatched, self.lines.len()),
+        );
+        Ok(())
     }
 }
 
@@ -1606,11 +1651,22 @@ fn dispatch_paste_events(
                     continue;
                 }
 
+                if command_block.is_some() {
+                    debug_log("command_block_rejected", "previous block still active");
+                    show_note(
+                        "CVB: Previous command block is still running; new paste ignored.",
+                        master,
+                        stdout,
+                        screen_terminal,
+                    )?;
+                    continue;
+                }
                 if !bytes.ends_with(b"\n") && !bytes.ends_with(b"\r") {
                     bytes.push(b'\n');
                 }
-                write_to_master(master, &bytes)?;
-                *command_block = Some(CommandBlockCapture::new(&bytes));
+                let mut block = CommandBlockCapture::new(&bytes);
+                block.send_next_line(master)?;
+                *command_block = Some(block);
             }
             PasteEvent::Patch(text) => {
                 debug_log(
@@ -2703,6 +2759,20 @@ fn proxy(
                     }
                     None => buffer[..count].to_vec(),
                 };
+                if typed.contains(&b'\x03') {
+                    if let Some(block) = command_block.as_mut() {
+                        block.cancel_pending();
+                        debug_log(
+                            "command_block_cancelled",
+                            &format!(
+                                "consumed={} dispatched={} total={}",
+                                block.consumed,
+                                block.dispatched,
+                                block.lines.len()
+                            ),
+                        );
+                    }
+                }
                 if let Some(pager) = chunk_pager.as_mut() {
                     let action = pager.feed_input(&typed, Instant::now());
                     handle_chunk_pager_action(
@@ -2936,8 +3006,9 @@ fn proxy(
                                         block.lines.len()
                                     ),
                                 );
-                                if block.finished() {
-                                    // The paste ended inside a compound command.
+                                if block.ready_to_publish() {
+                                    // The paste ended inside a compound command, or Ctrl+C
+                                    // stopped the remainder of the queued block.
                                     let rendered = render_command_block_report(block);
                                     let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
                                     retain_or_dispatch_capture(
@@ -2946,6 +3017,8 @@ fn proxy(
                                         &mut clipboard_dispatch,
                                     )?;
                                     command_block = None;
+                                } else {
+                                    block.send_next_line(master)?;
                                 }
                             }
                         }
@@ -2997,7 +3070,7 @@ fn proxy(
                                     let block_finished = if let Some(block) = command_block.as_mut()
                                     {
                                         block.line_completes_ignored();
-                                        block.finished()
+                                        block.ready_to_publish()
                                     } else {
                                         false
                                     };
@@ -3025,6 +3098,8 @@ fn proxy(
                                             )?;
                                         }
                                         command_block = None;
+                                    } else if let Some(block) = command_block.as_mut() {
+                                        block.send_next_line(master)?;
                                     }
 
                                     if let Some(last) = repaste_buffer {
@@ -3052,7 +3127,7 @@ fn proxy(
                                 // counts as read.
                                 if let Some(block) = command_block.as_mut() {
                                     block.line_completes(None, status);
-                                    if block.finished() {
+                                    if block.ready_to_publish() {
                                         notify_command_block_completion(
                                             block,
                                             focus.as_ref().is_some_and(|focus| !focus.is_focused()),
@@ -3067,6 +3142,8 @@ fn proxy(
                                             &mut clipboard_dispatch,
                                         )?;
                                         command_block = None;
+                                    } else {
+                                        block.send_next_line(master)?;
                                     }
                                 }
                                 continue;
@@ -3084,7 +3161,7 @@ fn proxy(
                                 let repaste_buffer = crate::clipboard::last_copy();
                                 let block_finished = if let Some(block) = command_block.as_mut() {
                                     block.line_completes_ignored();
-                                    block.finished()
+                                    block.ready_to_publish()
                                 } else {
                                     false
                                 };
@@ -3108,6 +3185,8 @@ fn proxy(
                                         )?;
                                     }
                                     command_block = None;
+                                } else if let Some(block) = command_block.as_mut() {
+                                    block.send_next_line(master)?;
                                 }
 
                                 if let Some(last) = repaste_buffer {
@@ -3137,7 +3216,7 @@ fn proxy(
                                     ),
                                 );
 
-                                if block.finished() {
+                                if block.ready_to_publish() {
                                     notify_command_block_completion(
                                         block,
                                         focus.as_ref().is_some_and(|focus| !focus.is_focused()),
@@ -3160,6 +3239,8 @@ fn proxy(
                                         &mut clipboard_dispatch,
                                     )?;
                                     command_block = None;
+                                } else {
+                                    block.send_next_line(master)?;
                                 }
 
                                 transcript = Transcript::default();
