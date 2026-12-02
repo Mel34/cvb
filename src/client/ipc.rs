@@ -365,10 +365,15 @@ impl SessionClient {
     /// synchronous CLI paths that run outside the PTY proxy loop.
     pub(crate) fn connect_blocking() -> Result<Self, String> {
         let mut client = Self::connect()?;
-        while client.state != ConnectionState::Registered {
-            client.wait_for_io()?;
-        }
+        client.finish_registration_blocking()?;
         Ok(client)
+    }
+
+    fn finish_registration_blocking(&mut self) -> Result<(), String> {
+        while self.state != ConnectionState::Registered {
+            self.wait_for_io()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn fd(&self) -> RawFd {
@@ -1155,6 +1160,99 @@ mod tests {
         drop(client);
         server.join().unwrap();
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn blocking_registration_uses_the_shared_session_state_machine() {
+        let path = socket_path();
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_request(&mut stream);
+            assert_eq!(request.operation, REGISTER);
+            stream
+                .write_all(&registration_frame(request.request_id, 42))
+                .unwrap();
+        });
+
+        let mut client = SessionClient::connect_at(&path).unwrap();
+        client.finish_registration_blocking().unwrap();
+        assert_eq!(client.state(), ConnectionState::Registered);
+        assert_eq!(client.session_id(), Some(42));
+
+        drop(client);
+        server.join().unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn blocking_clipboard_helpers_read_and_write_through_authenticated_ipc() {
+        let (mut client, mut peer) = registered_client_pair();
+        let expected_read = b"previous clipboard offer".to_vec();
+        let expected_write = b"new clipboard publication".to_vec();
+        let server = thread::spawn(move || {
+            let read = read_request(&mut peer);
+            assert_eq!(read.operation, clipboard_ipc::CLIPBOARD_READ);
+            assert_eq!(read.payload, vec![0x5a; TOKEN_SIZE]);
+
+            let metadata = ReadMetadata {
+                status: clipboard_ipc::STATUS_OK,
+                length: Some(expected_read.len()),
+            }
+            .encode()
+            .unwrap();
+            peer.write_all(
+                &encode_frame(
+                    clipboard_ipc::CLIPBOARD_READ | RESPONSE_BIT,
+                    read.request_id,
+                    &metadata,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+            let mut chunk = Vec::with_capacity(4 + expected_read.len());
+            chunk.extend_from_slice(&0u32.to_be_bytes());
+            chunk.extend_from_slice(&expected_read);
+            peer.write_all(
+                &encode_frame(
+                    clipboard_ipc::CLIPBOARD_READ | RESPONSE_BIT,
+                    read.request_id,
+                    &chunk,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+            let begin = read_request(&mut peer);
+            assert_eq!(begin.operation, clipboard_ipc::CLIPBOARD_WRITE_BEGIN);
+            assert_eq!(&begin.payload[..TOKEN_SIZE], &[0x5a; TOKEN_SIZE]);
+            assert_eq!(
+                u32::from_be_bytes(begin.payload[TOKEN_SIZE..].try_into().unwrap()) as usize,
+                expected_write.len()
+            );
+
+            let write_chunk = read_request(&mut peer);
+            assert_eq!(write_chunk.operation, clipboard_ipc::CLIPBOARD_WRITE_CHUNK);
+            assert_eq!(write_chunk.request_id, begin.request_id);
+            assert_eq!(&write_chunk.payload[..4], &0u32.to_be_bytes());
+            assert_eq!(&write_chunk.payload[4..], expected_write.as_slice());
+
+            peer.write_all(
+                &encode_frame(
+                    clipboard_ipc::CLIPBOARD_WRITE_BEGIN | RESPONSE_BIT,
+                    begin.request_id,
+                    &clipboard_ipc::STATUS_OK.to_be_bytes(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        });
+
+        assert_eq!(client.read_text_blocking().unwrap(), Some(expected_read));
+        client.write_text_blocking(expected_write).unwrap();
+
+        server.join().unwrap();
     }
 
     #[test]
