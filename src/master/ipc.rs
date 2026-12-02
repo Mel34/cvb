@@ -1675,6 +1675,51 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_restore_requires_authenticated_fixed_size_request() {
+        let clipboard = Arc::new(TestClipboard::new(Some(b"external".to_vec())));
+        let server = TestServer::start_with_clipboard(clipboard);
+        let mut stream = UnixStream::connect(&server.path).unwrap();
+        let (_, token) = register_test_client(&mut stream);
+
+        let bad = test_request(
+            &mut stream,
+            clipboard_protocol::CLIPBOARD_RESTORE,
+            11,
+            &[0u8; TOKEN_SIZE + 32],
+        );
+        assert_eq!(
+            u16::from_be_bytes(bad.payload.try_into().unwrap()),
+            STATUS_INVALID_TOKEN
+        );
+
+        let short = test_request(
+            &mut stream,
+            clipboard_protocol::CLIPBOARD_RESTORE,
+            12,
+            &token,
+        );
+        assert_eq!(
+            u16::from_be_bytes(short.payload.try_into().unwrap()),
+            STATUS_BAD_REQUEST
+        );
+
+        let mut payload = token.to_vec();
+        payload.extend_from_slice(&clipboard_protocol::report_digest(b"report"));
+        let authorized = test_request(
+            &mut stream,
+            clipboard_protocol::CLIPBOARD_RESTORE,
+            13,
+            &payload,
+        );
+        // TestClipboard does not implement recovery, but authentication and
+        // dispatch must reach the operation rather than returning BAD_REQUEST.
+        assert_eq!(
+            u16::from_be_bytes(authorized.payload.try_into().unwrap()),
+            clipboard_protocol::STATUS_UNAVAILABLE
+        );
+    }
+
+    #[test]
     fn authenticated_clipboard_read_returns_metadata_and_ordered_chunks() {
         let expected = vec![0x6d; clipboard_protocol::MAX_CHUNK_SIZE + 17];
         let clipboard = Arc::new(TestClipboard::new(Some(expected.clone())));
