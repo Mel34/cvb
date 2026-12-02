@@ -2412,8 +2412,6 @@ fn proxy(
                                 clipboard_dispatch.retry_chunked();
                             }
 
-                            if report == crate::focus::FocusEvent::In {
-                            }
                         }
                         typed
                     }
