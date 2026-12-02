@@ -1,6 +1,20 @@
 # CVB 0.9.0 Integration Plan
 
-Status: Phase 1 complete; Phase 2 in progress
+Status: PAUSED — Phase 3 implemented; automated functional validation passed; final cleanup and live validation pending
+
+## Development freeze — 2026-12-02
+
+- Branch: `feat/cvb-0.9-remove-wl-clipboard`; worktree: `~/Projects/cvb-0.9-remove-wl-clipboard`.
+- Code checkpoint: `161cf6117390b51d7dc5a9198e2db07f9f5d7f27` (formatting and visibility cleanup).
+- Last tested code: `7a7931b16f9369e5f8505f538cb8911d2e22fc02`. All 864 Rust, 11 CLI bridge, 78 patch-paste and 79 PTY capture tests passed (1,032 total); both release builds and git diff check passed. Formatting failed and a private-interface warning was reported; the cleanup checkpoint addresses these but has not been locally retested.
+- Phase 3 implements service-owned displaced clipboard recovery, authenticated asynchronous restoration, selection ownership checks and silent own-report suppression. Automated recovery, repeated-paste and external-takeover regressions passed. Live Wayland recovery validation remains outstanding; data-control does not provide atomic compare-and-set.
+- Phase 4 has not started. Installed CVB 0.8.5 remains untouched.
+- Blocking defect in 0.8.5: sudo can consume subsequent commands in pasted command blocks because the entire block is submitted to the PTY upfront. A separate development context will implement and validate prompt-driven incremental command dispatch independently.
+- Freeze all 0.9.0 development, especially command-block dispatch and related PTY logic. Do not implement the dispatch fix on this branch during the freeze.
+- Resume only after the independent fix is validated and ready to integrate. Review overlapping PTY changes, integrate the fix, rerun formatting, full Rust and Python regression suites, both release builds and live Wayland tests, then continue Phase 4.
+- Local worktree state after the cleanup commit is not independently verified; the last reported untracked item was a generated Python cache. Do not commit generated caches.
+
+
 Base: `fix/cvb-repaste-preserves-clipboard` (integrated native service IPC, asynchronous PTY pager and repaste correlation)
 Target: CVB 0.9.0
 
