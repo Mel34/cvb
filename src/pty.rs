@@ -1945,6 +1945,7 @@ fn start_pending_clipboard_write(
 }
 
 fn handle_chunk_pager_action(
+    master: &OwnedFd,
     action: crate::clipboard::ChunkPagerAction,
     pager: &mut Option<crate::clipboard::ChunkPager>,
     dispatch: &mut ClipboardDispatch,
@@ -1954,15 +1955,27 @@ fn handle_chunk_pager_action(
         crate::clipboard::ChunkPagerAction::Publish(buffer) => {
             dispatch.queue_pager_chunk(buffer);
         }
-        crate::clipboard::ChunkPagerAction::Completed => {
+        crate::clipboard::ChunkPagerAction::Completed
+        | crate::clipboard::ChunkPagerAction::Cancelled => {
+            let completed = matches!(action, crate::clipboard::ChunkPagerAction::Completed);
+            let remaining = pager
+                .as_mut()
+                .map(crate::clipboard::ChunkPager::take_remaining_input)
+                .unwrap_or_default();
             crate::clipboard::clear_chunk_status()?;
             pager.take();
-            debug_log("clipboard_chunk_pager_completed", "");
-        }
-        crate::clipboard::ChunkPagerAction::Cancelled => {
-            crate::clipboard::clear_chunk_status()?;
-            pager.take();
-            debug_log("clipboard_chunk_pager_cancelled", "");
+            write_to_master(master, crate::patch::deliver::REDRAW_SEQUENCE)?;
+            if !remaining.is_empty() {
+                write_to_master(master, &remaining)?;
+            }
+            debug_log(
+                if completed {
+                    "clipboard_chunk_pager_completed"
+                } else {
+                    "clipboard_chunk_pager_cancelled"
+                },
+                &format!("remaining_input_bytes={}", remaining.len()),
+            );
         }
     }
     Ok(())
@@ -1976,11 +1989,13 @@ fn show_chunk_pager_status(status: &str) -> Result<(), String> {
 }
 
 fn fail_chunk_pager(
+    master: &OwnedFd,
     pager: &mut Option<crate::clipboard::ChunkPager>,
     dispatch: &mut ClipboardDispatch,
     error: &str,
 ) -> Result<(), String> {
     crate::clipboard::clear_chunk_status()?;
+    write_to_master(master, crate::patch::deliver::REDRAW_SEQUENCE)?;
     if let Some(mut pager) = pager.take()
         && let Some(original) = pager.take_original()
     {
@@ -1992,6 +2007,7 @@ fn fail_chunk_pager(
 }
 
 fn abort_chunk_pager_uncertain(
+    master: &OwnedFd,
     pager: &mut Option<crate::clipboard::ChunkPager>,
     dispatch: &mut ClipboardDispatch,
 ) -> Result<(), String> {
@@ -1999,6 +2015,7 @@ fn abort_chunk_pager_uncertain(
         pager.abort_uncertain();
         dispatch.block_chunked_retry();
         crate::clipboard::clear_chunk_status()?;
+        write_to_master(master, crate::patch::deliver::REDRAW_SEQUENCE)?;
         debug_log(
             "clipboard_chunk_pager_aborted",
             "IPC disconnected; current chunk publication outcome is uncertain",
@@ -2226,7 +2243,7 @@ fn proxy(
             if let Some(error) = deadline_failure {
                 clipboard_dispatch.disconnected();
                 if chunk_pager.is_some() {
-                    abort_chunk_pager_uncertain(&mut chunk_pager, &mut clipboard_dispatch)?;
+                    abort_chunk_pager_uncertain(master, &mut chunk_pager, &mut clipboard_dispatch)?;
                 }
                 schedule_master_reconnect(
                     &mut master_client,
@@ -2395,6 +2412,7 @@ fn proxy(
                                         show_chunk_pager_status(&status)?;
                                         let action = pager.process_buffered(Instant::now());
                                         handle_chunk_pager_action(
+                                            master,
                                             action,
                                             &mut chunk_pager,
                                             &mut clipboard_dispatch,
@@ -2412,6 +2430,7 @@ fn proxy(
                                     );
                                     if pager_write {
                                         fail_chunk_pager(
+                                            master,
                                             &mut chunk_pager,
                                             &mut clipboard_dispatch,
                                             &error,
@@ -2588,6 +2607,7 @@ fn proxy(
                 if let Some(pager) = chunk_pager.as_mut() {
                     let action = pager.feed_input(&typed, Instant::now());
                     handle_chunk_pager_action(
+                        master,
                         action,
                         &mut chunk_pager,
                         &mut clipboard_dispatch,
@@ -2732,6 +2752,7 @@ fn proxy(
             if let Some(pager) = chunk_pager.as_mut() {
                 let action = pager.expire_input(now);
                 handle_chunk_pager_action(
+                    master,
                     action,
                     &mut chunk_pager,
                     &mut clipboard_dispatch,
