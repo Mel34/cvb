@@ -2240,6 +2240,7 @@ fn proxy(
     let mut skip_requested = false;
     // Set while `cvb repaste` runs: its capture is replaced by the last copy.
     let mut repaste_command_pending = false;
+    let mut repaste_request_confirmed = false;
     let mut command_block: Option<CommandBlockCapture> = None;
     // Recognizes a patch pasted at an idle prompt (see src/patch/). Everything
     // else typed or pasted goes to the shell unchanged.
@@ -2571,7 +2572,12 @@ fn proxy(
                     | nix::poll::PollFlags::POLLERR,
             ) {
                 for message in control.receive()? {
-                    handle_control_message(message, control, &mut transcript)?;
+                    handle_control_message(
+                        message,
+                        control,
+                        &mut transcript,
+                        &mut repaste_request_confirmed,
+                    )?;
                 }
 
                 if control_events.contains(nix::poll::PollFlags::POLLERR) {
@@ -2948,9 +2954,7 @@ fn proxy(
                                 // The shell emits COMMAND from its DEBUG trap before
                                 // executing the command, so identify repaste here rather
                                 // than racing its control-socket request against END.
-                                if command.trim() == "cvb repaste"
-                                    && crate::clipboard::last_copy().is_some()
-                                {
+                                if command.trim() == "cvb repaste" {
                                     repaste_command_pending = true;
                                 }
                                 commands.push(command);
@@ -2978,7 +2982,9 @@ fn proxy(
                         MarkerEvent::End(status) => {
                             let capturing_before = capture.capturing;
                             let skip_listed = std::mem::take(&mut skip_requested);
-                            let repaste = std::mem::take(&mut repaste_command_pending);
+                            let repaste_command = std::mem::take(&mut repaste_command_pending);
+                            let repaste_request = std::mem::take(&mut repaste_request_confirmed);
+                            let repaste = repaste_command && repaste_request;
 
                             if !capturing_before {
                                 // Repaste commonly produces no shell output, so its
@@ -3276,12 +3282,14 @@ fn handle_control_message(
     message: ControlMessage,
     control: &ControlChannel,
     transcript: &mut Transcript,
+    repaste_request_confirmed: &mut bool,
 ) -> Result<(), String> {
     match message {
         ControlMessage::Exit => {}
 
         ControlMessage::RepasteRequest { id } => {
             let (status, message) = if crate::clipboard::last_copy().is_some() {
+                *repaste_request_confirmed = true;
                 (0, String::new())
             } else {
                 (
