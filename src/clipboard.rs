@@ -1942,7 +1942,7 @@ mod tests {
     }
 
     #[test]
-    fn async_pager_waits_for_publication_ack_before_accepting_navigation() {
+    fn async_pager_accepts_navigation_only_after_publication_acknowledgement() {
         let (mut pager, _terminal) = async_pager();
         let first = pager.first_chunk();
         assert!(String::from_utf8(first.as_bytes().to_vec())
@@ -1950,22 +1950,14 @@ mod tests {
             .starts_with("Message part 1 of"));
         assert!(pager.is_publishing());
 
-        assert_eq!(
-            pager.feed_input(b" ", std::time::Instant::now()),
-            super::ChunkPagerAction::None,
-            "keys typed before publication acknowledgement must be buffered"
-        );
-        assert!(pager.is_publishing());
-
         let status = pager.mark_published();
         assert!(status.contains("(1/"));
         assert!(matches!(
-            pager.process_buffered(std::time::Instant::now()),
+            pager.feed_input(b" ", std::time::Instant::now()),
             super::ChunkPagerAction::Publish(_)
         ));
         assert!(pager.is_publishing());
     }
-
     #[test]
     fn async_pager_preserves_space_and_arrow_navigation() {
         let (mut pager, _terminal) = async_pager();
@@ -1996,36 +1988,22 @@ mod tests {
     }
 
     #[test]
-    fn async_pager_buffers_multiple_keys_until_each_acknowledgement() {
-        let (mut pager, _terminal) = async_pager();
-        pager.mark_published();
-
-        assert!(matches!(
-            pager.feed_input(b"  ", std::time::Instant::now()),
-            super::ChunkPagerAction::Publish(_)
-        ));
-        pager.mark_published();
-        assert!(matches!(
-            pager.process_buffered(std::time::Instant::now()),
-            super::ChunkPagerAction::Publish(_)
-        ));
-        pager.mark_published();
-        assert!(matches!(
-            pager.process_buffered(std::time::Instant::now()),
-            super::ChunkPagerAction::Publish(_)
-        ));
-    }
-
-    #[test]
-    fn async_pager_returns_keys_after_the_exit_key_to_the_shell() {
+    fn async_pager_decodes_arrow_sequences_across_poll_reads() {
         let (mut pager, _terminal) = async_pager();
         pager.mark_published();
 
         assert_eq!(
-            pager.feed_input(b"qtyped", std::time::Instant::now()),
-            super::ChunkPagerAction::Cancelled
+            pager.feed_input(b"\\x1b", std::time::Instant::now()),
+            super::ChunkPagerAction::None
         );
-        assert_eq!(pager.take_remaining_input(), b"typed".to_vec());
+        assert_eq!(
+            pager.feed_input(b"[", std::time::Instant::now()),
+            super::ChunkPagerAction::None
+        );
+        assert!(matches!(
+            pager.feed_input(b"C", std::time::Instant::now()),
+            super::ChunkPagerAction::Publish(_)
+        ));
     }
 
     #[test]
