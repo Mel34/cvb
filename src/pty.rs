@@ -2477,8 +2477,8 @@ fn proxy(
                                         show_note(
                                             "CVB: all candidate comparisons copied",
                                             master,
-                                            stdout,
-                                            screen_terminal,
+                                            &stdout,
+                                            &mut screen_terminal,
                                         )?;
                                     }
                                     if pager_write && let Some(pager) = chunk_pager.as_mut() {
