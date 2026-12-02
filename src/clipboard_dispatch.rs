@@ -330,6 +330,27 @@ mod tests {
     }
 
     #[test]
+    fn failed_pager_does_not_replace_a_newer_pending_capture() {
+        let mut dispatch = ClipboardDispatch::default();
+        dispatch.queue(buffer(b"newer"));
+        dispatch.retain_failed_pager(buffer(b"original oversized capture"));
+
+        assert_eq!(dispatch.pending_bytes(), Some(b"newer".as_slice()));
+        assert_eq!(dispatch.begin(true, true), Some(b"newer".to_vec()));
+    }
+
+    #[test]
+    fn failed_pager_retains_original_only_when_no_newer_capture_exists() {
+        let mut dispatch = ClipboardDispatch::default();
+        let oversized = buffer(&vec![b'x'; crate::clipboard_ipc::MAX_TRANSFER_SIZE + 1]);
+        dispatch.retain_failed_pager(oversized);
+
+        assert!(dispatch.begin(true, true).is_none());
+        dispatch.retry_chunked();
+        assert!(dispatch.begin(true, true).is_some());
+    }
+
+    #[test]
     fn blocked_chunked_capture_waits_for_explicit_retry() {
         let mut dispatch = ClipboardDispatch::default();
         let oversized = buffer(&vec![b'x'; crate::clipboard_ipc::MAX_TRANSFER_SIZE + 1]);
