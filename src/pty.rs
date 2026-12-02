@@ -2573,7 +2573,12 @@ fn proxy(
                     | nix::poll::PollFlags::POLLERR,
             ) {
                 for message in control.receive()? {
-                    handle_control_message(message, control, &mut transcript, &mut repaste_request_confirmed)?;
+                    handle_control_message(
+                        message,
+                        control,
+                        &mut transcript,
+                        &mut repaste_request_confirmed,
+                    )?;
                 }
 
                 if control_events.contains(nix::poll::PollFlags::POLLERR) {
