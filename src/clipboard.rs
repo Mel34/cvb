@@ -1995,6 +1995,23 @@ mod tests {
             pager.process_buffered(std::time::Instant::now()),
             super::ChunkPagerAction::Publish(_)
         ));
+        pager.mark_published();
+        assert!(matches!(
+            pager.process_buffered(std::time::Instant::now()),
+            super::ChunkPagerAction::Publish(_)
+        ));
+    }
+
+    #[test]
+    fn async_pager_returns_keys_after_the_exit_key_to_the_shell() {
+        let (mut pager, _terminal) = async_pager();
+        pager.mark_published();
+
+        assert_eq!(
+            pager.feed_input(b"qtyped", std::time::Instant::now()),
+            super::ChunkPagerAction::Cancelled
+        );
+        assert_eq!(pager.take_remaining_input(), b"typed");
     }
 
     #[test]
