@@ -646,12 +646,6 @@ impl ChunkPager {
         chunk_status_line(self.index, self.chunks.len())
     }
 
-    /// Bytes following the key that completed or cancelled the pager belong
-    /// to the shell, just as they would after the old blocking pager returned.
-    pub(crate) fn take_remaining_input(&mut self) -> Vec<u8> {
-        self.input.drain(..).collect()
-    }
-
 
     /// Called only after the service acknowledges the current chunk.
     /// Returns the status line to display before processing buffered keys.
