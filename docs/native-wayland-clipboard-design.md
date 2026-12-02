@@ -1,5 +1,7 @@
 # Native Wayland clipboard — design plan
 
+> Historical design draft. The implementation and current decisions are tracked in [the CVB 0.9.0 integration plan](plans/cvb-0.9.0-integration-plan.md); this document's proposed per-process fallback and no-systemd assumptions were superseded by the shared `cvb-service` architecture.
+
 Status: proposed; implementation not started.
 Baseline: v0.8.4 (f570e93); 687 unit tests and 78 PTY checks passed before the version bump. Real Wayland acceptance remains pending.
 Branch: feat/native-wayland-clipboard.
