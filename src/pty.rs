@@ -2982,9 +2982,10 @@ fn proxy(
                         MarkerEvent::End(status) => {
                             let capturing_before = capture.capturing;
                             let skip_listed = std::mem::take(&mut skip_requested);
-                            let repaste_command = std::mem::take(&mut repaste_command_pending);
-                            let repaste_request = std::mem::take(&mut repaste_request_confirmed);
-                            let repaste = repaste_command && repaste_request;
+                            let repaste = take_repaste_request(
+                                &mut repaste_command_pending,
+                                &mut repaste_request_confirmed,
+                            );
 
                             if !capturing_before {
                                 // Repaste commonly produces no shell output, so its
@@ -3278,6 +3279,12 @@ fn proxy(
     }
 }
 
+fn take_repaste_request(command_pending: &mut bool, request_confirmed: &mut bool) -> bool {
+    let command = std::mem::take(command_pending);
+    let request = std::mem::take(request_confirmed);
+    command && request
+}
+
 fn handle_control_message(
     message: ControlMessage,
     control: &ControlChannel,
@@ -3482,7 +3489,35 @@ fn terminate_and_reap_child(child: Pid) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{screen_to_text, screen_viewport_to_text};
+    use super::{screen_to_text, screen_viewport_to_text, take_repaste_request};
+
+    #[test]
+    fn repaste_requires_both_command_marker_and_control_request() {
+        let mut command_pending = true;
+        let mut request_confirmed = false;
+        assert!(!take_repaste_request(
+            &mut command_pending,
+            &mut request_confirmed
+        ));
+        assert!(!command_pending);
+        assert!(!request_confirmed);
+
+        command_pending = false;
+        request_confirmed = true;
+        assert!(!take_repaste_request(
+            &mut command_pending,
+            &mut request_confirmed
+        ));
+
+        command_pending = true;
+        request_confirmed = true;
+        assert!(take_repaste_request(
+            &mut command_pending,
+            &mut request_confirmed
+        ));
+        assert!(!command_pending);
+        assert!(!request_confirmed);
+    }
 
     #[test]
     fn proxy_failure_cleanup_terminates_and_reaps_child() {
