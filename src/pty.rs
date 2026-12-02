@@ -1847,6 +1847,28 @@ fn start_pending_clipboard_write(
         return Ok(false);
     };
 
+    if focused && client.state() == ConnectionState::Registered {
+        if let Some(buffer) = dispatch.take_chunked_pending() {
+            match crate::clipboard::process(&buffer) {
+                Ok(()) => {
+                    debug_log(
+                        "clipboard_chunked_dispatch_completed",
+                        &format!("bytes={}", buffer.len()),
+                    );
+                }
+                Err(error) => {
+                    dispatch.queue(buffer);
+                    dispatch.block_chunked_retry();
+                    debug_log(
+                        "clipboard_chunked_dispatch_failed",
+                        &format!("pending capture retained: {error}"),
+                    );
+                }
+            }
+            return Ok(false);
+        }
+    }
+
     let Some(bytes) = dispatch.begin(focused, client.state() == ConnectionState::Registered)
     else {
         return Ok(false);
@@ -2385,6 +2407,10 @@ fn proxy(
                         for report in reports {
                             debug_log("focus_report", &format!("{report:?}"));
                             focus.handle(report);
+
+                            if report == crate::focus::FocusEvent::In {
+                                clipboard_dispatch.retry_chunked();
+                            }
 
                             if report == crate::focus::FocusEvent::In {
                             }
