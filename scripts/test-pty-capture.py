@@ -340,55 +340,48 @@ def main():
                 (started, gained),
             )
 
-            if os.environ.get("CVB_TEST_SERVICE_RECOVERY") == "1":
-                # Reproduce deferred publication replacing a command copied while
-                # the terminal was unfocused. The report must be suppressed, the
-                # displaced command restored, and that command run only on a second
-                # explicit paste by the user.
-                os.write(master, b"\x1b[O")
-                if wait_for_focus(0) is None:
-                    raise RuntimeError("recovery test focus-out failed")
-                os.write(master, b"printf 'DEFERRED_REPORT_MARKER\\n'\n")
-                read_until_end_marker()
-                displaced = b"printf 'RECOVERED_COMMAND_OK\\n'\n"
-                publish_clipboard(clipboard_dir, displaced)
-                report_before = len(clipboard_files(clipboard_dir))
-                os.write(master, b"\x1b[I")
-                report_payloads = wait_for_payload(clipboard_dir, report_before + 1)
-                report = report_payloads[report_before]
-                wrapped_report = b"\x1b[200~" + report + b"\x1b[201~"
-                restore_before = len(clipboard_files(clipboard_dir))
-                os.write(master, wrapped_report)
-                restored_payloads = wait_for_payload(clipboard_dir, restore_before + 1)
-                check(
-                    "deferred report paste restores displaced command without executing report",
-                    restored_payloads[-1] == displaced
-                    and b"DEFERRED_REPORT_MARKER" not in bytes(buffer),
-                    restored_payloads[-1],
-                )
-                repeated_before = len(clipboard_files(clipboard_dir))
-                os.write(master, wrapped_report)
-                time.sleep(0.25)
-                check(
-                    "repeated report paste is suppressed without replaying recovery",
-                    len(clipboard_files(clipboard_dir)) == repeated_before,
-                    clipboard_files(clipboard_dir),
-                )
-                execution_before = len(clipboard_files(clipboard_dir))
-                os.write(master, b"\x1b[200~" + restored_payloads[-1] + b"\x1b[201~")
-                execution_payloads = wait_for_payload(clipboard_dir, execution_before + 1)
-                check(
-                    "restored command block executes exactly once after explicit paste",
-                    execution_payloads[-1].splitlines().count(b"RECOVERED_COMMAND_OK") == 1
-                    and b"Command block: 1 passed, 0 failed, 0 incomplete." in execution_payloads[-1],
-                    execution_payloads[-1],
-                )
-
-            else:
-                print(
-                    "SKIP: service-owned displaced-offer recovery awaits Phase 3",
-                    flush=True,
-                )
+            # Reproduce deferred publication replacing a command copied while
+            # the terminal was unfocused. The report must be suppressed, the
+            # displaced command restored, and that command run only on a second
+            # explicit paste by the user.
+            os.write(master, b"\x1b[O")
+            if wait_for_focus(0) is None:
+                raise RuntimeError("recovery test focus-out failed")
+            os.write(master, b"printf 'DEFERRED_REPORT_MARKER\\n'\n")
+            read_until_end_marker()
+            displaced = b"printf 'RECOVERED_COMMAND_OK\\n'\n"
+            publish_clipboard(clipboard_dir, displaced)
+            report_before = len(clipboard_files(clipboard_dir))
+            os.write(master, b"\x1b[I")
+            report_payloads = wait_for_payload(clipboard_dir, report_before + 1)
+            report = report_payloads[report_before]
+            wrapped_report = b"\x1b[200~" + report + b"\x1b[201~"
+            restore_before = len(clipboard_files(clipboard_dir))
+            os.write(master, wrapped_report)
+            restored_payloads = wait_for_payload(clipboard_dir, restore_before + 1)
+            check(
+                "deferred report paste restores displaced command without executing report",
+                restored_payloads[-1] == displaced
+                and b"DEFERRED_REPORT_MARKER" not in bytes(buffer),
+                restored_payloads[-1],
+            )
+            repeated_before = len(clipboard_files(clipboard_dir))
+            os.write(master, wrapped_report)
+            time.sleep(0.25)
+            check(
+                "repeated report paste is suppressed without replaying recovery",
+                len(clipboard_files(clipboard_dir)) == repeated_before,
+                clipboard_files(clipboard_dir),
+            )
+            execution_before = len(clipboard_files(clipboard_dir))
+            os.write(master, b"\x1b[200~" + restored_payloads[-1] + b"\x1b[201~")
+            execution_payloads = wait_for_payload(clipboard_dir, execution_before + 1)
+            check(
+                "restored command block executes exactly once after explicit paste",
+                execution_payloads[-1].splitlines().count(b"RECOVERED_COMMAND_OK") == 1
+                and b"Command block: 1 passed, 0 failed, 0 incomplete." in execution_payloads[-1],
+                execution_payloads[-1],
+            )
 
             run_command(
                 "focus reports typed into a command never reach the shell",
