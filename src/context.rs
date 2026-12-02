@@ -12,8 +12,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::clipboard::{self, ClipboardBuffer};
 use crate::client::ipc::SessionClient;
+use crate::clipboard::{self, ClipboardBuffer};
 
 pub(crate) const CONTEXT_MAX_CHARS: usize = 20_000;
 const MANUAL_FILE: &str = "manual.md";
