@@ -2470,6 +2470,7 @@ fn proxy(
                     &mut screen_terminal,
                     &mut patch_state,
                     &mut command_block,
+                    &mut clipboard_dispatch,
                 )?;
             }
 
@@ -2503,6 +2504,7 @@ fn proxy(
                     &mut screen_terminal,
                     &mut patch_state,
                     &mut command_block,
+                    &mut clipboard_dispatch,
                 )?;
             }
             let paste_due = patch_input.flush_if_due(now);
@@ -2515,6 +2517,7 @@ fn proxy(
                     &mut screen_terminal,
                     &mut patch_state,
                     &mut command_block,
+                    &mut clipboard_dispatch,
                 )?;
             }
 
