@@ -841,7 +841,10 @@ fn request_restore(report: &[u8]) {
 }
 
 pub(crate) fn take_restore_request() -> Option<[u8; 32]> {
-    RESTORE_PENDING.lock().ok().and_then(|mut pending| pending.take())
+    RESTORE_PENDING
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.take())
 }
 
 /// Returns true when the complete pasted body is a report published by CVB.
