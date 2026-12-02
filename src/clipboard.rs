@@ -770,12 +770,25 @@ impl ChunkPager {
 
         let second = self.input[1];
         let sequence_len = if second == b'[' {
-            self.input
-                .iter()
-                .enumerate()
-                .skip(2)
-                .find(|(_, byte)| (0x40..=0x7e).contains(*byte))
-                .map(|(index, _)| index + 1)
+            let mut parameters = 0;
+            let mut end = None;
+            for (index, byte) in self.input.iter().enumerate().skip(2) {
+                if (0x40..=0x7e).contains(byte) {
+                    end = Some(index + 1);
+                    break;
+                }
+                if (0x20..=0x3f).contains(byte) {
+                    parameters += 1;
+                    if parameters > 16 {
+                        end = Some(index + 1);
+                        break;
+                    }
+                } else {
+                    end = Some(index + 1);
+                    break;
+                }
+            }
+            end
         } else if second == b'O' {
             (self.input.len() >= 3).then_some(3)
         } else {
