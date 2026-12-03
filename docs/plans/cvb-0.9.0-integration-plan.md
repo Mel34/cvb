@@ -1,6 +1,18 @@
 # CVB 0.9.0 Integration Plan
 
-Status: ACTIVE — freeze lifted 2026-12-03; both 0.8.5 blockers fixed and live-validated; Phase 4 implemented (live validation pending); then Phase 3 live recovery checks and Phase 5
+Status: RELEASED — CVB 0.9.0 (tag v0.9.0), 2026-12-03. All phases complete; live-validated on the user's Arch/Wayland machine (rediwm, rediwm-terminal).
+
+## 2026-12-03 — release
+
+Live validation after the Phase 4 entry below, all on the user's machine in rediwm-terminal:
+- Command blocks: original sudo block, `sudo -n`, `read` in a block, Ctrl+C during a command and inside a loop, state/heredoc/function block: all as specified.
+- Ctrl+C at an empty prompt: works; notes printed a literal `\u{d}` (fixed in `0bc8e82`, notes are plain text). Republished screenshots (fixed in `597e337`: hotkey captures are not the saved output).
+- Outage: note shown; reconnect backoff capped at 2 s, a changed cause reported again, the stale shell "ready" line removed (`d5a39b4`).
+- Concurrent terminals: focus-gated publication confirmed.
+- Own-report recovery: failed at first because rediwm-terminal (libvterm) turns LF into CR and drops control bytes on paste; matching now compares paste forms (`ba0e231`). Retested: basic recovery, quick second paste (gets the restored text, as it should), cross-terminal recovery and the must-not-restore case all pass.
+- Open: an intermittent rediwm-terminal start where the new session accepted no input; not reproducible here with a real compositor (headless sway), the real service and two sessions. Awaiting a `CVB_DEBUG_LOG` from an occurrence.
+
+Packaging: `packaging/arch/PKGBUILD` builds the tag with `--locked`/`--frozen`, runs `cargo test`, depends on libinput, systemd-libs and libcanberra (linked by build.rs), and no longer on wl-clipboard (no code path uses it).
 
 ## 2026-12-03 — freeze lifted, 0.8.5 blockers fixed here
 
