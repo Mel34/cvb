@@ -1020,10 +1020,102 @@ impl RecoveryTracker {
     }
 }
 
+/// How long a request waits for a connection attempt that is about to
+/// happen (a session just supplied an endpoint, or the service just started).
+/// Covers the Wayland startup timeout of one attempt.
+const ATTEMPT_WAIT: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+struct ReadinessState {
+    /// A clipboard owner is connected and accepts requests.
+    ready: bool,
+    /// Connection attempts asked for (service start, each newly supplied
+    /// endpoint) and attempts completed. While completed < requested, an
+    /// attempt is pending and a request may wait for it instead of failing.
+    requested: u64,
+    completed: u64,
+}
+
+/// Whether the clipboard owner is connected, and whether a connection attempt
+/// is pending. A session's first request usually arrives just after its
+/// registration supplied the endpoint, before the supervisor has connected;
+/// rejecting it would lose the startup context.
+struct Readiness {
+    state: Mutex<ReadinessState>,
+    changed: std::sync::Condvar,
+}
+
+impl Readiness {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ReadinessState {
+                ready: false,
+                requested: 1,
+                completed: 0,
+            }),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, ReadinessState>, String> {
+        self.state
+            .lock()
+            .map_err(|_| "clipboard readiness lock poisoned".to_string())
+    }
+
+    fn set_ready(&self, ready: bool) -> Result<(), String> {
+        self.lock()?.ready = ready;
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    /// Ask for another attempt. Returns false when the owner is connected.
+    fn request_attempt(&self) -> bool {
+        match self.lock() {
+            Ok(mut state) if !state.ready => {
+                state.requested += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Called just before an attempt starts: the attempts requested so far are
+    /// the ones it answers.
+    fn attempt_target(&self) -> u64 {
+        self.lock().map(|state| state.requested).unwrap_or(0)
+    }
+
+    fn attempt_finished(&self, target: u64) -> Result<(), String> {
+        let mut state = self.lock()?;
+        state.completed = state.completed.max(target);
+        drop(state);
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    /// Wait, at most `limit`, while the owner is not ready but an attempt is
+    /// pending. Returns the locked state; the caller checks `ready` and queues
+    /// its request under the same lock.
+    fn wait_for_pending_attempt(
+        &self,
+        limit: Duration,
+    ) -> Result<std::sync::MutexGuard<'_, ReadinessState>, String> {
+        let state = self.lock()?;
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, limit, |state| {
+                !state.ready && state.completed < state.requested
+            })
+            .map_err(|_| "clipboard readiness lock poisoned".to_string())?;
+        Ok(state)
+    }
+}
+
 pub(super) struct Supervisor {
     shutdown: Arc<AtomicBool>,
     sender: SyncSender<SupervisorRequest>,
-    ready: Arc<Mutex<bool>>,
+    ready: Arc<Readiness>,
     supplied: Arc<Mutex<Option<std::path::PathBuf>>>,
     thread: Option<JoinHandle<Result<(), String>>>,
 }
@@ -1033,7 +1125,7 @@ impl Supervisor {
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
         let (sender, receiver) = mpsc::sync_channel(crate::clipboard_ipc::TRANSFER_QUEUE_CAPACITY);
-        let ready = Arc::new(Mutex::new(false));
+        let ready = Arc::new(Readiness::new());
         let thread_ready = Arc::clone(&ready);
         let supplied = Arc::new(Mutex::new(None));
         let thread_supplied = Arc::clone(&supplied);
@@ -1071,8 +1163,7 @@ impl Supervisor {
             }
             Err(_) => false,
         };
-        let ready = self.ready.lock().map(|ready| *ready).unwrap_or(true);
-        if changed && !ready {
+        if changed && self.ready.request_attempt() {
             // A full queue already guarantees the supervisor will wake.
             let _ = self.sender.try_send(SupervisorRequest::Wake);
         }
@@ -1080,11 +1171,8 @@ impl Supervisor {
 
     pub(super) fn read_text(&self) -> Result<Option<Vec<u8>>, String> {
         let (reply, response) = mpsc::sync_channel(1);
-        let ready = self
-            .ready
-            .lock()
-            .map_err(|_| "clipboard readiness lock poisoned".to_string())?;
-        if !*ready {
+        let ready = self.ready.wait_for_pending_attempt(ATTEMPT_WAIT)?;
+        if !ready.ready {
             return Err("clipboard owner is unavailable".into());
         }
         self.sender
@@ -1108,11 +1196,8 @@ impl Supervisor {
             return Err("clipboard transfer exceeds maximum size".into());
         }
         let (reply, response) = mpsc::sync_channel(1);
-        let ready = self
-            .ready
-            .lock()
-            .map_err(|_| "clipboard readiness lock poisoned".to_string())?;
-        if !*ready {
+        let ready = self.ready.wait_for_pending_attempt(ATTEMPT_WAIT)?;
+        if !ready.ready {
             return Err("clipboard owner is unavailable".into());
         }
         self.sender
@@ -1133,11 +1218,8 @@ impl Supervisor {
 
     pub(super) fn restore_displaced(&self, digest: [u8; 32]) -> Result<(), String> {
         let (reply, response) = mpsc::sync_channel(1);
-        let ready = self
-            .ready
-            .lock()
-            .map_err(|_| "clipboard readiness lock poisoned".to_string())?;
-        if !*ready {
+        let ready = self.ready.wait_for_pending_attempt(ATTEMPT_WAIT)?;
+        if !ready.ready {
             return Err("clipboard owner is unavailable".into());
         }
         self.sender
@@ -1265,7 +1347,7 @@ impl ManagedClipboard for Service {
 fn run_managed(
     shutdown: Arc<AtomicBool>,
     requests: Receiver<SupervisorRequest>,
-    ready: Arc<Mutex<bool>>,
+    ready: Arc<Readiness>,
     supplied: Arc<Mutex<Option<std::path::PathBuf>>>,
 ) -> Result<(), String> {
     run_managed_with(
@@ -1297,7 +1379,7 @@ fn run_managed(
 fn run_managed_with<S, F>(
     shutdown: Arc<AtomicBool>,
     requests: Receiver<SupervisorRequest>,
-    ready: Arc<Mutex<bool>>,
+    ready: Arc<Readiness>,
     mut start: F,
     minimum_retry: Duration,
     maximum_retry: Duration,
@@ -1310,11 +1392,14 @@ where
     let mut retry = RetryBackoff::new(minimum_retry, maximum_retry);
 
     while !shutdown.load(Ordering::Acquire) {
-        match start() {
+        let target = ready.attempt_target();
+        let attempt = start();
+        if attempt.is_ok() {
+            ready.set_ready(true)?;
+        }
+        ready.attempt_finished(target)?;
+        match attempt {
             Ok(mut service) => {
-                *ready
-                    .lock()
-                    .map_err(|_| "clipboard readiness lock poisoned".to_string())? = true;
                 eprintln!("CVB_SERVICE event=clipboard_ready protocol=auto");
                 retry.reset();
                 // Recovery state is tied to this compositor connection only.
@@ -1372,9 +1457,7 @@ where
                     }
                 }
 
-                *ready
-                    .lock()
-                    .map_err(|_| "clipboard readiness lock poisoned".to_string())? = false;
+                ready.set_ready(false)?;
                 if shutdown.load(Ordering::Acquire) {
                     if let Err(error) = service.shutdown() {
                         // A compositor may disappear at the same moment as
@@ -1626,7 +1709,7 @@ mod tests {
         let service_shutdowns = Arc::clone(&shutdowns);
 
         let (_request_sender, request_receiver) = mpsc::sync_channel(1);
-        let ready = Arc::new(Mutex::new(false));
+        let ready = Arc::new(Readiness::new());
         run_managed_with(
             Arc::clone(&shutdown),
             request_receiver,
@@ -1730,7 +1813,7 @@ mod tests {
         let service_shutdowns = Arc::clone(&shutdowns);
 
         let (request_sender, request_receiver) = mpsc::sync_channel(1);
-        let ready = Arc::new(Mutex::new(false));
+        let ready = Arc::new(Readiness::new());
         // The first attempt fails and would wait a full minute. The wake
         // request queued below must end that wait at once.
         request_sender.send(SupervisorRequest::Wake).unwrap();
@@ -1775,6 +1858,126 @@ mod tests {
             Some(path.as_path())
         );
         supervisor.shutdown().unwrap();
+    }
+
+    #[test]
+    fn request_waits_for_the_pending_first_attempt_and_sees_its_success() {
+        let readiness = Arc::new(Readiness::new());
+        let supervisor = Arc::clone(&readiness);
+        let attempt = thread::spawn(move || {
+            let target = supervisor.attempt_target();
+            thread::sleep(Duration::from_millis(100));
+            supervisor.set_ready(true).unwrap();
+            supervisor.attempt_finished(target).unwrap();
+        });
+
+        let started = std::time::Instant::now();
+        let state = readiness
+            .wait_for_pending_attempt(Duration::from_secs(5))
+            .unwrap();
+        assert!(state.ready);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(state);
+        attempt.join().unwrap();
+    }
+
+    #[test]
+    fn request_does_not_wait_when_no_attempt_is_pending() {
+        let readiness = Readiness::new();
+        let target = readiness.attempt_target();
+        readiness.attempt_finished(target).unwrap();
+
+        let started = std::time::Instant::now();
+        let state = readiness
+            .wait_for_pending_attempt(Duration::from_secs(5))
+            .unwrap();
+        assert!(!state.ready);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn failed_attempt_releases_waiting_requests_promptly() {
+        let readiness = Arc::new(Readiness::new());
+        let supervisor = Arc::clone(&readiness);
+        let attempt = thread::spawn(move || {
+            let target = supervisor.attempt_target();
+            thread::sleep(Duration::from_millis(50));
+            supervisor.attempt_finished(target).unwrap();
+        });
+
+        let started = std::time::Instant::now();
+        let state = readiness
+            .wait_for_pending_attempt(Duration::from_secs(5))
+            .unwrap();
+        assert!(!state.ready);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(state);
+        attempt.join().unwrap();
+    }
+
+    #[test]
+    fn endpoint_supplied_during_an_attempt_keeps_requests_waiting_for_the_next() {
+        let readiness = Readiness::new();
+        // An attempt starts without the endpoint...
+        let first = readiness.attempt_target();
+        // ...a session supplies one while it runs...
+        assert!(readiness.request_attempt());
+        // ...and the first attempt fails.
+        readiness.attempt_finished(first).unwrap();
+
+        let state = readiness.lock().unwrap();
+        assert!(state.completed < state.requested);
+        drop(state);
+
+        let second = readiness.attempt_target();
+        readiness.set_ready(true).unwrap();
+        readiness.attempt_finished(second).unwrap();
+        let state = readiness
+            .wait_for_pending_attempt(Duration::from_secs(5))
+            .unwrap();
+        assert!(state.ready);
+        drop(state);
+        assert!(!readiness.request_attempt());
+    }
+
+    #[test]
+    fn supervisor_answers_a_request_made_while_its_attempt_runs() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let start_shutdowns = Arc::clone(&shutdowns);
+        let (_request_sender, request_receiver) = mpsc::sync_channel(1);
+        let ready = Arc::new(Readiness::new());
+        let waiter_ready = Arc::clone(&ready);
+        let supervisor_shutdown = Arc::clone(&shutdown);
+
+        let supervisor = thread::spawn(move || {
+            run_managed_with(
+                supervisor_shutdown,
+                request_receiver,
+                ready,
+                move || {
+                    // A slow but successful compositor connection.
+                    thread::sleep(Duration::from_millis(150));
+                    Ok(FakeClipboard {
+                        finished: false,
+                        shutdowns: Arc::clone(&start_shutdowns),
+                    })
+                },
+                Duration::from_millis(1),
+                Duration::from_millis(2),
+                Duration::from_millis(1),
+            )
+        });
+
+        let state = waiter_ready
+            .wait_for_pending_attempt(Duration::from_secs(5))
+            .unwrap();
+        assert!(state.ready, "the request must see the connection, not fail");
+        drop(state);
+
+        shutdown.store(true, Ordering::Release);
+        supervisor.join().unwrap().unwrap();
+        assert_eq!(shutdowns.load(Ordering::Acquire), 1);
     }
 
     #[test]
