@@ -3,6 +3,8 @@ CVB_END_MARKER_PREFIX=$'\e]777;CVB;END;'
 CVB_SKIP_MARKER=$'\e]777;CVB;SKIP\a'
 CVB_COMMAND_MARKER_PREFIX=$'\e]777;CVB;COMMAND;'
 CVB_READY_MARKER=$'\e]777;CVB;READY\a'
+CVB_CTRL_C_EMPTY_MARKER=$'\e]777;CVB;CTRLC;EMPTY\a'
+CVB_CTRL_C_LINE_MARKER=$'\e]777;CVB;CTRLC;LINE\a'
 
 # Top-level simple commands run since the last prompt, recorded by the DEBUG
 # trap. Used to decide whether an empty capture may be skipped (see
@@ -86,7 +88,7 @@ cvb_control_debug() {
     # Record only top-level commands. FUNCNAME holds just this trap function
     # unless `functrace` is on and the command runs inside another function.
     # The prompt hook itself is not part of the user's command line.
-    if ((${#FUNCNAME[@]} == 1)) && [[ $command != cvb_control_prompt ]]; then
+    if ((${#FUNCNAME[@]} == 1)) && [[ $command != cvb_control_prompt && $command != cvb_control_ctrl_c_probe ]]; then
         CVB_TRACED_COMMANDS+=("$command")
         cvb_control_emit_command "$command"
     fi
@@ -219,6 +221,22 @@ declare -F _cvb_complete >/dev/null 2>&1 && complete -F _cvb_complete cvb
 bind -m emacs '"\e[9999~": redraw-current-line' 2>/dev/null
 bind -m vi-insert '"\e[9999~": redraw-current-line' 2>/dev/null
 bind -m vi-command '"\e[9999~": redraw-current-line' 2>/dev/null
+
+# Ctrl+C at an empty primary prompt copies the last output again. CVB holds
+# the Ctrl+C typed at the primary prompt and sends this private key sequence;
+# Readline runs the probe, which reports whether the edit line is empty. Only
+# Readline knows that exactly (history recall, kills, vi mode). When the line
+# is not empty, CVB forwards the held Ctrl+C unchanged.
+cvb_control_ctrl_c_probe() {
+    if [[ -z $READLINE_LINE ]]; then
+        printf '%s' "$CVB_CTRL_C_EMPTY_MARKER"
+    else
+        printf '%s' "$CVB_CTRL_C_LINE_MARKER"
+    fi
+}
+bind -m emacs -x '"\e[9997~": cvb_control_ctrl_c_probe' 2>/dev/null
+bind -m vi-insert -x '"\e[9997~": cvb_control_ctrl_c_probe' 2>/dev/null
+bind -m vi-command -x '"\e[9997~": cvb_control_ctrl_c_probe' 2>/dev/null
 
 # Save the startup directory before the first prompt or command.
 cvb_control_save_directory

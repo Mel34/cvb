@@ -1,6 +1,6 @@
 # CVB 0.9.0 Integration Plan
 
-Status: ACTIVE — freeze lifted 2026-12-03; both 0.8.5 blockers fixed on this branch; local Arch validation and live Wayland validation pending; then Phase 4
+Status: ACTIVE — freeze lifted 2026-12-03; both 0.8.5 blockers fixed and live-validated; Phase 4 implemented (live validation pending); then Phase 3 live recovery checks and Phase 5
 
 ## 2026-12-03 — freeze lifted, 0.8.5 blockers fixed here
 
@@ -28,12 +28,24 @@ Finding: the "0.8.5" package was built from `f0b8219`, which already contained 0
 - `scripts/test-patch-paste.py` 78, `scripts/test-cli-bridge.py` 11, `scripts/test-command-lifecycle.sh` 35, `scripts/test-completion.sh` 42, `scripts/test-pull-exclude.sh` OK.
 - Harness fixes made along the way: the PTY and patch-paste harnesses depended on `CVB_CWD_FILE` from the surrounding CVB session (patch-paste then reported SKIP with exit 0); the fake clipboard service wrote captures non-atomically (readers could see an empty file); a focus test only looked at output before END; `socket_cleanup_preserves_replacement_socket` assumed a new socket never reuses a freed inode (false on ext4). `scripts/test-history.sh` is stale (compiles `src/shell.rs` standalone, not part of `verify.sh`) and was not touched.
 
+### Live validation (user's Arch/Wayland machine, 2026-12-03)
+
+- Candidate service started without `WAYLAND_DISPLAY` (the login condition): it adopted `/run/user/1000/wayland-1` from the first registering session and reached `clipboard_ready`.
+- That run exposed a startup race: the first session publishes its startup context immediately after registering, before the supervisor had connected; the write was rejected, startup dropped its session (revoked, re-registered) and the context never reached the clipboard. Fixed in `6a7fd49`: readiness now counts requested and completed connection attempts (service start and each newly supplied endpoint request one); a read, write or restore arriving while an attempt is pending waits for it (at most 5 s) instead of failing. Retested by the user: works.
+
+### Phase 4 — Ctrl+C repaste at an empty primary prompt (implemented)
+
+- Primary prompt = READY seen and nothing started since (CONT, START, END and a dispatched block line clear it).
+- Ctrl+C arriving alone at the primary prompt, with no block, pager, review or picker active and a saved buffer present, is held; stdin is not read meanwhile, so later keys keep their order. CVB sends a private key (`ESC [9997~`) bound with `bind -x` (emacs, vi-insert, vi-command) to `cvb_control_ctrl_c_probe`, which reports `READLINE_LINE` emptiness with a `CTRLC;EMPTY` / `CTRLC;LINE` marker. The DEBUG trap ignores the probe.
+- Empty: the saved session buffer is republished through the normal dispatch path and a one-line note is shown. Not empty: the held Ctrl+C is forwarded unchanged. Ctrl+C at a continuation prompt, while a command runs, or together with other keys is never held.
+- Readline/Bash constraint found in testing: Bash cancels the line only when SIGINT breaks Readline's blocking read. A SIGINT that lands inside the `bind -x` handler, or during the redraw after it, is flagged and acted on later (the line survives and a later command misbehaves). The held Ctrl+C is therefore forwarded only after Readline's redraw, a 10 ms quiet period and with the shell process sleeping (`/proc/<pid>/stat` state `S`); 500 ms bounds every wait. A queued "nudge" key after the interrupt was tried and made it worse (input available means no interrupted read).
+- PTY tests: empty prompt copies again (repeatable, announced); typed text is cancelled and does not run; a recalled history line is cancelled; a line emptied with Ctrl+U counts as empty; empty continuation prompt keeps normal Ctrl+C; vi command mode; Ctrl+C together with other keys is ordinary. 113 passed over 10 consecutive runs and 2 runs under full CPU load.
+
 ### Next
 
-1. User: pull, run the full validation on Arch, install the candidate (`cvb` + `cvb-service`), restart `cvb.service`, then live-test: ordinary capture with the service started at login, the original sudo block, `sudo -n`, interactive sudo, Ctrl+C mid-block, four concurrent terminals.
+1. User: live-test Phase 4 in the candidate session (empty prompt, typed text, history recall, vi mode, PS2), plus the remaining blocker checks (original sudo block, `sudo -n`, interactive sudo, Ctrl+C mid-block, outage note, concurrent terminals).
 2. Phase 3 live recovery validation (outstanding from before the freeze).
-3. Phase 4 — Ctrl+C repaste at an empty primary prompt. READY gives an exact "primary prompt is up" signal to build on.
-4. Phase 5 — release hardening and packaging (remove `wl-clipboard` from the PKGBUILD; consider `WantedBy=graphical-session.target` where the compositor activates it).
+3. Phase 5 — release hardening and packaging (remove `wl-clipboard` from the PKGBUILD; consider `WantedBy=graphical-session.target` where the compositor activates it; README/cvb.1/manual.md for 0.9.0 behaviour).
 
 ## Development freeze — 2026-12-02 (lifted 2026-12-03)
 

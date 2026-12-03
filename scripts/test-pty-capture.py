@@ -1480,6 +1480,117 @@ fi""",
             )
             check("repeated repaste keeps the same bytes", third == first, third)
 
+            # Phase 4: Ctrl+C at an empty primary prompt copies the last output
+            # again; everywhere else it keeps its normal meaning.
+            READY = b"\x1b]777;CVB;READY\x07"
+
+            def at_prompt():
+                drain_terminal(0.3)
+                buffer.clear()
+
+            def ctrl_c_copies(name, before_keys=b""):
+                at_prompt()
+                before = len(clipboard_files(clipboard_dir))
+                if before_keys:
+                    os.write(master, before_keys)
+                    drain_terminal(0.2)
+                os.write(master, b"\x03")
+                try:
+                    payload = wait_for_payload(clipboard_dir, before + 1, timeout=5)[before]
+                except TimeoutError:
+                    payload = None
+                check(name, payload == first, (payload, bytes(buffer)[-400:]))
+
+            def ctrl_c_does_not_copy(name, before_keys=b""):
+                at_prompt()
+                before = len(clipboard_files(clipboard_dir))
+                if before_keys:
+                    os.write(master, before_keys)
+                    drain_terminal(0.2)
+                os.write(master, b"\x03")
+                drain_terminal(1.0)
+                check(
+                    name,
+                    len(clipboard_files(clipboard_dir)) == before
+                    and b"copied the last output again" not in bytes(buffer),
+                    bytes(buffer)[-200:],
+                )
+
+            ctrl_c_copies("Ctrl+C at an empty primary prompt copies the last output again")
+            check(
+                "Ctrl+C repaste is announced on screen",
+                b"CVB: copied the last output again" in bytes(buffer),
+                bytes(buffer)[-200:],
+            )
+            ctrl_c_copies("Ctrl+C repaste is repeatable")
+
+            ctrl_c_does_not_copy(
+                "Ctrl+C with typed text cancels the line instead", b"echo PTY_TYPED_NOT_RUN"
+            )
+            run_command(
+                "the cancelled line did not run",
+                "printf 'PTY_AFTER_TYPED_CTRL_C\\n'",
+                clipboard_dir,
+                (b"PTY_AFTER_TYPED_CTRL_C",),
+                (b"PTY_TYPED_NOT_RUN",),
+            )
+            first = run_command(
+                "Ctrl+C repaste source",
+                "printf 'PTY_CTRL_C_SOURCE\\n'",
+                clipboard_dir,
+                (b"PTY_CTRL_C_SOURCE",),
+            )
+            ctrl_c_does_not_copy("Ctrl+C on a recalled history line cancels it", b"\x1b[A")
+            ctrl_c_copies("an emptied line counts as empty", b"abc\x15")
+
+            # An empty continuation prompt is not the primary prompt.
+            at_prompt()
+            before = len(clipboard_files(clipboard_dir))
+            os.write(master, b"if true; then\n")
+            read_until(b"\x1b]777;CVB;CONT\x07")
+            drain_terminal(0.2)
+            os.write(master, b"\x03")
+            drain_terminal(1.0)
+            check(
+                "Ctrl+C at an empty continuation prompt keeps its normal meaning",
+                b"copied the last output again" not in bytes(buffer),
+                bytes(buffer)[-200:],
+            )
+            run_command(
+                "the shell is back at the primary prompt after that Ctrl+C",
+                "printf 'PTY_AFTER_CONT_CTRL_C\\n'",
+                clipboard_dir,
+                (b"PTY_AFTER_CONT_CTRL_C",),
+            )
+            first = run_command(
+                "Ctrl+C repaste source after continuation test",
+                "printf 'PTY_CTRL_C_SOURCE_2\\n'",
+                clipboard_dir,
+                (b"PTY_CTRL_C_SOURCE_2",),
+            )
+
+            # Vi editing mode, empty line in command mode.
+            run_command("switch to vi mode", "set -o vi", clipboard_dir, (b"",))
+            first = run_command(
+                "Ctrl+C repaste source in vi mode",
+                "printf 'PTY_CTRL_C_VI\\n'",
+                clipboard_dir,
+                (b"PTY_CTRL_C_VI",),
+            )
+            ctrl_c_copies("Ctrl+C at an empty prompt works in vi command mode", b"\x1b")
+            run_command("switch back to emacs mode", "set -o emacs", clipboard_dir, (b"",))
+
+            # A Ctrl+C typed right behind other keys is ordinary.
+            at_prompt()
+            before = len(clipboard_files(clipboard_dir))
+            os.write(master, b"x\x03")
+            drain_terminal(1.0)
+            check(
+                "Ctrl+C that arrives together with other keys is ordinary",
+                len(clipboard_files(clipboard_dir)) == before,
+                bytes(buffer)[-200:],
+            )
+
             # Preserve the normal shell-exit regression before starting a
             # second session dedicated to interrupted command-block teardown.
             os.write(master, b"exit\n")

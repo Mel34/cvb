@@ -71,6 +71,10 @@ enum MarkerEvent {
     End(i32),
     /// The prompt hooks have run and the shell is about to read input.
     Ready,
+    /// Readline's answer to the Ctrl+C probe: whether the edit line is empty.
+    CtrlC {
+        empty: bool,
+    },
 }
 
 struct MarkerScanner {
@@ -80,6 +84,8 @@ struct MarkerScanner {
     skip: Vec<u8>,
     cont: Vec<u8>,
     ready: Vec<u8>,
+    ctrl_c_empty: Vec<u8>,
+    ctrl_c_line: Vec<u8>,
     command_prefix: Vec<u8>,
     pending: Vec<u8>,
 }
@@ -1015,6 +1021,8 @@ impl MarkerScanner {
             skip: b"\x1b]777;CVB;SKIP\x07".to_vec(),
             cont: b"\x1b]777;CVB;CONT\x07".to_vec(),
             ready: b"\x1b]777;CVB;READY\x07".to_vec(),
+            ctrl_c_empty: b"\x1b]777;CVB;CTRLC;EMPTY\x07".to_vec(),
+            ctrl_c_line: b"\x1b]777;CVB;CTRLC;LINE\x07".to_vec(),
             command_prefix: b"\x1b]777;CVB;COMMAND;".to_vec(),
             pending: Vec::new(),
         }
@@ -1052,6 +1060,16 @@ impl MarkerScanner {
                     find_subslice(&self.pending, &self.ready),
                     self.ready.len(),
                     MarkerEvent::Ready,
+                ),
+                (
+                    find_subslice(&self.pending, &self.ctrl_c_empty),
+                    self.ctrl_c_empty.len(),
+                    MarkerEvent::CtrlC { empty: true },
+                ),
+                (
+                    find_subslice(&self.pending, &self.ctrl_c_line),
+                    self.ctrl_c_line.len(),
+                    MarkerEvent::CtrlC { empty: false },
                 ),
             ]
             .into_iter()
@@ -1155,6 +1173,8 @@ impl MarkerScanner {
                     self.skip.as_slice(),
                     self.cont.as_slice(),
                     self.ready.as_slice(),
+                    self.ctrl_c_empty.as_slice(),
+                    self.ctrl_c_line.as_slice(),
                     self.command_prefix.as_slice(),
                 ]
                 .iter()
@@ -1195,6 +1215,24 @@ fn decode_hex(bytes: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod marker_scanner_tests {
     use super::{MarkerEvent, MarkerScanner};
+
+    #[test]
+    fn ctrl_c_probe_answers_are_recognized() {
+        let mut scanner = MarkerScanner::new();
+        assert_eq!(
+            scanner.process(b"\x1b]777;CVB;CTRLC;EMPTY\x07P> "),
+            vec![
+                MarkerEvent::CtrlC { empty: true },
+                MarkerEvent::Data(b"P> ".to_vec())
+            ]
+        );
+        let line = b"\x1b]777;CVB;CTRLC;LINE\x07";
+        assert_eq!(scanner.process(&line[..12]), vec![]);
+        assert_eq!(
+            scanner.process(&line[12..]),
+            vec![MarkerEvent::CtrlC { empty: false }]
+        );
+    }
 
     #[test]
     fn ready_marker_is_recognized_whole_and_split_across_reads() {
@@ -1837,6 +1875,15 @@ mod clipboard_outage_tests {
     }
 }
 
+/// Private key sequence bound (with `bind -x`) to cvb_control_ctrl_c_probe,
+/// which reports whether Readline's edit line is empty.
+const CTRL_C_PROBE: &[u8] = b"\x1b[9997~";
+/// How long a held Ctrl+C waits for Readline's answer before it is forwarded
+/// as an ordinary interrupt. Readline answers within milliseconds; this only
+/// bounds the wait if the binding is missing.
+const CTRL_C_PROBE_WAIT: Duration = Duration::from_millis(500);
+const CTRL_C_REPASTE_NOTE: &str = "\r\nCVB: copied the last output again\r\n";
+
 /// Shown when a paste arrives while a pasted command block is still running.
 const BLOCK_BUSY_NOTE: &str = "\r\nCVB: a pasted command block is still running; this paste was not used. \
 Press Ctrl+C to cancel the block, or paste again when it has finished.\r\n";
@@ -1849,6 +1896,65 @@ fn interrupt_byte(master: &OwnedFd) -> Option<u8> {
         .unwrap_or(0x03);
     // _POSIX_VDISABLE
     (interrupt != 0).then_some(interrupt)
+}
+
+fn forward_interrupt(master: &OwnedFd) -> Result<(), String> {
+    if let Some(byte) = interrupt_byte(master) {
+        write_to_master(master, &[byte])?;
+    }
+    Ok(())
+}
+
+/// A Ctrl+C held at the primary prompt after Readline answered that the line
+/// is not empty. It must reach the shell while Readline is blocked reading
+/// input: Bash cancels the line only when the interrupt breaks that read. A
+/// SIGINT that lands earlier (inside the probe handler, or during the redraw
+/// that follows it) is only flagged and acted on later, at a wrong moment.
+/// So the interrupt waits until Readline has redrawn, the terminal has been
+/// quiet briefly, and the shell process is sleeping; the deadline bounds the
+/// wait in any case.
+struct HeldInterrupt {
+    deadline: Instant,
+    last_output: Option<Instant>,
+}
+
+impl HeldInterrupt {
+    const CHECK_INTERVAL: Duration = Duration::from_millis(5);
+    const QUIET: Duration = Duration::from_millis(10);
+
+    fn new(now: Instant) -> Self {
+        Self {
+            deadline: now + CTRL_C_PROBE_WAIT,
+            last_output: None,
+        }
+    }
+
+    fn output_seen(&mut self, now: Instant) {
+        self.last_output = Some(now);
+    }
+
+    fn due(&self, now: Instant, shell: Pid) -> bool {
+        now >= self.deadline
+            || self.last_output.is_some_and(|output| {
+                now.saturating_duration_since(output) >= Self::QUIET
+                    && process_is_sleeping(shell.as_raw())
+            })
+    }
+}
+
+/// Whether a process is in an interruptible sleep (state `S` in
+/// /proc/<pid>/stat), which for the shell at its prompt means Readline is
+/// blocked reading input. Unknown counts as sleeping, so the caller never
+/// waits on an unreadable file.
+fn process_is_sleeping(pid: i32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return true;
+    };
+    // The command name may contain spaces and parentheses; the state follows
+    // the last ')'.
+    stat.rfind(')')
+        .and_then(|end| stat[end + 1..].trim_start().chars().next())
+        .is_none_or(|state| state == 'S')
 }
 
 /// Publishes the aggregated report of a finished or cancelled command block.
@@ -2611,6 +2717,17 @@ fn proxy(
     // (continuation prompt) arrived since the last START, END or line CVB
     // wrote for a pasted command block.
     let mut shell_reading = false;
+    // The primary prompt is up: READY arrived and nothing has started since.
+    // Unlike `shell_reading`, false at a continuation (PS2) prompt.
+    let mut primary_prompt = false;
+    // A Ctrl+C typed at the primary prompt, held until Readline answers the
+    // probe (see CTRL_C_PROBE). Stdin is not read meanwhile, so later keys
+    // keep their order behind it.
+    let mut ctrl_c_probe: Option<Instant> = None;
+    // Readline said the line is not empty; the held Ctrl+C goes to the shell
+    // once Readline is waiting for input again (see HeldInterrupt).
+    let mut ctrl_c_forward: Option<HeldInterrupt> = None;
+    let mut ctrl_c_repaste_note = false;
     let mut clipboard_outage = ClipboardOutage::default();
     // Recognizes a patch pasted at an idle prompt (see src/patch/). Everything
     // else typed or pasted goes to the shell unchanged.
@@ -2645,6 +2762,7 @@ fn proxy(
                 if shell_reading && let Some(line) = block.next_line() {
                     write_to_master(master, &line)?;
                     shell_reading = false;
+                    primary_prompt = false;
                     debug_log(
                         "command_block_line_dispatched",
                         &format!(
@@ -2673,6 +2791,25 @@ fn proxy(
                     )?;
                     command_block = None;
                 }
+            }
+
+            if ctrl_c_probe.is_some_and(|deadline| Instant::now() >= deadline) {
+                // No answer from Readline (the binding is missing or the shell
+                // is busy): behave like an ordinary Ctrl+C.
+                ctrl_c_probe = None;
+                debug_log("ctrl_c_probe_timeout", "forwarding the held interrupt");
+                forward_interrupt(master)?;
+            }
+            if let Some(held) = ctrl_c_forward.as_ref()
+                && held.due(Instant::now(), child)
+            {
+                ctrl_c_forward = None;
+                debug_log("ctrl_c_forwarded", "line not empty");
+                forward_interrupt(master)?;
+            }
+
+            if std::mem::take(&mut ctrl_c_repaste_note) {
+                show_note(CTRL_C_REPASTE_NOTE, master, &stdout, &mut screen_terminal)?;
             }
 
             // Captures waiting while no service connection exists.
@@ -2768,9 +2905,11 @@ fn proxy(
             let keyboard_fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(keyboard.fd()) };
             let keybind_fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(keybind_watcher.fd()) };
 
-            let stdin_poll_flags = if chunk_pager
-                .as_ref()
-                .is_some_and(|pager| pager.is_publishing())
+            let stdin_poll_flags = if ctrl_c_probe.is_some()
+                || ctrl_c_forward.is_some()
+                || chunk_pager
+                    .as_ref()
+                    .is_some_and(|pager| pager.is_publishing())
             {
                 nix::poll::PollFlags::empty()
             } else {
@@ -2801,7 +2940,16 @@ fn proxy(
             let chunk_pager_timeout = chunk_pager
                 .as_ref()
                 .and_then(|pager| pager.poll_timeout_ms(now));
+            let ctrl_c_timeout = ctrl_c_probe
+                .map(|deadline| {
+                    let remaining = deadline.saturating_duration_since(now).as_millis();
+                    remaining.min(u128::from(u16::MAX)) as u16
+                })
+                .or(ctrl_c_forward
+                    .as_ref()
+                    .map(|_| HeldInterrupt::CHECK_INTERVAL.as_millis() as u16));
             let poll_timeout = [
+                ctrl_c_timeout,
                 patch_input.poll_timeout_ms(now),
                 report_paste.poll_timeout_ms(now),
                 picker_timeout,
@@ -3175,6 +3323,25 @@ fn proxy(
                     }
                     None => buffer[..count].to_vec(),
                 };
+                // Ctrl+C alone at the empty primary prompt copies the last
+                // output again. Whether the line is empty is Readline's to
+                // say: hold the byte and ask (the answer is a marker).
+                let typed = if chunk_pager.is_none()
+                    && patch_state.review.is_none()
+                    && patch_state.picker.is_none()
+                    && primary_prompt
+                    && !capture.capturing
+                    && command_block.is_none()
+                    && interrupt_byte(master).is_some_and(|byte| typed == [byte])
+                    && crate::clipboard::last_copy().is_some()
+                {
+                    write_to_master(master, CTRL_C_PROBE)?;
+                    ctrl_c_probe = Some(Instant::now() + CTRL_C_PROBE_WAIT);
+                    debug_log("ctrl_c_probe_sent", "");
+                    Vec::new()
+                } else {
+                    typed
+                };
                 if let Some(pager) = chunk_pager.as_mut() {
                     let action = pager.feed_input(&typed, Instant::now());
                     handle_chunk_pager_action(
@@ -3353,6 +3520,11 @@ fn proxy(
                     match event {
                         MarkerEvent::Data(output) => {
                             capture_terminal_output(&mut capture, &mut transcript, &output);
+                            if !output.is_empty()
+                                && let Some(held) = ctrl_c_forward.as_mut()
+                            {
+                                held.output_seen(Instant::now());
+                            }
                         }
 
                         MarkerEvent::Pathop => {
@@ -3375,10 +3547,33 @@ fn proxy(
 
                         MarkerEvent::Ready => {
                             shell_reading = true;
+                            primary_prompt = true;
+                        }
+
+                        MarkerEvent::CtrlC { empty } => {
+                            if ctrl_c_probe.take().is_none() {
+                                continue;
+                            }
+                            debug_log("ctrl_c_probe_answer", &format!("empty={empty}"));
+                            match crate::clipboard::last_copy() {
+                                Some(last) if empty => {
+                                    debug_log("ctrl_c_repaste", &format!("bytes={}", last.len()));
+                                    retain_or_dispatch_capture(
+                                        last,
+                                        focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                        &mut clipboard_dispatch,
+                                    )?;
+                                    ctrl_c_repaste_note = true;
+                                }
+                                _ => {
+                                    ctrl_c_forward = Some(HeldInterrupt::new(Instant::now()));
+                                }
+                            }
                         }
 
                         MarkerEvent::Continue => {
                             shell_reading = true;
+                            primary_prompt = false;
                             if let Some(block) = command_block.as_mut() {
                                 block.line_continues();
                                 debug_log(
@@ -3417,6 +3612,7 @@ fn proxy(
 
                         MarkerEvent::Start => {
                             shell_reading = false;
+                            primary_prompt = false;
                             if let Some(block) = command_block.as_mut() {
                                 block.command_started();
                             }
@@ -3436,6 +3632,7 @@ fn proxy(
 
                         MarkerEvent::End(status) => {
                             shell_reading = false;
+                            primary_prompt = false;
                             let capturing_before = capture.capturing;
                             let skip_listed = std::mem::take(&mut skip_requested);
                             let repaste = take_repaste_request(
