@@ -2,6 +2,7 @@ CVB_START_MARKER=$'\e]777;CVB;START\a'
 CVB_END_MARKER_PREFIX=$'\e]777;CVB;END;'
 CVB_SKIP_MARKER=$'\e]777;CVB;SKIP\a'
 CVB_COMMAND_MARKER_PREFIX=$'\e]777;CVB;COMMAND;'
+CVB_READY_MARKER=$'\e]777;CVB;READY\a'
 
 # Top-level simple commands run since the last prompt, recorded by the DEBUG
 # trap. Used to decide whether an empty capture may be skipped (see
@@ -175,6 +176,12 @@ cvb_control_prompt() {
     fi
 
     cvb_control_save_directory
+
+    # END above means the command finished; READY means the shell is about to
+    # read input. The user's prompt hooks run in between and may start
+    # programs of their own, so CVB sends the next line of a pasted command
+    # block only after READY. Nothing may run after this marker.
+    printf '%s' "$CVB_READY_MARKER"
     cvb_control_restore_status "$status"
 }
 

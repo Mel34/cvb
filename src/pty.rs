@@ -69,6 +69,8 @@ enum MarkerEvent {
     Continue,
     Command(String),
     End(i32),
+    /// The prompt hooks have run and the shell is about to read input.
+    Ready,
 }
 
 struct MarkerScanner {
@@ -77,6 +79,7 @@ struct MarkerScanner {
     pathop: Vec<u8>,
     skip: Vec<u8>,
     cont: Vec<u8>,
+    ready: Vec<u8>,
     command_prefix: Vec<u8>,
     pending: Vec<u8>,
 }
@@ -95,17 +98,28 @@ struct BlockResult {
     rendered: Vec<u8>,
 }
 
-/// A pasted block of commands. CVB does not parse the text. It hands the lines
-/// to the shell and lets the shell say where each command ends: every line
-/// read ends in either a continuation prompt (CONT marker) or a completed
-/// prompt (END marker), so counting those markers accounts for every line,
-/// whatever the line holds (a compound command, a heredoc, an open quote, a
-/// trailing backslash, a blank line, a comment).
+/// A pasted block of commands. CVB does not parse the text, and it does not
+/// hand the whole paste to the terminal at once: a running program (sudo is
+/// the known case) may read or discard pending terminal input, which would
+/// swallow the commands after it. CVB keeps the lines and writes one at a
+/// time, only when the shell is reading input again: after the continuation
+/// prompt (CONT marker) or after the prompt hooks have run (READY marker).
+///
+/// The shell still says where each command ends: every line it reads ends in
+/// either a continuation prompt (CONT) or a completed prompt (END), so counting
+/// those markers accounts for every line, whatever it holds (a compound
+/// command, a heredoc, an open quote, a trailing backslash, a blank line, a
+/// comment). A marker with no line in flight (Ctrl+C at the prompt, a prompt
+/// redraw) never consumes a line that was not sent.
 struct CommandBlockCapture {
-    /// Every line of the paste as written to the shell, blank ones included.
+    /// Every line of the paste, blank ones included.
     lines: Vec<String>,
+    /// Lines written to the shell; at most one ahead of `consumed`.
+    dispatched: usize,
     /// Lines the shell has finished reading.
     consumed: usize,
+    /// Ctrl+C: no further line is sent. The line in flight stays the shell's.
+    cancelled: bool,
     /// Lines of the command the shell is still reading.
     open: Vec<String>,
     results: Vec<BlockResult>,
@@ -149,7 +163,9 @@ impl CommandBlockCapture {
     fn new(bytes: &[u8]) -> Self {
         Self {
             lines: split_pasted_lines(&String::from_utf8_lossy(bytes)),
+            dispatched: 0,
             consumed: 0,
+            cancelled: false,
             open: Vec::new(),
             results: Vec::new(),
             started_at: None,
@@ -162,8 +178,40 @@ impl CommandBlockCapture {
         self.started_at.get_or_insert_with(Instant::now);
     }
 
+    /// A line was written to the shell and has not been read to the end yet.
+    fn in_flight(&self) -> bool {
+        self.dispatched > self.consumed
+    }
+
+    /// The next line to write, if the previous one has been read and the
+    /// block was not cancelled. The caller writes it only when the shell is
+    /// reading input.
+    fn next_line(&mut self) -> Option<Vec<u8>> {
+        if self.cancelled || self.in_flight() {
+            return None;
+        }
+        let mut bytes = self.lines.get(self.dispatched)?.as_bytes().to_vec();
+        bytes.push(b'\n');
+        self.dispatched += 1;
+        Some(bytes)
+    }
+
+    /// Ctrl+C: send nothing more.
+    fn cancel(&mut self) {
+        self.cancelled = true;
+    }
+
+    /// Nothing more will happen: every line was read, or the block was
+    /// cancelled and the shell has finished with the line it had.
+    fn done(&self) -> bool {
+        self.finished() || (self.cancelled && !self.in_flight())
+    }
+
     /// The shell read the next line and wants more input for the command.
     fn line_continues(&mut self) {
+        if !self.in_flight() {
+            return;
+        }
         if let Some(line) = self.lines.get(self.consumed) {
             self.open.push(line.clone());
             self.consumed += 1;
@@ -174,6 +222,9 @@ impl CommandBlockCapture {
     /// exit status and output when a command ran; it is `None` for a blank
     /// line, a comment, or input the shell refused to run.
     fn line_completes(&mut self, executed: Option<(i32, Vec<u8>)>, status: i32) {
+        if !self.in_flight() {
+            return;
+        }
         let mut source = std::mem::take(&mut self.open);
         if let Some(line) = self.lines.get(self.consumed) {
             source.push(line.clone());
@@ -209,6 +260,9 @@ impl CommandBlockCapture {
     /// Repaste republishes the previous capture; its own command result must
     /// never replace that clipboard content.
     fn line_completes_ignored(&mut self) {
+        if !self.in_flight() {
+            return;
+        }
         self.open.clear();
         if self.lines.get(self.consumed).is_some() {
             self.consumed += 1;
@@ -294,8 +348,101 @@ mod command_block_notification_tests {
         block.command_started();
         assert_eq!(block.started_at, first_start);
 
+        assert!(block.next_line().is_some());
         block.line_completes(Some((0, Vec::new())), 0);
         assert!(block.executed_any);
+    }
+
+    #[test]
+    fn command_block_sends_one_line_per_shell_acknowledgement() {
+        let mut block = CommandBlockCapture::new(b"first\n\nlast\n");
+
+        assert_eq!(block.next_line().unwrap(), b"first\n");
+        // Nothing more until the shell has read the first line.
+        assert!(block.next_line().is_none());
+
+        block.line_completes(Some((0, Vec::new())), 0);
+        assert_eq!(block.next_line().unwrap(), b"\n");
+        assert!(block.next_line().is_none());
+
+        block.line_completes(None, 0);
+        assert_eq!(block.next_line().unwrap(), b"last\n");
+        block.line_completes(Some((0, Vec::new())), 0);
+
+        assert!(block.done());
+        assert!(block.next_line().is_none());
+        assert_eq!(block.results.len(), 2);
+    }
+
+    #[test]
+    fn marker_without_a_line_in_flight_consumes_nothing() {
+        // Ctrl+C at an empty prompt or a prompt redraw produces markers while
+        // CVB has not sent the line yet.
+        let mut block = CommandBlockCapture::new(b"first\nsecond\n");
+
+        block.line_completes(None, 130);
+        block.line_continues();
+        block.line_completes_ignored();
+
+        assert_eq!(block.consumed, 0);
+        assert!(block.results.is_empty());
+        assert_eq!(block.next_line().unwrap(), b"first\n");
+    }
+
+    #[test]
+    fn cancelled_block_sends_nothing_more_and_reports_unsent_lines() {
+        let mut block = CommandBlockCapture::new(b"sleep 30\necho AFTER\ntrue\n");
+        assert_eq!(block.next_line().unwrap(), b"sleep 30\n");
+
+        block.cancel();
+        // The interrupted command still belongs to the shell.
+        assert!(!block.done());
+        block.line_completes(Some((130, b"^C\n".to_vec())), 130);
+
+        assert!(block.done());
+        assert!(block.next_line().is_none());
+        let report = String::from_utf8(super::render_command_block_report(&block)).unwrap();
+        assert!(report.contains("Command 1/1: sleep 30"), "{report}");
+        assert!(report.contains("Exit status: 130 (FAIL)"), "{report}");
+        assert!(
+            report.contains(
+                "Not started, cancelled with Ctrl+C (2 lines):\n    echo AFTER\n    true\n"
+            ),
+            "{report}"
+        );
+        assert!(!report.contains("echo AFTER\nExit status"), "{report}");
+    }
+
+    #[test]
+    fn cancel_during_a_continuation_reports_the_open_command_incomplete() {
+        let mut block = CommandBlockCapture::new(b"for i in 1 2; do\n  echo $i\ndone\ntrue\n");
+        assert!(block.next_line().is_some());
+        block.line_continues();
+
+        // Ctrl+C at the continuation prompt: nothing is in flight.
+        block.cancel();
+
+        assert!(block.done());
+        assert!(block.next_line().is_none());
+        let report = String::from_utf8(super::render_command_block_report(&block)).unwrap();
+        assert!(report.contains("Command 1/1: for i in 1 2; do"), "{report}");
+        assert!(
+            report.contains("INCOMPLETE (cancelled with Ctrl+C)"),
+            "{report}"
+        );
+        assert!(
+            report.contains("cancelled with Ctrl+C (3 lines)"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn crlf_and_unicode_lines_are_sent_with_a_plain_newline() {
+        let mut block = CommandBlockCapture::new("echo ä\r\necho ✓\r\n".as_bytes());
+
+        assert_eq!(block.next_line().unwrap(), "echo ä\n".as_bytes());
+        block.line_completes(Some((0, Vec::new())), 0);
+        assert_eq!(block.next_line().unwrap(), "echo ✓\n".as_bytes());
     }
 
     #[test]
@@ -323,7 +470,9 @@ fn render_command_block_report(block: &CommandBlockCapture) -> Vec<u8> {
     // command it was reading or running, then lines it never reached.
     let mut running = block.open.clone();
     let mut not_started_from = block.consumed;
-    if let Some(line) = block.lines.get(block.consumed) {
+    if block.in_flight()
+        && let Some(line) = block.lines.get(block.consumed)
+    {
         running.push(line.clone());
         not_started_from = block.consumed + 1;
     }
@@ -361,11 +510,22 @@ fn render_command_block_report(block: &CommandBlockCapture) -> Vec<u8> {
     let incomplete = usize::from(!running.is_empty());
     if incomplete == 1 {
         push_source(&mut report, total, total, &running);
-        report.push_str("Exit status: INCOMPLETE (no completion marker received)\n\n");
+        if block.cancelled {
+            report.push_str("Exit status: INCOMPLETE (cancelled with Ctrl+C)\n\n");
+        } else {
+            report.push_str("Exit status: INCOMPLETE (no completion marker received)\n\n");
+        }
     }
 
     if !not_started.is_empty() {
-        report.push_str(&format!("Not started ({} lines):\n", not_started.len()));
+        if block.cancelled {
+            report.push_str(&format!(
+                "Not started, cancelled with Ctrl+C ({} lines):\n",
+                not_started.len()
+            ));
+        } else {
+            report.push_str(&format!("Not started ({} lines):\n", not_started.len()));
+        }
         for line in &not_started {
             report.push_str(&format!("    {}\n", line.trim()));
         }
@@ -589,7 +749,10 @@ mod transcript_tests {
     fn command_block_report_marks_the_unfinished_command_and_lists_unstarted_lines() {
         let mut block =
             CommandBlockCapture::new(b"printf one\nexec sleep 30\n# note\ntrue\nfalse\n");
+        assert!(block.next_line().is_some());
         block.line_completes(Some((0, b"one\n".to_vec())), 0);
+        // `exec sleep 30` is sent; the shell never reports back.
+        assert!(block.next_line().is_some());
 
         let report = String::from_utf8(render_command_block_report(&block)).unwrap();
 
@@ -607,18 +770,28 @@ mod transcript_tests {
             b"if true; then\n  echo yes\nfi\n\n# note\ncat <<EOF\n\nbody\nEOF\ntrue\n",
         );
         // if / echo continue, fi completes the command.
+        assert!(block.next_line().is_some());
         block.line_continues();
+        assert!(block.next_line().is_some());
         block.line_continues();
+        assert!(block.next_line().is_some());
         block.line_completes(Some((0, b"yes\n".to_vec())), 0);
         // blank line and comment: the shell ran nothing.
+        assert!(block.next_line().is_some());
         block.line_completes(None, 0);
+        assert!(block.next_line().is_some());
         block.line_completes(None, 0);
         // heredoc: the command line, a blank line and the body continue.
+        assert!(block.next_line().is_some());
         block.line_continues();
+        assert!(block.next_line().is_some());
         block.line_continues();
+        assert!(block.next_line().is_some());
         block.line_continues();
         assert!(!block.finished());
+        assert!(block.next_line().is_some());
         block.line_completes(Some((0, b"\nbody\n".to_vec())), 0);
+        assert!(block.next_line().is_some());
         block.line_completes(Some((0, Vec::new())), 0);
 
         assert!(block.finished());
@@ -637,6 +810,7 @@ mod transcript_tests {
     #[test]
     fn command_block_reports_input_the_shell_refused_to_run() {
         let mut block = CommandBlockCapture::new(b"fi\n");
+        assert!(block.next_line().is_some());
         block.line_completes(None, 2);
 
         let report = String::from_utf8(render_command_block_report(&block)).unwrap();
@@ -650,6 +824,7 @@ mod transcript_tests {
     fn ignored_internal_command_is_consumed_without_a_result() {
         let mut block = CommandBlockCapture::new(b"cvb repaste\n");
 
+        assert!(block.next_line().is_some());
         block.line_completes_ignored();
 
         assert!(block.finished());
@@ -659,8 +834,10 @@ mod transcript_tests {
     #[test]
     fn ignored_internal_command_preserves_other_command_results() {
         let mut block = CommandBlockCapture::new(b"printf before\ncvb repaste\n");
+        assert!(block.next_line().is_some());
         block.line_completes(Some((0, b"before\n".to_vec())), 0);
 
+        assert!(block.next_line().is_some());
         block.line_completes_ignored();
 
         assert!(block.finished());
@@ -671,7 +848,9 @@ mod transcript_tests {
     #[test]
     fn command_block_that_ends_inside_a_compound_command_is_reported_incomplete() {
         let mut block = CommandBlockCapture::new(b"true\nif true; then\n");
+        assert!(block.next_line().is_some());
         block.line_completes(Some((0, Vec::new())), 0);
+        assert!(block.next_line().is_some());
         block.line_continues();
 
         assert!(block.finished());
@@ -835,6 +1014,7 @@ impl MarkerScanner {
             pathop: b"\x1b]777;CVB;PATHOP\x07".to_vec(),
             skip: b"\x1b]777;CVB;SKIP\x07".to_vec(),
             cont: b"\x1b]777;CVB;CONT\x07".to_vec(),
+            ready: b"\x1b]777;CVB;READY\x07".to_vec(),
             command_prefix: b"\x1b]777;CVB;COMMAND;".to_vec(),
             pending: Vec::new(),
         }
@@ -867,6 +1047,11 @@ impl MarkerScanner {
                     find_subslice(&self.pending, &self.cont),
                     self.cont.len(),
                     MarkerEvent::Continue,
+                ),
+                (
+                    find_subslice(&self.pending, &self.ready),
+                    self.ready.len(),
+                    MarkerEvent::Ready,
                 ),
             ]
             .into_iter()
@@ -969,6 +1154,7 @@ impl MarkerScanner {
                     self.pathop.as_slice(),
                     self.skip.as_slice(),
                     self.cont.as_slice(),
+                    self.ready.as_slice(),
                     self.command_prefix.as_slice(),
                 ]
                 .iter()
@@ -1009,6 +1195,23 @@ fn decode_hex(bytes: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod marker_scanner_tests {
     use super::{MarkerEvent, MarkerScanner};
+
+    #[test]
+    fn ready_marker_is_recognized_whole_and_split_across_reads() {
+        let mut scanner = MarkerScanner::new();
+        let marker = b"\x1b]777;CVB;READY\x07";
+
+        assert_eq!(
+            scanner.process(b"\x1b]777;CVB;END;000\x07prompt\x1b]777;CVB;READY\x07"),
+            vec![
+                MarkerEvent::End(0),
+                MarkerEvent::Data(b"prompt".to_vec()),
+                MarkerEvent::Ready
+            ]
+        );
+        assert_eq!(scanner.process(&marker[..9]), vec![]);
+        assert_eq!(scanner.process(&marker[9..]), vec![MarkerEvent::Ready]);
+    }
 
     #[test]
     fn recognizes_pathop_split_at_sixteenth_byte() {
@@ -1545,6 +1748,120 @@ fn write_to_master(master: &OwnedFd, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Tells the user, once per outage, that output is not reaching the
+/// clipboard. Clipboard failures are otherwise invisible: the capture is
+/// still saved for `cvb repaste`, but nothing on screen says it was not
+/// copied. A successful publication ends the outage.
+#[derive(Default)]
+struct ClipboardOutage {
+    reported: bool,
+    note: Option<String>,
+}
+
+impl ClipboardOutage {
+    /// cvb-service cannot be reached. Waiting captures are published once it
+    /// is back, so they are not lost.
+    fn service_unreachable(&mut self) {
+        self.fail(
+            "CVB: cvb-service is not running, so output is not being copied. \
+It is copied once the service starts (systemctl --user start cvb.service)."
+                .into(),
+        );
+    }
+
+    /// The service answered but did not publish. That capture is not retried
+    /// automatically; it stays available to `cvb repaste`.
+    fn write_rejected(&mut self, error: &str) {
+        let reason = if error.contains("unavailable") {
+            "cvb-service has no Wayland clipboard connection".to_string()
+        } else {
+            error.to_string()
+        };
+        self.fail(format!(
+            "CVB: output was not copied: {reason}. Run `cvb repaste` once the clipboard works again."
+        ));
+    }
+
+    fn fail(&mut self, note: String) {
+        if !self.reported {
+            self.reported = true;
+            self.note = Some(note);
+        }
+    }
+
+    fn recovered(&mut self) {
+        self.reported = false;
+        self.note = None;
+    }
+
+    /// The note to show now, if any. Only called while the shell is reading
+    /// input, so the note never lands inside a running program's screen.
+    fn take_note(&mut self) -> Option<String> {
+        self.note.take()
+    }
+}
+
+#[cfg(test)]
+mod clipboard_outage_tests {
+    use super::ClipboardOutage;
+
+    #[test]
+    fn an_outage_is_reported_once_until_publication_recovers() {
+        let mut outage = ClipboardOutage::default();
+
+        outage.write_rejected("CVB clipboard owner is unavailable");
+        let note = outage.take_note().unwrap();
+        assert!(note.contains("no Wayland clipboard connection"), "{note}");
+        assert!(note.contains("cvb repaste"), "{note}");
+
+        outage.write_rejected("CVB clipboard owner is unavailable");
+        outage.service_unreachable();
+        assert!(outage.take_note().is_none());
+
+        outage.recovered();
+        outage.service_unreachable();
+        let note = outage.take_note().unwrap();
+        assert!(note.contains("cvb-service is not running"), "{note}");
+    }
+
+    #[test]
+    fn other_rejections_name_the_service_error() {
+        let mut outage = ClipboardOutage::default();
+        outage.write_rejected("CVB clipboard service is busy");
+        assert!(
+            outage
+                .take_note()
+                .unwrap()
+                .contains("not copied: CVB clipboard service is busy")
+        );
+    }
+}
+
+/// Shown when a paste arrives while a pasted command block is still running.
+const BLOCK_BUSY_NOTE: &str = "\r\nCVB: a pasted command block is still running; this paste was not used. \
+Press Ctrl+C to cancel the block, or paste again when it has finished.\r\n";
+
+/// The byte the terminal turns into SIGINT (normally Ctrl+C), or `None` when
+/// interrupts are disabled.
+fn interrupt_byte(master: &OwnedFd) -> Option<u8> {
+    let interrupt = termios::tcgetattr(master.as_fd())
+        .map(|settings| settings.control_chars[termios::SpecialCharacterIndices::VINTR as usize])
+        .unwrap_or(0x03);
+    // _POSIX_VDISABLE
+    (interrupt != 0).then_some(interrupt)
+}
+
+/// Publishes the aggregated report of a finished or cancelled command block.
+fn publish_command_block_report(
+    block: &CommandBlockCapture,
+    focused: bool,
+    dispatch: &mut ClipboardDispatch,
+) -> Result<(), String> {
+    let rendered = render_command_block_report(block);
+    let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
+    retain_or_dispatch_capture(buffer, focused, dispatch)
+}
+
 /// What the proxy holds about a pasted patch between keystrokes.
 struct PatchState {
     /// `CVB_PATCH_REVIEW=on`: a recognized patch waits for Ctrl+B twice.
@@ -1593,11 +1910,37 @@ fn dispatch_paste_events(
                     screen_terminal,
                     clipboard_dispatch,
                 )?;
+                if let Some(block) = command_block.as_mut()
+                    && !block.cancelled
+                    && interrupt_byte(master).is_some_and(|byte| bytes.contains(&byte))
+                {
+                    // Cancel before the interrupt reaches the shell, so no
+                    // further line can follow it.
+                    block.cancel();
+                    debug_log(
+                        "command_block_cancel_requested",
+                        &format!(
+                            "dispatched={} lines={}",
+                            block.dispatched,
+                            block.lines.len()
+                        ),
+                    );
+                }
                 if !bytes.is_empty() {
                     write_to_master(master, &bytes)?;
                 }
             }
             PasteEvent::CommandBlock { body } => {
+                if command_block.is_some() {
+                    // Never mix a second paste into the lines still waiting,
+                    // and never let it reach the program that is running.
+                    debug_log(
+                        "command_block_paste_refused",
+                        &format!("bytes={}", body.len()),
+                    );
+                    print_screen_text(BLOCK_BUSY_NOTE, stdout, screen_terminal)?;
+                    continue;
+                }
                 let mut bytes = gate_input(
                     state,
                     body,
@@ -1614,8 +1957,18 @@ fn dispatch_paste_events(
                 if !bytes.ends_with(b"\n") && !bytes.ends_with(b"\r") {
                     bytes.push(b'\n');
                 }
-                write_to_master(master, &bytes)?;
-                *command_block = Some(CommandBlockCapture::new(&bytes));
+                // Lines are written one at a time by the proxy loop, each when
+                // the shell is reading input again.
+                let block = CommandBlockCapture::new(&bytes);
+                debug_log(
+                    "command_block_queued",
+                    &format!("lines={}", block.lines.len()),
+                );
+                *command_block = Some(block);
+            }
+            PasteEvent::Patch(text) if command_block.is_some() => {
+                debug_log("patch_paste_refused", &format!("bytes={}", text.len()));
+                print_screen_text(BLOCK_BUSY_NOTE, stdout, screen_terminal)?;
             }
             PasteEvent::Patch(text) => {
                 debug_log(
@@ -2254,6 +2607,11 @@ fn proxy(
     let mut repaste_command_pending = false;
     let mut repaste_request_confirmed = false;
     let mut command_block: Option<CommandBlockCapture> = None;
+    // The shell is reading input: READY (prompt hooks done) or CONT
+    // (continuation prompt) arrived since the last START, END or line CVB
+    // wrote for a pasted command block.
+    let mut shell_reading = false;
+    let mut clipboard_outage = ClipboardOutage::default();
     // Recognizes a patch pasted at an idle prompt (see src/patch/). Everything
     // else typed or pasted goes to the shell unchanged.
     let mut patch_input = crate::patch::input::PatchInput::new(crate::patch::deliver::enabled());
@@ -2283,6 +2641,59 @@ fn proxy(
 
     let proxy_result = (|| -> Result<(), String> {
         loop {
+            if let Some(block) = command_block.as_mut() {
+                if shell_reading && let Some(line) = block.next_line() {
+                    write_to_master(master, &line)?;
+                    shell_reading = false;
+                    debug_log(
+                        "command_block_line_dispatched",
+                        &format!(
+                            "dispatched={} lines={}",
+                            block.dispatched,
+                            block.lines.len()
+                        ),
+                    );
+                }
+                // Ctrl+C while no line was in flight: nothing more will come
+                // from the shell for this block, so report it now.
+                if block.cancelled && block.done() {
+                    debug_log(
+                        "command_block_cancelled",
+                        &format!(
+                            "dispatched={} consumed={} lines={}",
+                            block.dispatched,
+                            block.consumed,
+                            block.lines.len()
+                        ),
+                    );
+                    publish_command_block_report(
+                        block,
+                        focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                        &mut clipboard_dispatch,
+                    )?;
+                    command_block = None;
+                }
+            }
+
+            // Captures waiting while no service connection exists.
+            if master_client.is_none() && clipboard_dispatch.has_pending() {
+                clipboard_outage.service_unreachable();
+            }
+            if shell_reading
+                && !capture.capturing
+                && command_block.is_none()
+                && chunk_pager.is_none()
+                && let Some(note) = clipboard_outage.take_note()
+            {
+                debug_log("clipboard_outage_note", &note);
+                show_note(
+                    &format!("\r\n{note}\r\n"),
+                    master,
+                    &stdout,
+                    &mut screen_terminal,
+                )?;
+            }
+
             let now = Instant::now();
             if master_client.is_none() {
                 // A restore whose transport outcome is uncertain is never
@@ -2511,6 +2922,7 @@ fn proxy(
                                 let ordered_write = clipboard_dispatch.in_flight_is_ordered();
                                 match clipboard_dispatch.complete(result) {
                                     Ok(()) => {
+                                        clipboard_outage.recovered();
                                         debug_log(
                                             "clipboard_dispatch_acknowledged",
                                             "native clipboard write completed",
@@ -2547,6 +2959,9 @@ fn proxy(
                                             "clipboard_dispatch_failed",
                                             &format!("clipboard write rejected: {error}"),
                                         );
+                                        if !pager_write {
+                                            clipboard_outage.write_rejected(&error);
+                                        }
                                         if pager_write {
                                             fail_chunk_pager(
                                                 master,
@@ -2958,7 +3373,12 @@ fn proxy(
                             debug_log("marker_skip", &format!("skip_requested={skip_requested}"));
                         }
 
+                        MarkerEvent::Ready => {
+                            shell_reading = true;
+                        }
+
                         MarkerEvent::Continue => {
+                            shell_reading = true;
                             if let Some(block) = command_block.as_mut() {
                                 block.line_continues();
                                 debug_log(
@@ -2969,7 +3389,7 @@ fn proxy(
                                         block.lines.len()
                                     ),
                                 );
-                                if block.finished() {
+                                if block.done() {
                                     // The paste ended inside a compound command.
                                     let rendered = render_command_block_report(block);
                                     let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
@@ -2996,6 +3416,7 @@ fn proxy(
                         }
 
                         MarkerEvent::Start => {
+                            shell_reading = false;
                             if let Some(block) = command_block.as_mut() {
                                 block.command_started();
                             }
@@ -3014,6 +3435,7 @@ fn proxy(
                         }
 
                         MarkerEvent::End(status) => {
+                            shell_reading = false;
                             let capturing_before = capture.capturing;
                             let skip_listed = std::mem::take(&mut skip_requested);
                             let repaste = take_repaste_request(
@@ -3030,7 +3452,7 @@ fn proxy(
                                     let block_finished = if let Some(block) = command_block.as_mut()
                                     {
                                         block.line_completes_ignored();
-                                        block.finished()
+                                        block.done()
                                     } else {
                                         false
                                     };
@@ -3085,7 +3507,7 @@ fn proxy(
                                 // counts as read.
                                 if let Some(block) = command_block.as_mut() {
                                     block.line_completes(None, status);
-                                    if block.finished() {
+                                    if block.done() {
                                         notify_command_block_completion(
                                             block,
                                             focus.as_ref().is_some_and(|focus| !focus.is_focused()),
@@ -3117,7 +3539,7 @@ fn proxy(
                                 let repaste_buffer = crate::clipboard::last_copy();
                                 let block_finished = if let Some(block) = command_block.as_mut() {
                                     block.line_completes_ignored();
-                                    block.finished()
+                                    block.done()
                                 } else {
                                     false
                                 };
@@ -3170,7 +3592,7 @@ fn proxy(
                                     ),
                                 );
 
-                                if block.finished() {
+                                if block.done() {
                                     notify_command_block_completion(
                                         block,
                                         focus.as_ref().is_some_and(|focus| !focus.is_focused()),

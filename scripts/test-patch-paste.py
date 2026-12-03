@@ -142,6 +142,8 @@ class Session:
             "CVB_INIT_FILE": str(work / f"init-{name}"),
             "CVB_HISTORY_FILE": str(self.history),
             "CVB_PARENT_HISTORY_FILE": str(work / f"parent-history-{name}"),
+            # Normally exported by the parent shell's cvb function.
+            "CVB_CWD_FILE": str(work / f"cwd-{name}"),
             "CVB_BASH_SOURCE": str(source),
             "CVB_BASH_SHA256": hashlib.sha256(source.read_bytes()).hexdigest(),
             "TERM": "xterm",

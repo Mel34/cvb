@@ -61,6 +61,11 @@ impl ClipboardDispatch {
         self.pager_pending = Some(buffer);
     }
 
+    /// A capture or ordered report is waiting for publication.
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending.is_some() || !self.ordered.is_empty()
+    }
+
     pub(crate) fn has_pager_pending(&self) -> bool {
         self.pager_pending.is_some()
     }

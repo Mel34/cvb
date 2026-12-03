@@ -18,7 +18,11 @@ def clipboard_files(directory):
 def publish_clipboard(directory, contents):
     files = clipboard_files(directory)
     path = directory / f"capture-{len(files) + 1:03}.bin"
-    path.write_bytes(contents)
+    # Write under a name the readers do not match, then rename: a reader
+    # polling for new captures must never see a created-but-empty file.
+    temporary = directory / f".{path.name}.tmp"
+    temporary.write_bytes(contents)
+    temporary.rename(path)
     return path
 
 
