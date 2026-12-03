@@ -27,7 +27,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(2);
 
 const RECONNECT_INITIAL: Duration = Duration::from_millis(250);
-const RECONNECT_MAX: Duration = Duration::from_secs(30);
+// Retrying a missing socket costs almost nothing, and the outage note
+// promises that output is copied once the service starts: keep the wait short.
+const RECONNECT_MAX: Duration = Duration::from_secs(2);
 const RECONNECT_JITTER_PERCENT: u64 = 20;
 
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -1624,7 +1626,7 @@ mod tests {
         );
         assert!(delays[0] < delays[1]);
         let capped = backoff.next_delay();
-        assert!(capped >= Duration::from_secs(24) && capped <= RECONNECT_MAX);
+        assert!(capped >= RECONNECT_MAX * 8 / 10 && capped <= RECONNECT_MAX);
         backoff.reset();
         assert_eq!(backoff.failures(), 0);
         assert!(backoff.next_delay() <= Duration::from_millis(300));

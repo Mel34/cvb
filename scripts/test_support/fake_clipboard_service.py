@@ -64,6 +64,7 @@ class FakeClipboardService:
         self.published_digest = None
         self.next_session = 1
         self.stopping = threading.Event()
+        self.connections = set()
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.listener.bind(str(self.path))
         os.chmod(self.path, 0o600)
@@ -80,6 +81,8 @@ class FakeClipboardService:
                 continue
             except OSError:
                 break
+            with self.lock:
+                self.connections.add(stream)
             threading.Thread(target=self._handle, args=(stream,), daemon=True).start()
 
     @staticmethod
@@ -217,6 +220,16 @@ class FakeClipboardService:
         self.stopping.set()
         self.listener.close()
         self.thread.join(timeout=2)
+        # Like a real service exit: every session sees its connection close.
+        with self.lock:
+            connections = list(self.connections)
+            self.connections.clear()
+        for stream in connections:
+            try:
+                stream.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            stream.close()
         try:
             self.path.unlink()
         except FileNotFoundError:

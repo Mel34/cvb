@@ -1786,14 +1786,21 @@ fn write_to_master(master: &OwnedFd, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Tells the user, once per outage, that output is not reaching the
+/// Tells the user, once per outage and cause, that output is not reaching the
 /// clipboard. Clipboard failures are otherwise invisible: the capture is
 /// still saved for `cvb repaste`, but nothing on screen says it was not
-/// copied. A successful publication ends the outage.
+/// copied. A different cause is reported again, since its advice differs. A
+/// successful publication ends the outage.
 #[derive(Default)]
 struct ClipboardOutage {
-    reported: bool,
+    reported: Option<OutageCause>,
     note: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutageCause {
+    ServiceUnreachable,
+    WriteRejected,
 }
 
 impl ClipboardOutage {
@@ -1801,6 +1808,7 @@ impl ClipboardOutage {
     /// is back, so they are not lost.
     fn service_unreachable(&mut self) {
         self.fail(
+            OutageCause::ServiceUnreachable,
             "CVB: cvb-service is not running, so output is not being copied. \
 It is copied once the service starts (systemctl --user start cvb.service)."
                 .into(),
@@ -1815,20 +1823,20 @@ It is copied once the service starts (systemctl --user start cvb.service)."
         } else {
             error.to_string()
         };
-        self.fail(format!(
+        self.fail(OutageCause::WriteRejected, format!(
             "CVB: output was not copied: {reason}. Run `cvb repaste` once the clipboard works again."
         ));
     }
 
-    fn fail(&mut self, note: String) {
-        if !self.reported {
-            self.reported = true;
+    fn fail(&mut self, cause: OutageCause, note: String) {
+        if self.reported != Some(cause) {
+            self.reported = Some(cause);
             self.note = Some(note);
         }
     }
 
     fn recovered(&mut self) {
-        self.reported = false;
+        self.reported = None;
         self.note = None;
     }
 
@@ -1877,13 +1885,24 @@ mod clipboard_outage_tests {
         assert!(note.contains("cvb repaste"), "{note}");
 
         outage.write_rejected("CVB clipboard owner is unavailable");
-        outage.service_unreachable();
         assert!(outage.take_note().is_none());
 
         outage.recovered();
+        outage.write_rejected("CVB clipboard owner is unavailable");
+        assert!(outage.take_note().is_some());
+    }
+
+    #[test]
+    fn a_new_cause_during_an_outage_is_reported_once() {
+        let mut outage = ClipboardOutage::default();
+        outage.write_rejected("CVB clipboard owner is unavailable");
+        assert!(outage.take_note().is_some());
+
         outage.service_unreachable();
         let note = outage.take_note().unwrap();
         assert!(note.contains("cvb-service is not running"), "{note}");
+        outage.service_unreachable();
+        assert!(outage.take_note().is_none());
     }
 
     #[test]

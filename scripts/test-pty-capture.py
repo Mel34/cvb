@@ -1373,6 +1373,37 @@ fi""",
                 service.fail_writes = False
             drain_terminal(0.3)
 
+            # Service gone, then back: the waiting output is copied soon after
+            # the service starts, with no action from the user.
+            service.stop()
+            try:
+                drain_terminal()
+                buffer.clear()
+                before = len(clipboard_files(clipboard_dir))
+                os.write(master, b"printf 'PTY_WHILE_SERVICE_DOWN\\n'\n")
+                read_until_end_marker()
+                try:
+                    read_until(b"cvb-service is not running", timeout=5)
+                    unreachable_shown = True
+                except TimeoutError:
+                    unreachable_shown = False
+                check(
+                    "a stopped service is reported on screen",
+                    unreachable_shown and b"\\u{" not in bytes(buffer),
+                    bytes(buffer)[-300:],
+                )
+            finally:
+                service = FakeClipboardService(runtime, clipboard_dir)
+            try:
+                waiting = wait_for_payload(clipboard_dir, before + 1, timeout=5)[before]
+            except TimeoutError:
+                waiting = None
+            check(
+                "output waiting for the service is copied soon after it starts",
+                waiting is not None and b"PTY_WHILE_SERVICE_DOWN" in waiting,
+                waiting,
+            )
+
             run_command(
                 "silent failure reports its nonzero exit status",
                 "false",
