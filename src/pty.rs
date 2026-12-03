@@ -1840,6 +1840,30 @@ It is copied once the service starts (systemctl --user start cvb.service)."
 }
 
 #[cfg(test)]
+mod screen_note_tests {
+    #[test]
+    fn notes_are_plain_text_for_the_screen_printer() {
+        let mut outage = super::ClipboardOutage::default();
+        outage.service_unreachable();
+        let unreachable = outage.take_note().unwrap();
+        outage.recovered();
+        outage.write_rejected("CVB clipboard owner is unavailable");
+        let rejected = outage.take_note().unwrap();
+
+        for note in [
+            super::CTRL_C_REPASTE_NOTE,
+            super::BLOCK_BUSY_NOTE,
+            unreachable.as_str(),
+            rejected.as_str(),
+        ] {
+            assert!(!note.chars().any(char::is_control), "{note:?}");
+            let screen = String::from_utf8(crate::patch::deliver::screen_bytes(note)).unwrap();
+            assert!(!screen.contains("\\u{"), "{screen:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod clipboard_outage_tests {
     use super::ClipboardOutage;
 
@@ -1882,11 +1906,14 @@ const CTRL_C_PROBE: &[u8] = b"\x1b[9997~";
 /// as an ordinary interrupt. Readline answers within milliseconds; this only
 /// bounds the wait if the binding is missing.
 const CTRL_C_PROBE_WAIT: Duration = Duration::from_millis(500);
-const CTRL_C_REPASTE_NOTE: &str = "\r\nCVB: copied the last output again\r\n";
+// Notes are plain text: print_screen_text starts a fresh line, turns \n into
+// \r\n and makes any other control character visible (so a \r would show as
+// a literal `\u{d}`).
+const CTRL_C_REPASTE_NOTE: &str = "CVB: copied the last output again";
 
 /// Shown when a paste arrives while a pasted command block is still running.
-const BLOCK_BUSY_NOTE: &str = "\r\nCVB: a pasted command block is still running; this paste was not used. \
-Press Ctrl+C to cancel the block, or paste again when it has finished.\r\n";
+const BLOCK_BUSY_NOTE: &str = "CVB: a pasted command block is still running; this paste was not used. \
+Press Ctrl+C to cancel the block, or paste again when it has finished.";
 
 /// The byte the terminal turns into SIGINT (normally Ctrl+C), or `None` when
 /// interrupts are disabled.
@@ -2823,12 +2850,7 @@ fn proxy(
                 && let Some(note) = clipboard_outage.take_note()
             {
                 debug_log("clipboard_outage_note", &note);
-                show_note(
-                    &format!("\r\n{note}\r\n"),
-                    master,
-                    &stdout,
-                    &mut screen_terminal,
-                )?;
+                show_note(&note, master, &stdout, &mut screen_terminal)?;
             }
 
             let now = Instant::now();

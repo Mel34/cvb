@@ -1297,6 +1297,11 @@ fi""",
             read_until(END_PREFIX)
             paste_block(["printf 'PTY_SECOND_BLOCK\\n'"])
             read_until(b"a pasted command block is still running")
+            check(
+                "the refusal note shows no escaped control characters",
+                b"\\u{" not in bytes(buffer),
+                bytes(buffer)[-300:],
+            )
             first_payload = wait_for_payload(clipboard_dir, before + 1, timeout=10)[before]
             drain_terminal(1.5)
             check(
@@ -1332,7 +1337,11 @@ fi""",
                     shown = True
                 except TimeoutError:
                     shown = False
-                check("a rejected clipboard write is reported on screen", shown, bytes(buffer)[-300:])
+                check(
+                    "a rejected clipboard write is reported on screen",
+                    shown and b"\\u{" not in bytes(buffer),
+                    bytes(buffer)[-300:],
+                )
 
                 type_and_wait("printf 'PTY_OUTAGE_2\\n'")
                 drain_terminal(0.5)
@@ -1519,7 +1528,8 @@ fi""",
             ctrl_c_copies("Ctrl+C at an empty primary prompt copies the last output again")
             check(
                 "Ctrl+C repaste is announced on screen",
-                b"CVB: copied the last output again" in bytes(buffer),
+                b"CVB: copied the last output again" in bytes(buffer)
+                and b"\\u{" not in bytes(buffer),
                 bytes(buffer)[-200:],
             )
             ctrl_c_copies("Ctrl+C repaste is repeatable")
