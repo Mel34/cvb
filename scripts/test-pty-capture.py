@@ -410,6 +410,31 @@ def main():
                 current_files[-1].read_bytes(),
             )
 
+            # Terminals rewrite pasted text: rediwm-terminal (libvterm) and
+            # xterm turn LF into CR. CVB's own report must still be recognized.
+            external = b"PTY_EXTERNAL_BEFORE_CR_PASTE\n"
+            publish_clipboard(clipboard_dir, external)
+            report_before = len(clipboard_files(clipboard_dir))
+            os.write(master, b"printf 'PTY_CR_REPORT\\n'\n")
+            read_until_end_marker()
+            cr_report = wait_for_payload(clipboard_dir, report_before + 1)[report_before]
+            drain_terminal()
+            buffer.clear()
+            restore_before = len(clipboard_files(clipboard_dir))
+            os.write(master, b"\x1b[200~" + cr_report.replace(b"\n", b"\r") + b"\x1b[201~")
+            try:
+                restored = wait_for_payload(clipboard_dir, restore_before + 1, timeout=5)[-1]
+            except TimeoutError:
+                restored = None
+            drain_terminal(0.5)
+            check(
+                "own report pasted with CR line endings is suppressed and restores the clipboard",
+                restored == external
+                and b"command not found" not in bytes(buffer)
+                and b"Command block results" not in bytes(buffer),
+                (restored, bytes(buffer)[-300:]),
+            )
+
             run_command(
                 "focus reports typed into a command never reach the shell",
                 "printf 'PTY_FOCUS_%s\\n' \x1b[Oab\x1b[Ic\x1b[O",

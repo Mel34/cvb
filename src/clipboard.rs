@@ -847,8 +847,42 @@ pub(crate) fn take_restore_request() -> Option<[u8; 32]> {
         .and_then(|mut pending| pending.take())
 }
 
-/// Returns true when the complete pasted body is a report published by CVB.
-/// The report is suppressed even if restoring the displaced offer fails.
+/// Text as a terminal may deliver it on paste. Terminals rewrite pasted line
+/// endings (xterm-style and libvterm terminals such as rediwm-terminal turn
+/// LF into CR) and may drop control bytes so a paste cannot inject escape
+/// sequences. So `\r\n`, `\r` and `\n` all become `\n`, and other control
+/// bytes except tab are dropped, on both sides of a comparison.
+fn paste_form(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut iter = bytes.iter().copied().peekable();
+    while let Some(byte) = iter.next() {
+        match byte {
+            b'\r' => {
+                if iter.peek() == Some(&b'\n') {
+                    iter.next();
+                }
+                out.push(b'\n');
+            }
+            b'\n' | b'\t' => out.push(byte),
+            0x00..=0x1f | 0x7f => {}
+            _ => out.push(byte),
+        }
+    }
+    out
+}
+
+/// The paste form without one trailing newline: terminals and editors may add
+/// or drop it.
+fn paste_key(bytes: &[u8]) -> Vec<u8> {
+    let mut form = paste_form(bytes);
+    if form.last() == Some(&b'\n') {
+        form.pop();
+    }
+    form
+}
+
+/// Returns true when the bytes pasted so far could still be a report
+/// published by CVB (compared in paste form).
 pub(crate) fn report_prefix_matches(body: &[u8]) -> bool {
     if body.is_empty() {
         return false;
@@ -858,14 +892,15 @@ pub(crate) fn report_prefix_matches(body: &[u8]) -> bool {
         .rev()
         .find(|&n| n > 0 && body.ends_with(&end_marker[..n]))
         .map_or(body, |n| &body[..body.len() - n]);
+    let body = paste_form(body);
     RECOVERY
         .lock()
         .ok()
         .and_then(|state| {
             state.published.as_ref().map(|report| {
-                let normalized = report.strip_suffix(b"\n").unwrap_or(report);
-                (body.len() <= report.len() && report.starts_with(body))
-                    || (body.len() <= normalized.len() && normalized.starts_with(body))
+                let report = paste_form(report);
+                let normalized = report.strip_suffix(b"\n").unwrap_or(&report);
+                report.starts_with(&body) || normalized.starts_with(&body)
             })
         })
         .unwrap_or(false)
@@ -885,13 +920,10 @@ pub(crate) fn intercept_report_paste(body: &[u8]) -> bool {
     let Ok(mut state) = RECOVERY.lock() else {
         return false;
     };
-    let matches = |candidate: &[u8], expected: &[u8]| {
-        candidate == expected
-            || candidate.strip_suffix(b"\r\n")
-                == Some(expected.strip_suffix(b"\n").unwrap_or(expected))
-            || candidate.strip_suffix(b"\n")
-                == Some(expected.strip_suffix(b"\n").unwrap_or(expected))
-    };
+    // Compared in paste form: the terminal may have rewritten line endings
+    // and dropped control bytes. The report sent for restoration is always
+    // the stored original, never the pasted bytes.
+    let matches = |candidate: &[u8], expected: &[u8]| paste_key(candidate) == paste_key(expected);
     let is_report = state
         .published
         .as_deref()
@@ -1920,5 +1952,35 @@ mod tests {
         let expected = "capture ".repeat(2_000);
         assert_eq!(original.as_bytes(), expected.as_bytes());
         assert!(!pager.is_publishing());
+    }
+
+    #[test]
+    fn paste_form_matches_what_terminals_deliver() {
+        let report = b"Terminal output:\nreport one\n";
+
+        // LF turned into CR (xterm, libvterm terminals such as rediwm-terminal).
+        assert_eq!(
+            super::paste_key(b"Terminal output:\rreport one\r"),
+            super::paste_key(report)
+        );
+        // CRLF, and a missing final newline.
+        assert_eq!(
+            super::paste_key(b"Terminal output:\r\nreport one"),
+            super::paste_key(report)
+        );
+        // A terminal that drops ESC but keeps the rest of the sequence sees
+        // the same text as the stored report filtered the same way.
+        assert_eq!(
+            super::paste_key(b"x[31mred[0m\r"),
+            super::paste_key(b"x\x1b[31mred\x1b[0m\n")
+        );
+        // Tabs and ordinary text are kept; different text never matches.
+        assert_eq!(super::paste_form(b"a\tb"), b"a\tb");
+        assert_ne!(
+            super::paste_key(b"Terminal output:\rreport two\r"),
+            super::paste_key(report)
+        );
+        // A blank line survives: CR CR is two line ends, not one.
+        assert_eq!(super::paste_form(b"a\r\rb"), b"a\n\nb");
     }
 }
