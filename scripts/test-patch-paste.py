@@ -2,7 +2,7 @@
 """End-to-end test of paste-to-apply: a patch pasted at an idle CVB prompt.
 
 Drives the real binary in a PTY with bracketed-paste markers, as foot sends
-them, a fake `wl-copy` and a fake (non-atomic) `apply_patch` on PATH.
+them, the test native clipboard service and a fake (non-atomic) `apply_patch` on PATH.
 """
 
 import fcntl
@@ -17,6 +17,8 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+from test_support.fake_clipboard_service import FakeClipboardService
 
 ROOT = Path(__file__).resolve().parents[1]
 START = b"\x1b]777;CVB;START\x07"
@@ -40,16 +42,6 @@ def check(name, condition, detail=""):
         if detail:
             print(f"     {str(detail)[:500]!r}", flush=True)
 
-
-FAKE_COPY = """#!{python}
-import os
-from pathlib import Path
-import sys
-
-directory = Path(os.environ["CVB_TEST_CLIPBOARD_DIR"])
-number = len(sorted(directory.glob("capture-*.bin"))) + 1
-(directory / f"capture-{number:03}.bin").write_bytes(sys.stdin.buffer.read())
-"""
 
 # A stand-in for the real apply_patch: reads the patch on stdin, writes each
 # file as it goes (so, like the real one, it is not atomic) and prints absolute
@@ -150,14 +142,16 @@ class Session:
             "CVB_INIT_FILE": str(work / f"init-{name}"),
             "CVB_HISTORY_FILE": str(self.history),
             "CVB_PARENT_HISTORY_FILE": str(work / f"parent-history-{name}"),
+            # Normally exported by the parent shell's cvb function.
+            "CVB_CWD_FILE": str(work / f"cwd-{name}"),
             "CVB_BASH_SOURCE": str(source),
             "CVB_BASH_SHA256": hashlib.sha256(source.read_bytes()).hexdigest(),
-            "CVB_TEST_CLIPBOARD_DIR": str(self.clip),
             "TERM": "xterm",
             "HISTFILE": str(home / ".bash_history"),
             "PATH": str(work / "bin") + os.pathsep + env.get("PATH", ""),
         })
         env.update(extra_env or {})
+        self.service = FakeClipboardService(runtime, self.clip)
 
         pid, master = pty.fork()
         if pid == 0:
@@ -297,6 +291,7 @@ class Session:
         except ChildProcessError:
             pass
         os.close(self.master)
+        self.service.stop()
 
     # -- project helpers ----------------------------------------------------
     def write(self, rel, text):
@@ -485,10 +480,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cvb-patch-test-") as temporary:
         work = Path(temporary)
         (work / "bin").mkdir()
-        for name, template in (("wl-copy", FAKE_COPY), ("apply_patch", FAKE_APPLY_PATCH)):
-            path = work / "bin" / name
-            path.write_text(template.replace("{python}", sys.executable))
-            path.chmod(0o755)
+        path = work / "bin" / "apply_patch"
+        path.write_text(FAKE_APPLY_PATCH.replace("{python}", sys.executable))
+        path.chmod(0o755)
 
         # ---------------------------------------------------------------- main
         try:

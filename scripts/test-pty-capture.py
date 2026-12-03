@@ -14,6 +14,12 @@ import tempfile
 import time
 from pathlib import Path
 
+from test_support.fake_clipboard_service import (
+    FakeClipboardService,
+    clipboard_files,
+    publish_clipboard,
+)
+
 ROOT = Path(__file__).resolve().parents[1]
 START = b"\x1b]777;CVB;START\x07"
 END_PREFIX = b"\x1b]777;CVB;END;"
@@ -102,10 +108,6 @@ def read_until_end_marker(timeout=10):
         buffer.extend(data)
 
 
-def clipboard_files(directory):
-    return sorted(directory.glob("capture-*.bin"))
-
-
 def resize_terminal(rows, cols):
     fcntl.ioctl(master, 0x5414, struct.pack("HHHH", rows, cols, 0, 0))
 
@@ -158,6 +160,11 @@ def run_command(
     # Wait for the shell command to finish before waiting for clipboard
     # publication. Capture may be deferred while the terminal is unfocused.
     terminal_output = read_until_end_marker()
+    if terminal_expected:
+        # CVB may answer output seen in the same read as the END marker
+        # (re-enabling focus reports, for example) just after END.
+        drain_terminal(0.2)
+        terminal_output += bytes(buffer)
     if focus_after:
         os.write(master, b"\x1b[I")
     payloads = wait_for_payload(clipboard_dir, before + 1)
@@ -243,23 +250,6 @@ def main():
         for path in (init_file, history_file, parent_history_file):
             path.write_text("")
 
-        fake_copy = fake_bin / "wl-copy"
-        fake_copy.write_text(
-            f"""#!{sys.executable}
-import os
-import sys
-from pathlib import Path
-
-directory = Path(os.environ["CVB_TEST_CLIPBOARD_DIR"])
-files = sorted(directory.glob("capture-*.bin"))
-number = len(files) + 1
-(directory / f"capture-{{number:03}}.bin").write_bytes(
-    sys.stdin.buffer.read()
-)
-"""
-        )
-        fake_copy.chmod(0o755)
-
         # The session shell has no `cvb` of its own: the real function comes
         # from data/cvb.bash in the user's parent shell, which this harness
         # does not source. A shim on PATH stands in for the installed binary.
@@ -276,15 +266,20 @@ number = len(files) + 1
             "CVB_INIT_FILE": str(init_file),
             "CVB_HISTORY_FILE": str(history_file),
             "CVB_PARENT_HISTORY_FILE": str(parent_history_file),
+            # Normally exported by the parent shell's cvb function; set here so
+            # the harness does not depend on being run inside a CVB session.
+            "CVB_CWD_FILE": str(work / "cwd"),
             "CVB_BASH_SOURCE": str(control_source),
             "CVB_BASH_SHA256": hashlib.sha256(
                 control_source.read_bytes()
             ).hexdigest(),
-            "CVB_TEST_CLIPBOARD_DIR": str(clipboard_dir),
+            "CVB_CONTROL_BASH_SOURCE": str(ROOT / "data" / "cvb-control.bash"),
             "TERM": "xterm",
             "HISTFILE": str(home / ".bash_history"),
             "PATH": str(fake_bin) + os.pathsep + env.get("PATH", ""),
         })
+
+        service = FakeClipboardService(runtime, clipboard_dir)
 
         pid, master_fd = pty.fork()
         if pid == 0:
@@ -351,6 +346,93 @@ number = len(files) + 1
                 "a focus-in report is published with a later time",
                 gained is not None and started is not None and gained[1] > started[1],
                 (started, gained),
+            )
+
+            # Reproduce deferred publication replacing a command copied while
+            # the terminal was unfocused. The report must be suppressed, the
+            # displaced command restored, and that command run only on a second
+            # explicit paste by the user.
+            os.write(master, b"\x1b[O")
+            if wait_for_focus(0) is None:
+                raise RuntimeError("recovery test focus-out failed")
+            os.write(master, b"printf 'DEFERRED_REPORT_MARKER\\n'\n")
+            read_until_end_marker()
+            displaced = b"printf 'RECOVERED_COMMAND_OK\\n'\n"
+            publish_clipboard(clipboard_dir, displaced)
+            report_before = len(clipboard_files(clipboard_dir))
+            os.write(master, b"\x1b[I")
+            report_payloads = wait_for_payload(clipboard_dir, report_before + 1)
+            report = report_payloads[report_before]
+            wrapped_report = b"\x1b[200~" + report + b"\x1b[201~"
+            restore_before = len(clipboard_files(clipboard_dir))
+            os.write(master, wrapped_report)
+            restored_payloads = wait_for_payload(clipboard_dir, restore_before + 1)
+            check(
+                "deferred report paste restores displaced command without executing report",
+                restored_payloads[-1] == displaced
+                and b"DEFERRED_REPORT_MARKER" not in bytes(buffer),
+                restored_payloads[-1],
+            )
+            repeated_before = len(clipboard_files(clipboard_dir))
+            os.write(master, wrapped_report)
+            time.sleep(0.25)
+            check(
+                "repeated report paste is suppressed without replaying recovery",
+                len(clipboard_files(clipboard_dir)) == repeated_before,
+                clipboard_files(clipboard_dir),
+            )
+            execution_before = len(clipboard_files(clipboard_dir))
+            os.write(master, b"\x1b[200~" + restored_payloads[-1] + b"\x1b[201~")
+            execution_payloads = wait_for_payload(clipboard_dir, execution_before + 1)
+            check(
+                "restored command block executes exactly once after explicit paste",
+                execution_payloads[-1].splitlines().count(b"RECOVERED_COMMAND_OK") == 1
+                and b"Command block: 1 passed, 0 failed, 0 incomplete." in execution_payloads[-1],
+                execution_payloads[-1],
+            )
+
+            # An external clipboard owner must win over a stale CVB report.
+            # Suppressing our own report is still correct; publishing a
+            # recovery over the new owner's selection is not.
+            newer_owner = b"printf 'EXTERNAL_CLIPBOARD_OWNER\\n'\n"
+            publish_clipboard(clipboard_dir, newer_owner)
+            takeover_count = len(clipboard_files(clipboard_dir))
+            os.write(
+                master,
+                b"\x1b[200~" + execution_payloads[-1] + b"\x1b[201~",
+            )
+            time.sleep(0.3)
+            current_files = clipboard_files(clipboard_dir)
+            check(
+                "stale report paste does not replace newer external clipboard ownership",
+                len(current_files) == takeover_count
+                and current_files[-1].read_bytes() == newer_owner,
+                current_files[-1].read_bytes(),
+            )
+
+            # Terminals rewrite pasted text: rediwm-terminal (libvterm) and
+            # xterm turn LF into CR. CVB's own report must still be recognized.
+            external = b"PTY_EXTERNAL_BEFORE_CR_PASTE\n"
+            publish_clipboard(clipboard_dir, external)
+            report_before = len(clipboard_files(clipboard_dir))
+            os.write(master, b"printf 'PTY_CR_REPORT\\n'\n")
+            read_until_end_marker()
+            cr_report = wait_for_payload(clipboard_dir, report_before + 1)[report_before]
+            drain_terminal()
+            buffer.clear()
+            restore_before = len(clipboard_files(clipboard_dir))
+            os.write(master, b"\x1b[200~" + cr_report.replace(b"\n", b"\r") + b"\x1b[201~")
+            try:
+                restored = wait_for_payload(clipboard_dir, restore_before + 1, timeout=5)[-1]
+            except TimeoutError:
+                restored = None
+            drain_terminal(0.5)
+            check(
+                "own report pasted with CR line endings is suppressed and restores the clipboard",
+                restored == external
+                and b"command not found" not in bytes(buffer)
+                and b"Command block results" not in bytes(buffer),
+                (restored, bytes(buffer)[-300:]),
             )
 
             run_command(
@@ -1083,6 +1165,270 @@ fi""",
                 (b"PTY_AFTER_CTRL_C_OK",),
             )
 
+            # Pasted command blocks are sent one line at a time, each only
+            # when Bash reads input again. A program that discards pending
+            # terminal input (sudo does; tcflush stands in for it here) or reads
+            # stdin must never swallow the lines after it.
+            def paste_block(lines):
+                os.write(
+                    master,
+                    b"\x1b[200~" + ("\n".join(lines) + "\n").encode() + b"\x1b[201~",
+                )
+
+            def block_report(name, lines, expected, forbidden=(), timeout=15):
+                drain_terminal()
+                buffer.clear()
+                before = len(clipboard_files(clipboard_dir))
+                paste_block(lines)
+                payload = wait_for_payload(clipboard_dir, before + 1, timeout=timeout)[before]
+                check(
+                    name,
+                    all(item in payload for item in expected)
+                    and all(item not in payload for item in forbidden),
+                    payload,
+                )
+                return payload
+
+            flush = (
+                "python3 -c 'import termios, time; time.sleep(0.3); "
+                "termios.tcflush(0, termios.TCIFLUSH)'"
+            )
+            block_report(
+                "commands after a terminal-flushing program still run",
+                [flush, "", "printf 'PTY_AFTER_FLUSH_%s\\n' ok", "printf 'PTY_FLUSH_LAST\\n'"],
+                (
+                    b"PTY_AFTER_FLUSH_ok",
+                    b"PTY_FLUSH_LAST",
+                    b"Command block: 3 passed, 0 failed, 0 incomplete.",
+                ),
+            )
+
+            block_report(
+                "a program reading stdin never receives the pending lines",
+                [
+                    "python3 -c 'import select, sys; r = select.select([sys.stdin], [], [], 1)[0]; "
+                    "print(\"PTY_STDIN_\" + (\"EMPTY\" if not r else \"GOT_\" + sys.stdin.readline().strip()))'",
+                    "printf 'PTY_AFTER_READ\\n'",
+                ],
+                (b"PTY_STDIN_EMPTY", b"PTY_AFTER_READ", b"2 passed, 0 failed"),
+                (b"PTY_STDIN_GOT",),
+            )
+
+            # A prompt hook runs after END. Lines must wait for READY, which
+            # the shell emits only after the hooks.
+            run_command(
+                "install a prompt hook that flushes terminal input",
+                "CVB_SAVED_PROMPT_COMMAND=(\"python3 -c 'import termios; "
+                "termios.tcflush(0, termios.TCIFLUSH)'\"); CVB_SAVED_PROMPT_IS_ARRAY=1",
+                clipboard_dir,
+                (b"produced no visible output",),
+            )
+            block_report(
+                "commands survive a prompt hook that flushes terminal input",
+                ["printf 'PTY_HOOK_1\\n'", "printf 'PTY_HOOK_2\\n'", "printf 'PTY_HOOK_3\\n'"],
+                (b"PTY_HOOK_1", b"PTY_HOOK_2", b"PTY_HOOK_3", b"3 passed, 0 failed, 0 incomplete."),
+            )
+            # The flushing hook runs at every prompt: wait for it to finish
+            # before typing, or it discards the typed line (as designed).
+            drain_terminal(0.5)
+            run_command(
+                "remove the flushing prompt hook",
+                "CVB_SAVED_PROMPT_COMMAND=(); CVB_SAVED_PROMPT_IS_ARRAY=0",
+                clipboard_dir,
+                (b"produced no visible output",),
+            )
+
+            order_lines = [f"printf 'PTY_ORDER_%02d\\n'" for index in range(1, 31)]
+            order_lines = [line.replace("%02d", f"{i:02d}") for i, line in enumerate(order_lines, 1)]
+            order_payload = block_report(
+                "a large block runs every command exactly once and in order",
+                ["sleep 0.2"] + order_lines,
+                (b"Command block: 31 passed, 0 failed, 0 incomplete.",),
+            )
+            order_positions = [
+                order_payload.find(f"PTY_ORDER_{i:02d}\n".encode()) for i in range(1, 31)
+            ]
+            check(
+                "large block output appears once per command, in order",
+                all(position >= 0 for position in order_positions)
+                and order_positions == sorted(order_positions)
+                and all(
+                    order_payload.count(f"PTY_ORDER_{i:02d}\n".encode()) == 1
+                    for i in range(1, 31)
+                ),
+                order_positions,
+            )
+
+            # Ctrl+C cancels the lines not yet sent.
+            drain_terminal()
+            buffer.clear()
+            before = len(clipboard_files(clipboard_dir))
+            paste_block(["printf 'PTY_CANCEL_FIRST\\n'; sleep 30", "printf 'PTY_CANCEL_NEVER\\n'"])
+            read_until(b"PTY_CANCEL_FIRST")
+            time.sleep(0.2)
+            os.write(master, b"\x03")
+            cancel_payload = wait_for_payload(clipboard_dir, before + 1, timeout=10)[before]
+            check(
+                "Ctrl+C cancels the unsent lines of a pasted block",
+                b"PTY_CANCEL_FIRST" in cancel_payload
+                and b"Not started, cancelled with Ctrl+C (1 lines):" in cancel_payload
+                and b"Command 2/" not in cancel_payload,
+                cancel_payload,
+            )
+            drain_terminal(0.5)
+            check(
+                "a cancelled line never runs",
+                b"PTY_CANCEL_NEVER\r\n" not in bytes(buffer)
+                or bytes(buffer).count(b"PTY_CANCEL_NEVER") == 0,
+                bytes(buffer)[-300:],
+            )
+
+            # Ctrl+C at a continuation prompt inside the block.
+            drain_terminal()
+            buffer.clear()
+            before = len(clipboard_files(clipboard_dir))
+            paste_block(["for value in 1 2; do", "  sleep 30", "done", "printf 'PTY_LOOP_NEVER\\n'"])
+            read_until(b"\x1b]777;CVB;START\x07")
+            time.sleep(0.2)
+            os.write(master, b"\x03")
+            loop_payload = wait_for_payload(clipboard_dir, before + 1, timeout=10)[before]
+            check(
+                "Ctrl+C in a pasted loop cancels the rest of the block",
+                b"Not started, cancelled with Ctrl+C (1 lines):\n    printf 'PTY_LOOP_NEVER" in loop_payload,
+                loop_payload,
+            )
+
+            run_command(
+                "capture recovers after a cancelled block",
+                "printf 'PTY_AFTER_BLOCK_CANCEL\\n'",
+                clipboard_dir,
+                (b"PTY_AFTER_BLOCK_CANCEL",),
+            )
+
+            # A paste recognized while a block is still between lines (here: a
+            # slow prompt hook runs after END, before READY) is refused,
+            # visibly, and never mixed into the waiting lines.
+            run_command(
+                "install a slow prompt hook",
+                "CVB_SAVED_PROMPT_COMMAND=('sleep 1'); CVB_SAVED_PROMPT_IS_ARRAY=1",
+                clipboard_dir,
+                (b"produced no visible output",),
+            )
+            drain_terminal()
+            buffer.clear()
+            before = len(clipboard_files(clipboard_dir))
+            paste_block(["printf 'PTY_FIRST_BLOCK_1\\n'", "printf 'PTY_FIRST_BLOCK_2\\n'"])
+            read_until(b"PTY_FIRST_BLOCK_1")
+            read_until(END_PREFIX)
+            paste_block(["printf 'PTY_SECOND_BLOCK\\n'"])
+            read_until(b"a pasted command block is still running")
+            check(
+                "the refusal note shows no escaped control characters",
+                b"\\u{" not in bytes(buffer),
+                bytes(buffer)[-300:],
+            )
+            first_payload = wait_for_payload(clipboard_dir, before + 1, timeout=10)[before]
+            drain_terminal(1.5)
+            check(
+                "a second paste during a running block is refused",
+                b"PTY_FIRST_BLOCK_2" in first_payload
+                and b"PTY_SECOND_BLOCK" not in first_payload
+                and b"2 passed, 0 failed, 0 incomplete." in first_payload
+                and len(clipboard_files(clipboard_dir)) == before + 1,
+                first_payload,
+            )
+            drain_terminal(1.5)
+            run_command(
+                "remove the slow prompt hook",
+                "CVB_SAVED_PROMPT_COMMAND=(); CVB_SAVED_PROMPT_IS_ARRAY=0",
+                clipboard_dir,
+                (b"produced no visible output",),
+            )
+
+            # A clipboard outage is shown once, while the shell is at its
+            # prompt, instead of output silently not being copied.
+            def type_and_wait(command):
+                drain_terminal()
+                buffer.clear()
+                os.write(master, command.encode() + b"\n")
+                read_until_end_marker()
+
+            outage_note = b"CVB: output was not copied: cvb-service has no Wayland clipboard connection"
+            service.fail_writes = True
+            try:
+                type_and_wait("printf 'PTY_OUTAGE_1\\n'")
+                try:
+                    read_until(outage_note, timeout=5)
+                    shown = True
+                except TimeoutError:
+                    shown = False
+                check(
+                    "a rejected clipboard write is reported on screen",
+                    shown and b"\\u{" not in bytes(buffer),
+                    bytes(buffer)[-300:],
+                )
+
+                type_and_wait("printf 'PTY_OUTAGE_2\\n'")
+                drain_terminal(0.5)
+                check(
+                    "the same outage is reported only once",
+                    outage_note not in bytes(buffer),
+                    bytes(buffer)[-300:],
+                )
+            finally:
+                service.fail_writes = False
+
+            run_command(
+                "capture works again after the outage",
+                "printf 'PTY_AFTER_OUTAGE\\n'",
+                clipboard_dir,
+                (b"PTY_AFTER_OUTAGE",),
+            )
+
+            service.fail_writes = True
+            try:
+                type_and_wait("printf 'PTY_OUTAGE_3\\n'")
+                try:
+                    read_until(outage_note, timeout=5)
+                    shown = True
+                except TimeoutError:
+                    shown = False
+                check("a new outage after recovery is reported again", shown, bytes(buffer)[-300:])
+            finally:
+                service.fail_writes = False
+            drain_terminal(0.3)
+
+            # Service gone, then back: the waiting output is copied soon after
+            # the service starts, with no action from the user.
+            service.stop()
+            try:
+                drain_terminal()
+                buffer.clear()
+                before = len(clipboard_files(clipboard_dir))
+                os.write(master, b"printf 'PTY_WHILE_SERVICE_DOWN\\n'\n")
+                read_until_end_marker()
+                try:
+                    read_until(b"cvb-service is not running", timeout=5)
+                    unreachable_shown = True
+                except TimeoutError:
+                    unreachable_shown = False
+                check(
+                    "a stopped service is reported on screen",
+                    unreachable_shown and b"\\u{" not in bytes(buffer),
+                    bytes(buffer)[-300:],
+                )
+            finally:
+                service = FakeClipboardService(runtime, clipboard_dir)
+            try:
+                waiting = wait_for_payload(clipboard_dir, before + 1, timeout=5)[before]
+            except TimeoutError:
+                waiting = None
+            check(
+                "output waiting for the service is copied soon after it starts",
+                waiting is not None and b"PTY_WHILE_SERVICE_DOWN" in waiting,
+                waiting,
+            )
+
             run_command(
                 "silent failure reports its nonzero exit status",
                 "false",
@@ -1199,6 +1545,118 @@ fi""",
             )
             check("repeated repaste keeps the same bytes", third == first, third)
 
+            # Phase 4: Ctrl+C at an empty primary prompt copies the last output
+            # again; everywhere else it keeps its normal meaning.
+            READY = b"\x1b]777;CVB;READY\x07"
+
+            def at_prompt():
+                drain_terminal(0.3)
+                buffer.clear()
+
+            def ctrl_c_copies(name, before_keys=b""):
+                at_prompt()
+                before = len(clipboard_files(clipboard_dir))
+                if before_keys:
+                    os.write(master, before_keys)
+                    drain_terminal(0.2)
+                os.write(master, b"\x03")
+                try:
+                    payload = wait_for_payload(clipboard_dir, before + 1, timeout=5)[before]
+                except TimeoutError:
+                    payload = None
+                check(name, payload == first, (payload, bytes(buffer)[-400:]))
+
+            def ctrl_c_does_not_copy(name, before_keys=b""):
+                at_prompt()
+                before = len(clipboard_files(clipboard_dir))
+                if before_keys:
+                    os.write(master, before_keys)
+                    drain_terminal(0.2)
+                os.write(master, b"\x03")
+                drain_terminal(1.0)
+                check(
+                    name,
+                    len(clipboard_files(clipboard_dir)) == before
+                    and b"copied the last output again" not in bytes(buffer),
+                    bytes(buffer)[-200:],
+                )
+
+            ctrl_c_copies("Ctrl+C at an empty primary prompt copies the last output again")
+            check(
+                "Ctrl+C repaste is announced on screen",
+                b"CVB: copied the last output again" in bytes(buffer)
+                and b"\\u{" not in bytes(buffer),
+                bytes(buffer)[-200:],
+            )
+            ctrl_c_copies("Ctrl+C repaste is repeatable")
+
+            ctrl_c_does_not_copy(
+                "Ctrl+C with typed text cancels the line instead", b"echo PTY_TYPED_NOT_RUN"
+            )
+            run_command(
+                "the cancelled line did not run",
+                "printf 'PTY_AFTER_TYPED_CTRL_C\\n'",
+                clipboard_dir,
+                (b"PTY_AFTER_TYPED_CTRL_C",),
+                (b"PTY_TYPED_NOT_RUN",),
+            )
+            first = run_command(
+                "Ctrl+C repaste source",
+                "printf 'PTY_CTRL_C_SOURCE\\n'",
+                clipboard_dir,
+                (b"PTY_CTRL_C_SOURCE",),
+            )
+            ctrl_c_does_not_copy("Ctrl+C on a recalled history line cancels it", b"\x1b[A")
+            ctrl_c_copies("an emptied line counts as empty", b"abc\x15")
+
+            # An empty continuation prompt is not the primary prompt.
+            at_prompt()
+            before = len(clipboard_files(clipboard_dir))
+            os.write(master, b"if true; then\n")
+            read_until(b"\x1b]777;CVB;CONT\x07")
+            drain_terminal(0.2)
+            os.write(master, b"\x03")
+            drain_terminal(1.0)
+            check(
+                "Ctrl+C at an empty continuation prompt keeps its normal meaning",
+                b"copied the last output again" not in bytes(buffer),
+                bytes(buffer)[-200:],
+            )
+            run_command(
+                "the shell is back at the primary prompt after that Ctrl+C",
+                "printf 'PTY_AFTER_CONT_CTRL_C\\n'",
+                clipboard_dir,
+                (b"PTY_AFTER_CONT_CTRL_C",),
+            )
+            first = run_command(
+                "Ctrl+C repaste source after continuation test",
+                "printf 'PTY_CTRL_C_SOURCE_2\\n'",
+                clipboard_dir,
+                (b"PTY_CTRL_C_SOURCE_2",),
+            )
+
+            # Vi editing mode, empty line in command mode.
+            run_command("switch to vi mode", "set -o vi", clipboard_dir, (b"",))
+            first = run_command(
+                "Ctrl+C repaste source in vi mode",
+                "printf 'PTY_CTRL_C_VI\\n'",
+                clipboard_dir,
+                (b"PTY_CTRL_C_VI",),
+            )
+            ctrl_c_copies("Ctrl+C at an empty prompt works in vi command mode", b"\x1b")
+            run_command("switch back to emacs mode", "set -o emacs", clipboard_dir, (b"",))
+
+            # A Ctrl+C typed right behind other keys is ordinary.
+            at_prompt()
+            before = len(clipboard_files(clipboard_dir))
+            os.write(master, b"x\x03")
+            drain_terminal(1.0)
+            check(
+                "Ctrl+C that arrives together with other keys is ordinary",
+                len(clipboard_files(clipboard_dir)) == before,
+                bytes(buffer)[-200:],
+            )
+
             # Preserve the normal shell-exit regression before starting a
             # second session dedicated to interrupted command-block teardown.
             os.write(master, b"exit\n")
@@ -1309,6 +1767,7 @@ fi""",
                     pass
             if master is not None:
                 os.close(master)
+            service.stop()
 
     print(f"\n{passed} passed, {failed} failed", flush=True)
     return 1 if failed else 0

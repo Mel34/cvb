@@ -4,7 +4,13 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 pub(crate) mod cascade;
 mod cli;
+#[allow(dead_code)]
+mod client;
 pub(crate) mod clipboard;
+mod clipboard_dispatch;
+// Shared transfer primitives are integrated into the client and service in Phase 2.
+#[allow(dead_code)]
+pub(crate) mod clipboard_ipc;
 mod context;
 mod control;
 mod focus;
@@ -38,9 +44,16 @@ fn main() {
     match cli::parse() {
         cli::Command::Start => match shell::create_rcfile() {
             Ok(rcfile) => {
-                context::initialize();
+                let service_client = match client::ipc::SessionClient::connect_blocking() {
+                    Ok(client) => Some(client),
+                    Err(error) => {
+                        eprintln!("{error}");
+                        None
+                    }
+                };
+                let service_client = context::initialize(service_client);
 
-                let result = pty::run(&rcfile);
+                let result = pty::run(&rcfile, service_client);
                 let _ = std::fs::remove_file(&rcfile);
 
                 if let Err(error) = result {
@@ -258,7 +271,7 @@ fn target_paths(args: &[String]) -> Option<Vec<std::path::PathBuf>> {
 pub(crate) fn bridge_paths(paths: &[std::path::PathBuf]) -> Result<(), String> {
     let (contents, _message) = build_bridge_output(paths)?;
     let buffer = clipboard::ClipboardBuffer::new(contents);
-    clipboard::process(&buffer)?;
+    clipboard::process_with_service(&buffer)?;
     Ok(())
 }
 

@@ -122,7 +122,12 @@ fn control_script() -> Result<String, String> {
     let installed = PathBuf::from("/usr/share/cvb/cvb-control.bash");
     let development = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/cvb-control.bash");
 
-    let path = if installed.is_file() {
+    // Integration tests and relocatable development builds can explicitly
+    // select the script paired with this binary. Its content is still checked
+    // against the build-time fingerprint below.
+    let path = if let Some(override_path) = std::env::var_os("CVB_CONTROL_BASH_SOURCE") {
+        PathBuf::from(override_path)
+    } else if installed.is_file() {
         installed
     } else if development.is_file() {
         development

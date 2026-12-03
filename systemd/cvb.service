@@ -1,0 +1,16 @@
+[Unit]
+Description=CVB Service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/cvb-service
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM
+TimeoutStopSec=5
+UMask=0077
+RuntimeDirectory=cvb/service
+RuntimeDirectoryMode=0700
+
+[Install]
+WantedBy=default.target

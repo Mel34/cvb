@@ -1,11 +1,31 @@
 [package]
 name = "cvb"
-version = "0.8.3"
+version = "0.9.0"
 edition = "2024"
 description = "Capture, View, Bridge — terminal-to-LLM exchange utility"
 license = "GPL-3.0-or-later"
 
+[features]
+default = ["native-clipboard"]
+native-clipboard = [
+    "dep:wayland-client",
+    "dep:wayland-protocols",
+    "dep:wayland-protocols-wlr",
+]
+
+[[bin]]
+name = "clipboard_probe"
+path = "src/bin/clipboard_probe.rs"
+required-features = ["native-clipboard"]
+
+[[bin]]
+name = "cvb-service"
+path = "src/bin/cvb-service.rs"
+
 [dependencies]
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols = { version = "0.32", features = ["client", "staging"], optional = true }
+wayland-protocols-wlr = { version = "0.3", features = ["client"], optional = true }
 libc = "0.2"
 sha2 = "0.10"
 nix = { version = "0.30", features = ["term", "process", "poll", "ioctl", "signal"] }

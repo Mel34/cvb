@@ -20,8 +20,8 @@ CVB is designed around simple, predictable mechanisms. It is not an AI agent, sh
 
 * Linux
 * Bash
-* Wayland
-* `wl-clipboard`
+* a Wayland compositor that offers the `ext-data-control-v1` or `wlr-data-control-unstable-v1` protocol (wlroots-based compositors such as sway and rediwm do; check yours if it is not wlroots-based)
+* the per-user `cvb.service` systemd service (installed by the package; see [Installation](#installation))
 * `git`, for `cvb pull` and for pasted unified diffs
 * `apply_patch` in `PATH`, for pasted `apply_patch` patches
 * the libraries `libinput`, `libudev` and `libcanberra` (CVB links them; building needs their development files, for example `libinput-dev`, `libudev-dev` and `libcanberra-dev` on Debian and Ubuntu)
@@ -61,7 +61,7 @@ The active CVB session is indicated by a red dot in the prompt.
 
 Commands entered inside the session are captured when they complete. Their visible terminal output is copied to the Wayland clipboard.
 
-Automatic command-output capture only writes to the clipboard when the terminal window still has keyboard focus at command completion. If the window loses focus while a command is running, that command's automatic clipboard write is skipped. Explicit file/directory bridging, screen capture and `cvb repaste` are unchanged.
+A session copies to the clipboard only while its terminal window has keyboard focus, so a command finishing in a background terminal never replaces what you are working with. Output that completes while the window is unfocused is kept and copied as soon as the window regains focus; a newer capture replaces an older one that was still waiting.
 
 To end the session, type `exit` at its prompt.
 
@@ -102,7 +102,7 @@ Every resident session reads the keyboard itself, so one key press reaches all o
 CVB asks the terminal to report focus changes (DECSET 1004, supported by most modern terminals, foot among them) and handles those reports itself; they never reach the shell or a program. Each session records its focus state in `$XDG_RUNTIME_DIR/cvb/focus/`, and files of finished sessions are removed. A session that cannot read or write that directory answers anyway, so a capture is never lost.
 
 - A new session counts as focused, since you started it in the window you are looking at. A terminal that sends no focus reports therefore stays "focused" in the registry and wins over a terminal that does send them; with such a terminal set `CVB_FOCUS=off`.
-- `CVB_FOCUS=off` turns focus tracking off and every session answers, as in earlier versions. Automatic command-output clipboard writes are suppressed in this mode because CVB cannot verify terminal focus.
+- `CVB_FOCUS=off` turns focus tracking off: every session answers the hotkey and copies its output when it completes, whichever window has the focus.
 - Programs inside the session (an editor, for example) do not receive focus reports.
 
 ### Keybind configuration
@@ -311,7 +311,12 @@ Explicit paths such as `./foo`, `../foo`, and `/tmp/foo` are path targets.
 
 ## Clipboard
 
-CVB uses `wl-copy` for clipboard integration.
+All clipboard access goes through `cvb-service`, one per-user process that owns CVB's Wayland connection; sessions talk to it over an authenticated Unix socket in `$XDG_RUNTIME_DIR/cvb/service/`. `wl-clipboard` is not used. The package installs it as the systemd user unit `cvb.service`.
+
+- **Compositor.** The service connects to the compositor named by its own `WAYLAND_DISPLAY`. A user service often starts at login before the compositor has exported that variable, so the service also takes the compositor socket from the environment of the first CVB session that registers, and connects then. Requests that arrive while that connection is being made wait for it.
+- **Ownership.** What CVB copies stays on the clipboard after the terminal that copied it closes, because the service, not the session, owns the selection.
+- **Outages.** If output cannot be copied, the session says so once, at the prompt: `CVB: cvb-service is not running ...` (output waiting is copied once the service is back; sessions reconnect within two seconds) or `CVB: output was not copied: ...` (use `cvb repaste` when the clipboard works again). A different cause is reported again; a successful copy ends the outage.
+- **Pasting CVB's own output.** Pasting the report CVB just copied into a CVB terminal, by mistake, does nothing: the paste is dropped and the clipboard you had before CVB replaced it comes back, provided CVB's report is still the current clipboard. Anything you copied since is never overwritten. Terminals that rewrite pasted line endings (LF to CR) or drop control bytes are handled.
 
 When a captured command produces no visible terminal output, CVB copies a message naming the command and reporting success or failure, including the exit status. For example:
 
@@ -326,7 +331,7 @@ Visible terminal output is preserved and labeled `Terminal output:`.
 
 ### Command blocks
 
-Paste commands at the prompt of a resident session (a bracketed paste, as for patches) and CVB treats the paste as a command block. It removes the paste markers so Readline handles the lines as ordinary input, then accounts for each command separately. CVB does not parse the text: Bash decides where each command ends, and CVB counts the lines Bash has read (the primary prompt prints an end marker, the continuation prompt `PS2` prints a continuation marker). When the last line has been read, CVB copies one report:
+Paste commands at the prompt of a resident session (a bracketed paste, as for patches) and CVB treats the paste as a command block. CVB keeps the lines and hands them to Bash one at a time, each only when Bash is reading input again: after the continuation prompt, or after the primary prompt once your own prompt hooks have run. A running command therefore never sees the lines after it, so `sudo` (which discards pending terminal input) or a command that reads standard input cannot swallow them. CVB does not parse the text: Bash decides where each command ends, and CVB counts the lines Bash has read (the primary prompt prints an end marker, the continuation prompt `PS2` prints a continuation marker). When the last line has been read, CVB copies one report:
 
 ```text
 Command block results:
@@ -347,11 +352,13 @@ Exit status: 0 (PASS)
 Command block: 2 passed, 1 failed, 0 incomplete.
 ```
 
-Each command's output follows its header, so a silent command needs no `echo ...: PASS` line. The lines run in order and a failing line does not stop the next one; use `&&` to chain commands that depend on each other. Shell state (`cd`, variables) carries from one line to the next. A command that spans lines (an `if` or `for` block, a `{ }` group, a heredoc, a quoted string, a trailing `\` continuation) is one command in the report and is shown with its lines indented; blank lines and comments are not commands. A line Bash refuses to run, such as a syntax error, is reported as `The shell did not run this input (exit N)` and counts as failed. If the shell ends or the user interrupts a running command before the block finishes, the report is copied anyway and the unfinished command is marked `Exit status: INCOMPLETE (no completion marker received)`; lines never reached are listed under `Not started`.
+Each command's output follows its header, so a silent command needs no `echo ...: PASS` line. The lines run in order and a failing line does not stop the next one; use `&&` to chain commands that depend on each other. Shell state (`cd`, variables) carries from one line to the next. A command that spans lines (an `if` or `for` block, a `{ }` group, a heredoc, a quoted string, a trailing `\` continuation) is one command in the report and is shown with its lines indented; blank lines and comments are not commands. A line Bash refuses to run, such as a syntax error, is reported as `The shell did not run this input (exit N)` and counts as failed. Ctrl+C while a block runs interrupts the running command and cancels the lines not yet sent; they are listed under `Not started, cancelled with Ctrl+C` and counted in the summary (`..., 2 not started`). If the shell ends before the block finishes, the report is copied anyway and the unfinished command is marked `Exit status: INCOMPLETE (no completion marker received)`; lines never reached are listed under `Not started`.
 
 Limitations:
 
-- A command that reads standard input (`read`, `cat` without a file, an interactive program) consumes the following lines of the paste, so the block does not finish; give such a command its own paste.
+- A command that reads standard input (`read`, a password prompt, an interactive program) waits for you to type; the rest of the block continues after it finishes.
+- Keys you type while a block command runs, other than Ctrl+C, are ordinary typeahead: if that command does not read them, Bash reads them before the block's next line.
+- A paste that arrives while a block is still running is refused with a note and never mixed into the block.
 - A paste that ends inside an unfinished compound command is reported at once with that command marked INCOMPLETE, and the shell keeps waiting for the rest (press Ctrl+C).
 - A paste that holds control characters other than tab and line endings, is not valid UTF-8, is larger than 3 MiB, or starts while a program is running reaches the shell unchanged, and each command is captured the usual way.
 - Typed commands are not blocks; each is captured when it completes.
@@ -401,15 +408,28 @@ cvb <path>
 cvb <command> [args...]
 ```
 
-`cvb` with no arguments starts a resident session (see above); `cvb context` prints the operating manual that a session puts on the clipboard when it starts. `cvb repaste`, inside a session, copies the last content CVB put on the clipboard again, through the chunk pager when it is too large for one copy; use it after the pager was dismissed or the clipboard was overwritten. It is not captured itself, so it can be repeated, and it works only in the current session (outside one it reports `CVB: repaste works inside a cvb session`).
+`cvb` with no arguments starts a resident session (see above); `cvb context` prints the operating manual that a session puts on the clipboard when it starts. `cvb repaste`, inside a session, copies the last output CVB put on the clipboard again (command output, reports and bridged files; hotkey screen captures are not kept for this), through the chunk pager when it is too large for one copy; use it after the pager was dismissed or the clipboard was overwritten. Ctrl+C at an empty primary prompt does the same; with text on the line, Ctrl+C cancels it as usual. It is not captured itself, so it can be repeated, and it works only in the current session (outside one it reports `CVB: repaste works inside a cvb session`).
 
 There are intentionally no separate `file` or `directory` subcommands.
 
 ## Installation
 
-For an Arch Linux package, the project provides a PKGBUILD in the separate packaging repository.
+On Arch Linux, build the package from `packaging/arch/PKGBUILD` (it builds the tag matching its `pkgver`):
 
-The installed Bash wrapper is intended to be sourced by the user's Bash environment rather than modifying shell startup files automatically.
+```text
+cd packaging/arch
+makepkg -si
+systemctl --user daemon-reload
+systemctl --user enable --now cvb.service
+```
+
+After an upgrade, restart the service (`systemctl --user restart cvb.service`) and run `source /usr/share/cvb/cvb.bash` in open shells. To build a candidate from a local checkout instead of the tag:
+
+```text
+CVB_SOURCE="git+file://$HOME/path/to/cvb" CVB_REF="branch=BRANCH" makepkg -sCf
+```
+
+The installed Bash wrapper is intended to be sourced by the user's Bash environment rather than modifying shell startup files automatically: add `source /usr/share/cvb/cvb.bash` to `~/.bashrc`.
 
 ## License
 

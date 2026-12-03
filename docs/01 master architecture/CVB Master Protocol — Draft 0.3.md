@@ -244,3 +244,14 @@ These are deliberately left for review or small spikes before implementation:
 - **Numeric limits.** Every timeout and cap above is a starting value to tune once real captures run through the master.
 - **Capture offset.** The exact meaning of `capture_offset` depends on how the existing capture engine tracks position; confirm during code inspection.
 - **Master startup.** Starting with the graphical session and restarting on crash, including environment variables the clipboard write needs.
+
+
+---
+
+## Implementation status and protocol authority (CVB master integration)
+
+This document remains the historical broader capture/transcript design. Its JSON hello/control protocol, client identity fields, heartbeat leases, capture messages, and proposed persistent browser token are **not** the protocol currently implemented by CVB Master.
+
+The active implementation uses the binary Unix-socket protocol v1 documented in [CVB Master Client Integration Plan](CVB%20Master%20Client%20Integration%20Plan.md): 20-byte `CVBI` header, big-endian fields, 64 KiB maximum payload, and REGISTER/UNREGISTER/PING operations. The service authenticates the connection using kernel peer UID/PID credentials plus a per-registration 32-byte token. The connection and peer-pidfd lifecycle revoke sessions; PING is not a heartbeat lease and missed PINGs do not expire a session.
+
+The immediate work is limited to making the existing client transport nonblocking and integrating registration into the post-fork PTY parent. Focus reporting, capture dispatch, transcript transfer/storage, clipboard arbitration, and the browser API remain future design work. Do not implement those features from this draft without a separate reconciliation and explicit design decision.

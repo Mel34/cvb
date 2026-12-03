@@ -56,9 +56,7 @@ Start a resident CVB Bash session. The Bash wrapper must have been sourced (see 
 
 Commands entered in the session are captured when they complete. Their visible terminal output is copied to the Wayland clipboard.
 
-Automatic command-output capture writes to the clipboard only when the terminal window has keyboard focus at command completion. If focus cannot be verified, the automatic clipboard write is skipped. Explicit file and directory bridging, screen capture, and cvb repaste are unaffected.
-
-Automatic command-output capture writes to the clipboard only when the terminal window has keyboard focus at command completion. If the window loses focus while a command is running, that command's automatic clipboard write is skipped. Explicit file and directory bridging, screen capture, and cvb repaste are unaffected.
+A session copies to the clipboard only while its terminal window has keyboard focus. Output that completes while the window is unfocused is kept and copied when the window regains focus; a newer capture replaces an older one that was still waiting.
 
 The active session is indicated by a red dot in the shell prompt. The session ends with the shell's own
 .BR exit .
@@ -95,7 +93,8 @@ line with the number of units and lines and the ways to narrow the search.
 Print the launch context text (the manual), byte-identical to the launch clipboard.
 .TP
 .B repaste
-Inside a session, copy the last content CVB put on the clipboard again, through the chunk pager when it is too large for one copy.
+Inside a session, copy the last output CVB put on the clipboard again (command output, reports and bridged files; hotkey screen captures are not kept for this), through the chunk pager when it is too large for one copy.
+Ctrl+C at an empty primary prompt does the same.
 The command is not captured itself, so it can be repeated.
 It reports an error outside a session.
 .TP
@@ -221,7 +220,7 @@ A new session counts as focused, so a terminal that sends no focus reports needs
 .B CVB_FOCUS
 Set to
 .B off
-(also 0, false, no) to let every session answer the hotkey.
+(also 0, false, no) to turn focus tracking off: every session answers the hotkey and copies its output when it completes.
 .SH FILE BRIDGING
 An existing filesystem path takes precedence over an external command.
 .PP
@@ -279,9 +278,22 @@ CVB does not interpret glob patterns, regular expressions, or
 .BR .gitignore
 syntax.
 .SH CLIPBOARD
-CVB uses
-.B wl-copy
-for Wayland clipboard integration.
+All clipboard access goes through
+.BR cvb-service ,
+one per-user process that owns CVB's Wayland connection and the clipboard selection; sessions reach it over an authenticated Unix socket.
+.B wl-clipboard
+is not used.
+The service connects to the compositor named by its own
+.BR WAYLAND_DISPLAY ,
+and otherwise to the compositor socket in the environment of the first session that registers; requests made while that connection is being set up wait for it.
+What CVB copies stays on the clipboard after the copying terminal closes.
+.PP
+When output cannot be copied, the session says so once at the prompt: the service is not running (waiting output is copied when it returns; sessions reconnect within two seconds), or the copy was refused (use
+.B cvb repaste
+later).
+.PP
+Pasting the report CVB just copied into a CVB terminal does nothing: the paste is dropped and the previous clipboard contents are restored, but only while CVB's report is still the current clipboard.
+Pasted line endings rewritten by the terminal (LF to CR) are recognized.
 .PP
 When a captured command produces no visible terminal output, CVB copies a message
 naming the command and stating whether it succeeded or failed, including its exit status.
@@ -290,7 +302,8 @@ Visible terminal output is preserved and introduced by the label
 .BR "Terminal output:" .
 .PP
 Commands pasted at the shell prompt of a resident session (a bracketed paste) form a command block.
-CVB removes the paste markers and lets the shell decide where each command ends: the primary prompt and the continuation prompt each print a marker, so every line the shell reads is accounted for. A command that spans lines (a compound command, a heredoc, a quoted string, a backslash continuation) is one command; blank lines and comments are not commands. When the last line has been read it copies one report that starts with
+CVB keeps the lines and writes them to the shell one at a time, each only when the shell reads input again (after the continuation prompt, or after the primary prompt once prompt hooks have run), so a running command never receives the lines after it.
+The shell decides where each command ends: the primary prompt and the continuation prompt each print a marker, so every line the shell reads is accounted for. A command that spans lines (a compound command, a heredoc, a quoted string, a backslash continuation) is one command; blank lines and comments are not commands. When the last line has been read it copies one report that starts with
 .BR "Command block results:" .
 For each command the report gives
 .BR "Command i/N:" ,
@@ -300,12 +313,14 @@ or
 .BR "Exit status: N (FAIL)" ,
 and it ends with
 .BR "Command block: P passed, F failed, I incomplete." .
-A command that did not finish before the shell ended or was interrupted, or that was still open when the paste ended, is marked
+Ctrl+C interrupts the running command and cancels the lines not yet sent; they are listed as not started, cancelled with Ctrl+C.
+A command that did not finish before the shell ended, or that was still open when the paste ended, is marked
 .BR "Exit status: INCOMPLETE" ;
 the report is copied at that point and lines never reached are listed as not started.
 Input the shell refuses to run, such as a syntax error, is reported as failed.
 The lines run in order and a failing line does not stop the next one.
-A command that reads standard input consumes the following lines of the paste, so the block does not finish.
+A command that reads standard input waits for typed input; the block continues after it.
+A paste that arrives while a block is still running is refused with a note.
 Pastes that contain control characters other than tab and line endings, are not valid UTF-8, exceed 3 MiB or start while a program is running reach the shell unchanged.
 .PP
 Commands listed in the skip list are an exception: when they produce no visible output the clipboard is left unchanged.
@@ -475,8 +490,18 @@ Bash wrapper providing the
 .B cvb
 command that starts a session.
 .TP
+.I /usr/bin/cvb-service
+The per-user clipboard service.
+.TP
+.I /usr/lib/systemd/user/cvb.service
+Its systemd user unit; enable it with
+.BR "systemctl --user enable --now cvb.service" .
+.TP
 .I $XDG_RUNTIME_DIR/cvb/
-Temporary CVB shell-state and Bash initialization files.
+Temporary CVB shell-state and Bash initialization files, the service socket
+.RI ( service/ )
+and the focus registry
+.RI ( focus/ ).
 .TP
 .I ~/.config/cvb/keybind
 Screen-capture key bindings. If
@@ -506,9 +531,11 @@ Linux
 .IP \(bu 2
 Bash
 .IP \(bu 2
-Wayland
+a Wayland compositor offering ext-data-control-v1 or wlr-data-control-unstable-v1
 .IP \(bu 2
-wl-clipboard
+the
+.B cvb.service
+systemd user unit
 .IP \(bu 2
 git (for
 .B cvb pull
@@ -535,7 +562,7 @@ could not be read.
 General error or external command returned non-zero status.
 .SH SEE ALSO
 .BR bash (1),
-.BR wl-copy (1)
+.BR systemctl (1)
 .SH AUTHOR
 Petar Margetić
 .br

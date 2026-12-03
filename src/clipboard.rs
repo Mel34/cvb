@@ -2,6 +2,9 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use crate::client::ipc::SessionClient;
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ClipboardBuffer {
     contents: Vec<u8>,
 }
@@ -184,36 +187,55 @@ pub(crate) fn last_copy() -> Option<ClipboardBuffer> {
         .map(ClipboardBuffer::new)
 }
 
-pub(crate) fn process(buffer: &ClipboardBuffer) -> Result<(), String> {
+/// Publish a one-shot CLI capture through the authenticated native service.
+/// The interactive PTY path uses ClipboardDispatch and never blocks on IPC.
+pub(crate) fn process_with_service(buffer: &ClipboardBuffer) -> Result<(), String> {
     remember(buffer);
+    let client = std::cell::RefCell::new(SessionClient::connect_blocking()?);
     process_with(
         buffer,
         configured_copy_limit(),
-        copy_to_clipboard,
-        copy_chunk_sequence,
+        |part| copy_to_clipboard_with_service(&client, part),
+        |chunks| copy_chunk_sequence_with_service(chunks, &client).map(|_| ()),
     )
 }
 
-pub(crate) fn process_with_outcome(
+/// Synchronous native-service publisher for startup context initialization.
+/// The caller retains the registered session for the subsequent PTY proxy,
+/// avoiding a second service registration for the same CVB terminal. Its
+/// oversized startup pager remains synchronous pending poll-loop integration.
+pub(crate) fn process_with_service_outcome(
     buffer: &ClipboardBuffer,
-) -> Result<ChunkSequenceOutcome, String> {
+    client: SessionClient,
+) -> Result<(ChunkSequenceOutcome, SessionClient), String> {
     remember(buffer);
-    process_with_outcome_using(
+    let client = std::cell::RefCell::new(client);
+    let outcome = process_with_outcome_using(
         buffer,
         configured_copy_limit(),
-        copy_to_clipboard,
-        |chunks| {
-            use std::os::fd::AsFd;
+        |part| copy_to_clipboard_with_service(&client, part),
+        |chunks| copy_chunk_sequence_with_service(chunks, &client),
+    )?;
+    Ok((outcome, client.into_inner()))
+}
 
-            let stdin = std::io::stdin();
-            let _terminal = ChunkKeyTerminal::enter_on(stdin.as_fd());
+fn copy_chunk_sequence_with_service(
+    chunks: &[String],
+    client: &std::cell::RefCell<SessionClient>,
+) -> Result<ChunkSequenceOutcome, String> {
+    use std::os::fd::AsFd;
 
-            copy_chunk_sequence_with_outcome(chunks, copy_to_clipboard, || {
-                let first = read_stdin_byte()?;
-                Ok(decode_chunk_key(first, || {
-                    read_stdin_byte_within(ESCAPE_SEQUENCE_TIMEOUT_MS)
-                }))
-            })
+    let stdin = std::io::stdin();
+    let _terminal = ChunkKeyTerminal::enter_on(stdin.as_fd());
+
+    copy_chunk_sequence_with_outcome(
+        chunks,
+        |part| copy_to_clipboard_with_service(client, part),
+        || {
+            let first = read_stdin_byte()?;
+            Ok(decode_chunk_key(first, || {
+                read_stdin_byte_within(ESCAPE_SEQUENCE_TIMEOUT_MS)
+            }))
         },
     )
 }
@@ -484,33 +506,242 @@ impl Drop for ChunkKeyTerminal {
     }
 }
 
-fn copy_chunk_sequence(chunks: &[String]) -> Result<(), String> {
-    use std::os::fd::AsFd;
-
-    let stdin = std::io::stdin();
-    let _terminal = ChunkKeyTerminal::enter_on(stdin.as_fd());
-
-    copy_chunk_sequence_with(chunks, copy_to_clipboard, || {
-        let first = read_stdin_byte()?;
-        Ok(decode_chunk_key(first, || {
-            read_stdin_byte_within(ESCAPE_SEQUENCE_TIMEOUT_MS)
-        }))
-    })
+/// Result of advancing the nonblocking chunk pager.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ChunkPagerAction {
+    None,
+    Publish(ClipboardBuffer),
+    Completed,
+    Cancelled,
 }
 
-fn clear_chunk_status() -> Result<(), String> {
-    eprint!("\r\x1b[2K");
-    std::io::stderr()
-        .flush()
-        .map_err(|error| format!("CVB: unable to clear chunk status: {error}"))
+/// Interactive chunk pager whose clipboard writes are driven by the proxy's
+/// authenticated IPC poll loop. Stdin polling pauses during publication, so
+/// user keystrokes remain queued until the current part is acknowledged.
+pub(crate) struct ChunkPager {
+    original: Option<ClipboardBuffer>,
+    chunks: Vec<String>,
+    index: usize,
+    publishing: bool,
+    input: std::collections::VecDeque<u8>,
+    escape_deadline: Option<std::time::Instant>,
+    _terminal: Option<ChunkKeyTerminal>,
 }
 
+impl ChunkPager {
+    pub(crate) fn new(
+        original: ClipboardBuffer,
+        limit: usize,
+        fd: std::os::fd::BorrowedFd<'_>,
+    ) -> Result<Self, (ClipboardBuffer, String)> {
+        let text = match std::str::from_utf8(original.as_bytes()) {
+            Ok(text) => text,
+            Err(_) => {
+                return Err((
+                    original,
+                    "CVB: oversized capture is not valid UTF-8; cannot split it safely".into(),
+                ));
+            }
+        };
+        let chunks = match chunk_messages(text, limit) {
+            Ok(chunks) if chunks.len() > 1 => chunks,
+            Ok(_) => {
+                return Err((
+                    original,
+                    "CVB: chunk pager was started for a capture that fits in one part".into(),
+                ));
+            }
+            Err(error) => return Err((original, error)),
+        };
+
+        Ok(Self {
+            original: Some(original),
+            chunks,
+            index: 0,
+            publishing: true,
+            input: std::collections::VecDeque::new(),
+            escape_deadline: None,
+            _terminal: ChunkKeyTerminal::enter_on(fd),
+        })
+    }
+
+    pub(crate) fn first_chunk(&self) -> ClipboardBuffer {
+        ClipboardBuffer::new(self.chunks[self.index].as_bytes().to_vec())
+    }
+
+    pub(crate) fn is_publishing(&self) -> bool {
+        self.publishing
+    }
+
+    pub(crate) fn status_line(&self) -> String {
+        chunk_status_line(self.index, self.chunks.len())
+    }
+
+    /// Called only after the service acknowledges the current chunk.
+    /// Returns the status line to display before processing buffered keys.
+    pub(crate) fn mark_published(&mut self) -> String {
+        self.publishing = false;
+        chunk_status_line(self.index, self.chunks.len())
+    }
+
+    pub(crate) fn feed_input(&mut self, bytes: &[u8], now: std::time::Instant) -> ChunkPagerAction {
+        if !bytes.is_empty() {
+            self.input.extend(bytes.iter().copied());
+            if self.input.front() == Some(&0x1b) {
+                self.escape_deadline =
+                    Some(now + std::time::Duration::from_millis(ESCAPE_SEQUENCE_TIMEOUT_MS.into()));
+            }
+        }
+        self.drive(now)
+    }
+
+    pub(crate) fn poll_timeout_ms(&self, now: std::time::Instant) -> Option<u16> {
+        if self.publishing {
+            return None;
+        }
+        let Some(deadline) = self.escape_deadline else {
+            return None;
+        };
+        let remaining = deadline.saturating_duration_since(now);
+        Some(remaining.as_millis().clamp(1, u16::MAX as u128) as u16)
+    }
+
+    pub(crate) fn expire_input(&mut self, now: std::time::Instant) -> ChunkPagerAction {
+        self.drive(now)
+    }
+
+    /// Process input buffered while the previous chunk was in flight.
+    pub(crate) fn process_buffered(&mut self, now: std::time::Instant) -> ChunkPagerAction {
+        self.drive(now)
+    }
+
+    pub(crate) fn take_original(&mut self) -> Option<ClipboardBuffer> {
+        drop(self._terminal.take());
+        self.publishing = false;
+        self.original.take()
+    }
+
+    /// An uncertain disconnect ends the pager without replaying its current
+    /// chunk. The original remains available through the session's repaste
+    /// buffer, but is not automatically sent again.
+    pub(crate) fn abort_uncertain(&mut self) {
+        drop(self._terminal.take());
+        drop(self.original.take());
+        self.publishing = false;
+        self.input.clear();
+        self.escape_deadline = None;
+    }
+
+    fn drive(&mut self, now: std::time::Instant) -> ChunkPagerAction {
+        if self.publishing {
+            return ChunkPagerAction::None;
+        }
+
+        loop {
+            let Some(key) = self.next_key(now) else {
+                return ChunkPagerAction::None;
+            };
+
+            match navigate(self.index, self.chunks.len(), key) {
+                ChunkMove::Ignore => {}
+                ChunkMove::To(index) => {
+                    self.index = index;
+                    self.publishing = true;
+                    return ChunkPagerAction::Publish(self.first_chunk());
+                }
+                ChunkMove::Done => {
+                    drop(self._terminal.take());
+                    drop(self.original.take());
+                    return ChunkPagerAction::Completed;
+                }
+                ChunkMove::Cancel => {
+                    drop(self._terminal.take());
+                    drop(self.original.take());
+                    return ChunkPagerAction::Cancelled;
+                }
+            }
+        }
+    }
+
+    fn next_key(&mut self, now: std::time::Instant) -> Option<ChunkKey> {
+        let first = *self.input.front()?;
+        if first != 0x1b {
+            self.input.pop_front();
+            self.escape_deadline = None;
+            return Some(decode_chunk_key(first, || None));
+        }
+
+        if self.escape_deadline.is_none() {
+            self.escape_deadline =
+                Some(now + std::time::Duration::from_millis(ESCAPE_SEQUENCE_TIMEOUT_MS.into()));
+        }
+        let expired = self.escape_deadline.is_some_and(|deadline| now >= deadline);
+        if self.input.len() == 1 {
+            if expired {
+                self.input.pop_front();
+                self.escape_deadline = None;
+                return Some(ChunkKey::Other);
+            }
+            return None;
+        }
+
+        let second = self.input[1];
+        let sequence_len = if second == b'[' {
+            let mut parameters = 0;
+            let mut end = None;
+            for (index, byte) in self.input.iter().enumerate().skip(2) {
+                if (0x40..=0x7e).contains(byte) {
+                    end = Some(index + 1);
+                    break;
+                }
+                if (0x20..=0x3f).contains(byte) {
+                    parameters += 1;
+                    if parameters > 16 {
+                        end = Some(index + 1);
+                        break;
+                    }
+                } else {
+                    end = Some(index + 1);
+                    break;
+                }
+            }
+            end
+        } else if second == b'O' {
+            (self.input.len() >= 3).then_some(3)
+        } else {
+            Some(2)
+        };
+
+        let Some(sequence_len) = sequence_len else {
+            if expired {
+                self.input.clear();
+                self.escape_deadline = None;
+                return Some(ChunkKey::Other);
+            }
+            return None;
+        };
+
+        let sequence: Vec<u8> = self.input.drain(..sequence_len).collect();
+        self.escape_deadline = None;
+        let mut rest = sequence[1..].iter().copied();
+        Some(decode_chunk_key(0x1b, || rest.next()))
+    }
+}
+
+#[cfg(test)]
 fn copy_chunk_sequence_with<C, R>(chunks: &[String], copy: C, read_key: R) -> Result<(), String>
 where
     C: FnMut(&ClipboardBuffer) -> Result<(), String>,
     R: FnMut() -> Result<ChunkKey, String>,
 {
     copy_chunk_sequence_with_outcome(chunks, copy, read_key).map(|_| ())
+}
+
+pub(crate) fn clear_chunk_status() -> Result<(), String> {
+    eprint!("\r\x1b[2K");
+    std::io::stderr()
+        .flush()
+        .map_err(|error| format!("CVB: unable to clear chunk status: {error}"))
 }
 
 fn copy_chunk_sequence_with_outcome<C, R>(
@@ -575,34 +806,188 @@ impl ClipboardBuffer {
     }
 }
 
-pub(crate) fn copy_to_clipboard(buffer: &ClipboardBuffer) -> Result<(), String> {
-    let mut child = std::process::Command::new("wl-copy")
-        .arg("--type")
-        .arg("text/plain")
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("CVB: unable to start wl-copy: {error}"))?;
+/// Client-side report matching is separate from the service's authoritative
+/// displaced clipboard state. Only a successful write acknowledgement updates
+/// the published report used for self-paste suppression.
+#[derive(Default)]
+pub(crate) struct RecoveryState {
+    published: Option<Vec<u8>>,
+    suppressed: Option<Vec<u8>>,
+}
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(buffer.as_bytes())
-            .map_err(|error| format!("CVB: unable to write to wl-copy: {error}"))?;
+impl RecoveryState {
+    fn published(&mut self, buffer: &ClipboardBuffer) {
+        self.published = Some(buffer.as_bytes().to_vec());
+    }
+}
+
+static RECOVERY: std::sync::Mutex<RecoveryState> = std::sync::Mutex::new(RecoveryState {
+    published: None,
+    suppressed: None,
+});
+
+static RESTORE_PENDING: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
+
+pub(crate) fn note_published(buffer: &ClipboardBuffer) {
+    if let Ok(mut state) = RECOVERY.lock() {
+        state.published(buffer);
+    }
+}
+
+fn request_restore(report: &[u8]) {
+    if let Ok(mut pending) = RESTORE_PENDING.lock() {
+        *pending = Some(crate::clipboard_ipc::report_digest(report));
+    }
+}
+
+pub(crate) fn take_restore_request() -> Option<[u8; 32]> {
+    RESTORE_PENDING
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.take())
+}
+
+/// Text as a terminal may deliver it on paste. Terminals rewrite pasted line
+/// endings (xterm-style and libvterm terminals such as rediwm-terminal turn
+/// LF into CR) and may drop control bytes so a paste cannot inject escape
+/// sequences. So `\r\n`, `\r` and `\n` all become `\n`, and other control
+/// bytes except tab are dropped, on both sides of a comparison.
+fn paste_form(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut iter = bytes.iter().copied().peekable();
+    while let Some(byte) = iter.next() {
+        match byte {
+            b'\r' => {
+                if iter.peek() == Some(&b'\n') {
+                    iter.next();
+                }
+                out.push(b'\n');
+            }
+            b'\n' | b'\t' => out.push(byte),
+            0x00..=0x1f | 0x7f => {}
+            _ => out.push(byte),
+        }
+    }
+    out
+}
+
+/// The paste form without one trailing newline: terminals and editors may add
+/// or drop it.
+fn paste_key(bytes: &[u8]) -> Vec<u8> {
+    let mut form = paste_form(bytes);
+    if form.last() == Some(&b'\n') {
+        form.pop();
+    }
+    form
+}
+
+/// Returns true when the bytes pasted so far could still be a report
+/// published by CVB (compared in paste form).
+pub(crate) fn report_prefix_matches(body: &[u8]) -> bool {
+    if body.is_empty() {
+        return false;
+    }
+    let end_marker = b"\x1b[201~";
+    let body = (0..end_marker.len())
+        .rev()
+        .find(|&n| n > 0 && body.ends_with(&end_marker[..n]))
+        .map_or(body, |n| &body[..body.len() - n]);
+    let body = paste_form(body);
+    RECOVERY
+        .lock()
+        .ok()
+        .and_then(|state| {
+            state.published.as_ref().map(|report| {
+                let report = paste_form(report);
+                let normalized = report.strip_suffix(b"\n").unwrap_or(&report);
+                report.starts_with(&body) || normalized.starts_with(&body)
+            })
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn restore_displaced_clipboard() {
+    if let Some(report) = RECOVERY
+        .lock()
+        .ok()
+        .and_then(|state| state.published.clone())
+    {
+        request_restore(&report);
+    }
+}
+
+pub(crate) fn intercept_report_paste(body: &[u8]) -> bool {
+    let Ok(mut state) = RECOVERY.lock() else {
+        return false;
+    };
+    // Compared in paste form: the terminal may have rewritten line endings
+    // and dropped control bytes. The report sent for restoration is always
+    // the stored original, never the pasted bytes.
+    let matches = |candidate: &[u8], expected: &[u8]| paste_key(candidate) == paste_key(expected);
+    let is_report = state
+        .published
+        .as_deref()
+        .is_some_and(|report| matches(body, report))
+        || state
+            .suppressed
+            .as_deref()
+            .is_some_and(|report| matches(body, report));
+    if !is_report {
+        return false;
     }
 
-    let status = child
-        .wait()
-        .map_err(|error| format!("CVB: unable to wait for wl-copy: {error}"))?;
-
-    if !status.success() {
-        return Err(format!("CVB: wl-copy exited with status {status}"));
+    // Queue only an authenticated, asynchronous service request. The
+    // service checks both the report digest and the live Wayland source.
+    // The stored report is byte data; keep its original encoding.
+    let report = state
+        .published
+        .as_ref()
+        .filter(|published| matches(body, published))
+        .or(state.suppressed.as_ref())
+        .cloned();
+    state.suppressed = state.published.clone();
+    drop(state);
+    if let Some(report) = report {
+        request_restore(&report);
     }
+    true
+}
 
+fn write_clipboard(
+    client: &std::cell::RefCell<SessionClient>,
+    buffer: &ClipboardBuffer,
+) -> Result<(), String> {
+    client
+        .borrow_mut()
+        .write_text_blocking(buffer.as_bytes().to_vec())
+}
+
+fn copy_to_clipboard_with_service(
+    client: &std::cell::RefCell<SessionClient>,
+    buffer: &ClipboardBuffer,
+) -> Result<(), String> {
+    write_clipboard(client, buffer)?;
+    note_published(buffer);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::ClipboardBuffer;
+
+    #[test]
+    fn only_acknowledged_publications_change_report_matching_state() {
+        let mut state = super::RecoveryState::default();
+        assert!(state.published.is_none());
+        let first = ClipboardBuffer::new(b"report one\n".to_vec());
+        let second = ClipboardBuffer::new(b"report two\n".to_vec());
+        state.published(&first);
+        assert_eq!(state.published.as_deref(), Some(first.as_bytes()));
+        state.suppressed = state.published.clone();
+        state.published(&second);
+        assert_eq!(state.published.as_deref(), Some(second.as_bytes()));
+        assert_eq!(state.suppressed.as_deref(), Some(first.as_bytes()));
+    }
 
     fn temporary_limit_path(label: &str) -> std::path::PathBuf {
         let nonce = std::time::SystemTime::now()
@@ -1391,5 +1776,211 @@ mod tests {
         assert_eq!(result.unwrap_err(), "simulated clipboard failure");
         assert_eq!(copy_attempts, 1);
         assert_eq!(key_reads, 0);
+    }
+
+    fn async_pager() -> (super::ChunkPager, std::os::unix::net::UnixStream) {
+        use std::os::fd::AsFd;
+
+        let (terminal, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let original = super::ClipboardBuffer::new("capture ".repeat(2_000).into_bytes());
+        let pager = super::ChunkPager::new(original, 600, terminal.as_fd()).unwrap();
+        (pager, terminal)
+    }
+
+    #[test]
+    fn async_pager_accepts_navigation_only_after_publication_acknowledgement() {
+        let (mut pager, _terminal) = async_pager();
+        let first = pager.first_chunk();
+        assert!(
+            String::from_utf8(first.as_bytes().to_vec())
+                .unwrap()
+                .starts_with("Message part 1 of")
+        );
+        assert!(pager.is_publishing());
+
+        let status = pager.mark_published();
+        assert!(status.contains("(1/"));
+        assert!(matches!(
+            pager.feed_input(b" ", std::time::Instant::now()),
+            super::ChunkPagerAction::Publish(_)
+        ));
+        assert!(pager.is_publishing());
+    }
+
+    #[test]
+    fn async_pager_preserves_space_and_arrow_navigation() {
+        let (mut pager, _terminal) = async_pager();
+        pager.mark_published();
+
+        let second = pager.feed_input(b"\x1b[C", std::time::Instant::now());
+        let super::ChunkPagerAction::Publish(second) = second else {
+            panic!("right arrow should publish the next part");
+        };
+        assert!(
+            String::from_utf8(second.as_bytes().to_vec())
+                .unwrap()
+                .starts_with("Message part 2 of")
+        );
+
+        pager.mark_published();
+        let first = pager.feed_input(b"\x1b[D", std::time::Instant::now());
+        let super::ChunkPagerAction::Publish(first) = first else {
+            panic!("left arrow should republish the previous part");
+        };
+        assert!(
+            String::from_utf8(first.as_bytes().to_vec())
+                .unwrap()
+                .starts_with("Message part 1 of")
+        );
+
+        pager.mark_published();
+        assert!(matches!(
+            pager.feed_input(b" ", std::time::Instant::now()),
+            super::ChunkPagerAction::Publish(_)
+        ));
+    }
+
+    #[test]
+    fn async_pager_finishes_a_preexisting_focus_prefix_after_acknowledgement() {
+        let (mut pager, _terminal) = async_pager();
+        let now = std::time::Instant::now();
+
+        assert_eq!(
+            pager.feed_input(b"\x1b", now),
+            super::ChunkPagerAction::None
+        );
+        assert!(pager.is_publishing());
+
+        pager.mark_published();
+        assert_eq!(pager.process_buffered(now), super::ChunkPagerAction::None);
+        assert_eq!(pager.feed_input(b"[", now), super::ChunkPagerAction::None);
+        assert!(matches!(
+            pager.feed_input(b"C", now),
+            super::ChunkPagerAction::Publish(_)
+        ));
+    }
+
+    #[test]
+    fn async_pager_decodes_arrow_sequences_across_poll_reads() {
+        let (mut pager, _terminal) = async_pager();
+        pager.mark_published();
+
+        assert_eq!(
+            pager.feed_input(b"\x1b", std::time::Instant::now()),
+            super::ChunkPagerAction::None
+        );
+        assert_eq!(
+            pager.feed_input(b"[", std::time::Instant::now()),
+            super::ChunkPagerAction::None
+        );
+        assert!(matches!(
+            pager.feed_input(b"C", std::time::Instant::now()),
+            super::ChunkPagerAction::Publish(_)
+        ));
+    }
+
+    #[test]
+    fn async_pager_keeps_quit_and_ctrl_c_semantics() {
+        let (mut pager, _terminal) = async_pager();
+        pager.mark_published();
+        assert_eq!(
+            pager.feed_input(b"q", std::time::Instant::now()),
+            super::ChunkPagerAction::Cancelled
+        );
+
+        let (mut pager, _terminal) = async_pager();
+        pager.mark_published();
+        assert_eq!(
+            pager.feed_input(&[0x03], std::time::Instant::now()),
+            super::ChunkPagerAction::Cancelled
+        );
+    }
+
+    #[test]
+    fn async_pager_completes_only_on_space_or_quit_at_final_part() {
+        let (mut pager, _terminal) = async_pager();
+        loop {
+            pager.mark_published();
+            match pager.feed_input(b" ", std::time::Instant::now()) {
+                super::ChunkPagerAction::Publish(_) => {}
+                super::ChunkPagerAction::Completed => break,
+                other => panic!("unexpected pager action: {other:?}"),
+            }
+        }
+
+        let (mut pager, _terminal) = async_pager();
+        while pager.index + 1 < pager.chunks.len() {
+            pager.mark_published();
+            assert!(matches!(
+                pager.feed_input(b" ", std::time::Instant::now()),
+                super::ChunkPagerAction::Publish(_)
+            ));
+        }
+        pager.mark_published();
+        assert_eq!(
+            pager.feed_input(b"q", std::time::Instant::now()),
+            super::ChunkPagerAction::Completed
+        );
+    }
+
+    #[test]
+    fn async_pager_times_out_incomplete_escape_sequences_without_blocking() {
+        let (mut pager, _terminal) = async_pager();
+        pager.mark_published();
+        let now = std::time::Instant::now();
+        assert_eq!(
+            pager.feed_input(b"\x1b[", now),
+            super::ChunkPagerAction::None
+        );
+        assert!(pager.poll_timeout_ms(now).is_some());
+
+        assert_eq!(
+            pager.expire_input(now + std::time::Duration::from_millis(60)),
+            super::ChunkPagerAction::None
+        );
+        assert!(pager.poll_timeout_ms(now).is_none());
+        assert!(matches!(
+            pager.feed_input(b" ", now + std::time::Duration::from_millis(61)),
+            super::ChunkPagerAction::Publish(_)
+        ));
+    }
+
+    #[test]
+    fn async_pager_retains_original_capture_for_a_failed_publication() {
+        let (mut pager, _terminal) = async_pager();
+        let original = pager.take_original().unwrap();
+        let expected = "capture ".repeat(2_000);
+        assert_eq!(original.as_bytes(), expected.as_bytes());
+        assert!(!pager.is_publishing());
+    }
+
+    #[test]
+    fn paste_form_matches_what_terminals_deliver() {
+        let report = b"Terminal output:\nreport one\n";
+
+        // LF turned into CR (xterm, libvterm terminals such as rediwm-terminal).
+        assert_eq!(
+            super::paste_key(b"Terminal output:\rreport one\r"),
+            super::paste_key(report)
+        );
+        // CRLF, and a missing final newline.
+        assert_eq!(
+            super::paste_key(b"Terminal output:\r\nreport one"),
+            super::paste_key(report)
+        );
+        // A terminal that drops ESC but keeps the rest of the sequence sees
+        // the same text as the stored report filtered the same way.
+        assert_eq!(
+            super::paste_key(b"x[31mred[0m\r"),
+            super::paste_key(b"x\x1b[31mred\x1b[0m\n")
+        );
+        // Tabs and ordinary text are kept; different text never matches.
+        assert_eq!(super::paste_form(b"a\tb"), b"a\tb");
+        assert_ne!(
+            super::paste_key(b"Terminal output:\rreport two\r"),
+            super::paste_key(report)
+        );
+        // A blank line survives: CR CR is two line ends, not one.
+        assert_eq!(super::paste_form(b"a\r\rb"), b"a\n\nb");
     }
 }
