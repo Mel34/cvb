@@ -1,8 +1,42 @@
 # CVB 0.9.0 Integration Plan
 
-Status: PAUSED — Phase 3 implemented; automated functional validation passed; final cleanup and live validation pending
+Status: ACTIVE — freeze lifted 2026-12-03; both 0.8.5 blockers fixed on this branch; local Arch validation and live Wayland validation pending; then Phase 4
 
-## Development freeze — 2026-12-02
+## 2026-12-03 — freeze lifted, 0.8.5 blockers fixed here
+
+Decision (user, 2026-12-03): no 0.8.6 point release. The installed 0.8.4 stays in use; both blockers are fixed on this branch and 0.9.0 is completed from here. `fix/cvb-command-block-dispatch` and `fix/cvb-command-block-paced-dispatch` are superseded and not merged.
+
+Finding: the "0.8.5" package was built from `f0b8219`, which already contained 0.9.0 Phases 1–2 (≈300 commits after `v0.8.4` = `f570e93`). Ordinary output in 0.8.5 reaches the clipboard only through `cvb-service`.
+
+### Bug B — ordinary output no longer reached the clipboard (fixed)
+
+- Confirmed on the user's machine: systemd started `cvb-service` at login, before the compositor exported `WAYLAND_DISPLAY` to the user manager. The service never sees variables imported later, so its owner retried `Could not find wayland compositor` every 8 s forever; every write was rejected as unavailable and the client dropped it without any message.
+- Service: when a session registers, the service reads that session's own environment (`/proc/<pid>/environ`, checked against the connection's pidfd so a reused PID is rejected), resolves `WAYLAND_DISPLAY` against its `XDG_RUNTIME_DIR`, and accepts only a socket owned by the service user. The supervisor tries its own inherited environment first and then the most recently supplied session endpoint; a newly supplied endpoint wakes an unavailable supervisor at once instead of waiting out the backoff. An established connection is never replaced. Endpoint policy updated accordingly (the endpoint comes from the environment of a registered, authenticated session of the same user; nothing is scanned or guessed).
+- Client: a clipboard outage is shown once on screen, while Bash is reading input, instead of being invisible: either "cvb-service is not running …" (captures wait and are published once it connects) or "output was not copied: cvb-service has no Wayland clipboard connection … `cvb repaste`". A successful publication ends the outage. The no-replay policy for rejected or uncertain writes is unchanged.
+
+### Bug A — pasted command blocks lost commands after sudo (fixed)
+
+- Cause: the whole block was written to the PTY at once; sudo (and any program that flushes or reads terminal input) discarded or consumed the remaining lines.
+- New READY marker: `cvb_control_prompt` prints `ESC ] 777;CVB;READY BEL` as its last action, after the user's saved prompt hooks. END still means "command finished"; READY means "the shell is about to read input"; CONT (PS2) already means the shell is reading a continuation.
+- `CommandBlockCapture` keeps the lines and writes exactly one line at a time, only when Bash is reading (after READY or CONT). A marker with no line in flight never consumes an unsent line. Ctrl+C (the PTY's VINTR byte) cancels the remaining lines before the interrupt is forwarded; the report lists them as "Not started, cancelled with Ctrl+C". A paste recognized while a block is still running is refused with an on-screen note and never mixed in. Capture accounting and the aggregated report are unchanged.
+- Known limit: keystrokes typed while a block command runs and not read by that command reach Bash before the block's next line, as typeahead does in any shell.
+
+### Validation in the development container (2026-12-03, Ubuntu, not the user's Arch machine)
+
+- `cargo fmt --check`, `cargo test --locked` (888 tests: 44 + 756 + 77 + 6 + 5), both release builds, `git diff --check`: passed. Clippy: no new warnings (25 pre-existing).
+- `scripts/test-pty-capture.py`: 97 passed, stable over repeated runs. New: terminal-flushing program, program reading stdin, prompt hook that flushes input, 31-command order/exactly-once check, Ctrl+C during a command and at a continuation prompt, recovery after cancel, second paste refused, clipboard outage shown once and again after recovery. The same harness against the unfixed code (`65d4427`) hangs at the first new test: the lines after the flushing program are lost — the sudo defect reproduced without sudo.
+- `scripts/test-patch-paste.py` 78, `scripts/test-cli-bridge.py` 11, `scripts/test-command-lifecycle.sh` 35, `scripts/test-completion.sh` 42, `scripts/test-pull-exclude.sh` OK.
+- Harness fixes made along the way: the PTY and patch-paste harnesses depended on `CVB_CWD_FILE` from the surrounding CVB session (patch-paste then reported SKIP with exit 0); the fake clipboard service wrote captures non-atomically (readers could see an empty file); a focus test only looked at output before END; `socket_cleanup_preserves_replacement_socket` assumed a new socket never reuses a freed inode (false on ext4). `scripts/test-history.sh` is stale (compiles `src/shell.rs` standalone, not part of `verify.sh`) and was not touched.
+
+### Next
+
+1. User: pull, run the full validation on Arch, install the candidate (`cvb` + `cvb-service`), restart `cvb.service`, then live-test: ordinary capture with the service started at login, the original sudo block, `sudo -n`, interactive sudo, Ctrl+C mid-block, four concurrent terminals.
+2. Phase 3 live recovery validation (outstanding from before the freeze).
+3. Phase 4 — Ctrl+C repaste at an empty primary prompt. READY gives an exact "primary prompt is up" signal to build on.
+4. Phase 5 — release hardening and packaging (remove `wl-clipboard` from the PKGBUILD; consider `WantedBy=graphical-session.target` where the compositor activates it).
+
+## Development freeze — 2026-12-02 (lifted 2026-12-03)
+
 
 - Branch: `feat/cvb-0.9-remove-wl-clipboard`; worktree: `~/Projects/cvb-0.9-remove-wl-clipboard`.
 - Code checkpoint: `161cf6117390b51d7dc5a9198e2db07f9f5d7f27` (formatting and visibility cleanup).
@@ -51,7 +85,7 @@ Implemented on `feat/cvb-0.9-native-clipboard-integration`:
 - The standalone `clipboard_probe` remains available for diagnostics.
 - Added deterministic tests for retry backoff growth, cap and reset, plus supervisor startup/shutdown.
 - Added a deterministic supervisor recovery test: simulate an established clipboard owner disconnecting, verify the supervisor joins the failed owner, retries, starts a replacement owner, and shuts that owner down cleanly. The test uses millisecond retry intervals and does not require a live compositor.
-- Endpoint policy: the single per-user `cvb-service` connects only to the Wayland endpoint selected by its inherited Wayland environment (`Connection::connect_to_env`). It does not scan for or silently choose among arbitrary compositor endpoints. Supporting multiple simultaneous compositor sessions would require an explicit future multi-instance design.
+- Endpoint policy (revised 2026-12-03): the single per-user `cvb-service` connects to the Wayland endpoint of its inherited environment (`Connection::connect_to_env`) and, failing that, to the compositor socket named in the environment of the most recently registered CVB session of the same user. It does not scan for or guess compositor endpoints. Supporting multiple simultaneous compositor sessions would still require an explicit future multi-instance design.
 
 Validated manually on the user's Arch/Wayland system:
 
