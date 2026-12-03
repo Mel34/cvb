@@ -26,6 +26,14 @@ impl ClipboardDispatch {
         self.chunked_retry_blocked = false;
     }
 
+    /// Queue a hotkey screen capture. It is published like any capture but is
+    /// not remembered: Ctrl+C at an empty prompt and `cvb repaste` give back
+    /// the last command output, not a screenshot taken since.
+    pub(crate) fn queue_screenshot(&mut self, buffer: ClipboardBuffer) {
+        self.pending = Some(buffer);
+        self.chunked_retry_blocked = false;
+    }
+
     /// Queue a publication that must follow earlier reports in order. Ordinary
     /// captures still coalesce in the pending slot; this lane is for deliberate
     /// multi-stage interactions such as a failure report followed by a picker bundle.
@@ -438,5 +446,25 @@ mod tests {
         dispatch.queue(buffer(b"latest"));
 
         assert_eq!(dispatch.pending_bytes(), Some(b"latest".as_slice()));
+    }
+
+    #[test]
+    fn screenshots_are_published_but_not_remembered_for_repaste() {
+        // Bytes no other test produces, so a parallel test cannot fake a pass
+        // or a failure through the shared saved buffer.
+        let screenshot = format!(
+            "screenshot-{}-{:?}",
+            std::process::id(),
+            std::time::Instant::now()
+        );
+        let mut dispatch = ClipboardDispatch::default();
+
+        dispatch.queue_screenshot(ClipboardBuffer::new(screenshot.clone().into_bytes()));
+
+        assert_ne!(
+            crate::clipboard::last_copy().map(|last| last.as_bytes().to_vec()),
+            Some(screenshot.clone().into_bytes())
+        );
+        assert_eq!(dispatch.begin(true, true), Some(screenshot.into_bytes()));
     }
 }

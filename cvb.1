@@ -95,7 +95,8 @@ line with the number of units and lines and the ways to narrow the search.
 Print the launch context text (the manual), byte-identical to the launch clipboard.
 .TP
 .B repaste
-Inside a session, copy the last content CVB put on the clipboard again, through the chunk pager when it is too large for one copy.
+Inside a session, copy the last output CVB put on the clipboard again (command output, reports and bridged files; hotkey screen captures are not kept for this), through the chunk pager when it is too large for one copy.
+Ctrl+C at an empty primary prompt does the same.
 The command is not captured itself, so it can be repeated.
 It reports an error outside a session.
 .TP

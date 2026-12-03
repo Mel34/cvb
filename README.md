@@ -401,7 +401,7 @@ cvb <path>
 cvb <command> [args...]
 ```
 
-`cvb` with no arguments starts a resident session (see above); `cvb context` prints the operating manual that a session puts on the clipboard when it starts. `cvb repaste`, inside a session, copies the last content CVB put on the clipboard again, through the chunk pager when it is too large for one copy; use it after the pager was dismissed or the clipboard was overwritten. It is not captured itself, so it can be repeated, and it works only in the current session (outside one it reports `CVB: repaste works inside a cvb session`).
+`cvb` with no arguments starts a resident session (see above); `cvb context` prints the operating manual that a session puts on the clipboard when it starts. `cvb repaste`, inside a session, copies the last output CVB put on the clipboard again (command output, reports and bridged files; hotkey screen captures are not kept for this), through the chunk pager when it is too large for one copy; use it after the pager was dismissed or the clipboard was overwritten. Ctrl+C at an empty primary prompt does the same; with text on the line, Ctrl+C cancels it as usual. It is not captured itself, so it can be repeated, and it works only in the current session (outside one it reports `CVB: repaste works inside a cvb session`).
 
 There are intentionally no separate `file` or `directory` subcommands.
 

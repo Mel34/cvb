@@ -3297,11 +3297,11 @@ fn proxy(
                 // was focused last answers it.
                 if focus.as_ref().is_none_or(|focus| focus.answers_hotkey()) {
                     let captured = capture_screen(&mut screen_terminal)?;
-                    retain_or_dispatch_capture(
-                        captured,
-                        focus.as_ref().is_none_or(|focus| focus.is_focused()),
-                        &mut clipboard_dispatch,
-                    )?;
+                    debug_log(
+                        "clipboard_screenshot_queued",
+                        &format!("bytes={}", captured.len()),
+                    );
+                    clipboard_dispatch.queue_screenshot(captured);
 
                     if let Some(sound) = sound {
                         sound.play("screen-capture");
