@@ -1,0 +1,6 @@
+# makepkg working files
+/src/
+/pkg/
+/cvb/
+/*.pkg.tar*
+/*.log
