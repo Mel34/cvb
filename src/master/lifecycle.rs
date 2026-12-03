@@ -14,6 +14,10 @@ impl super::ipc::ClipboardOperations for crate::wayland_clipboard::Supervisor {
     fn restore_displaced(&self, digest: [u8; 32]) -> Result<(), String> {
         crate::wayland_clipboard::Supervisor::restore_displaced(self, digest)
     }
+
+    fn supply_endpoint(&self, path: std::path::PathBuf) {
+        crate::wayland_clipboard::Supervisor::supply_endpoint(self, path)
+    }
 }
 
 pub(super) fn run() -> Result<(), String> {

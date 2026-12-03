@@ -388,9 +388,19 @@ struct Owner {
 }
 
 impl Owner {
-    fn connect(preference: Preference) -> Result<Self, String> {
-        let connection = Connection::connect_to_env()
-            .map_err(|error| format!("Wayland connection failed: {error}"))?;
+    fn connect(preference: Preference, endpoint: &Endpoint) -> Result<Self, String> {
+        let connection = match endpoint {
+            Endpoint::Environment => Connection::connect_to_env()
+                .map_err(|error| format!("Wayland connection failed: {error}"))?,
+            Endpoint::Socket(path) => {
+                let stream = std::os::unix::net::UnixStream::connect(path).map_err(|error| {
+                    format!("Wayland connection to {} failed: {error}", path.display())
+                })?;
+                Connection::from_socket(stream).map_err(|error| {
+                    format!("Wayland connection to {} failed: {error}", path.display())
+                })?
+            }
+        };
 
         let mut queue = connection.new_event_queue::<RegistryState>();
         let handle = queue.handle();
@@ -747,6 +757,10 @@ pub(super) struct Service {
 
 impl Service {
     pub(super) fn start(preference: Preference) -> Result<Self, String> {
+        Self::start_at(preference, Endpoint::Environment)
+    }
+
+    pub(super) fn start_at(preference: Preference, endpoint: Endpoint) -> Result<Self, String> {
         let wake = Arc::new(WakeFd::new()?);
         let (sender, receiver) = mpsc::sync_channel(REQUEST_CAPACITY);
         let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
@@ -755,7 +769,7 @@ impl Service {
         let thread = thread::Builder::new()
             .name("cvb-wayland-clipboard".into())
             .spawn(move || {
-                let owner = match Owner::connect(preference) {
+                let owner = match Owner::connect(preference, &endpoint) {
                     Ok(owner) => {
                         let _ = ready_sender.send(Ok(()));
                         owner
@@ -913,6 +927,76 @@ enum SupervisorRequest {
     ReadText(SyncSender<Result<Option<Vec<u8>>, String>>),
     WriteText(Vec<u8>, SyncSender<Result<(), String>>),
     Restore([u8; 32], SyncSender<Result<(), String>>),
+    /// A session supplied a Wayland endpoint: retry now instead of waiting
+    /// out the backoff delay.
+    Wake,
+}
+
+/// Where the clipboard owner connects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Endpoint {
+    /// `WAYLAND_DISPLAY` / `WAYLAND_SOCKET` inherited by cvb-service.
+    Environment,
+    /// A compositor socket supplied by a registered CVB session, taken from
+    /// that session's own environment.
+    Socket(std::path::PathBuf),
+}
+
+impl Endpoint {
+    fn describe(&self) -> String {
+        match self {
+            Self::Environment => "environment".into(),
+            Self::Socket(path) => format!("session:{}", path.display()),
+        }
+    }
+}
+
+/// Endpoints to try, in order. The service's own environment wins when it
+/// names a compositor. A systemd user service, however, usually starts before
+/// the compositor exports `WAYLAND_DISPLAY` to the user manager and never sees
+/// it afterwards, so the endpoint most recently supplied by a registered
+/// session is tried next (and alone when the environment names none).
+fn endpoint_candidates(
+    environment_names_compositor: bool,
+    supplied: Option<&std::path::Path>,
+) -> Vec<Endpoint> {
+    let mut candidates = Vec::new();
+    if environment_names_compositor {
+        candidates.push(Endpoint::Environment);
+    }
+    if let Some(path) = supplied {
+        candidates.push(Endpoint::Socket(path.to_path_buf()));
+    }
+    candidates
+}
+
+fn environment_names_compositor() -> bool {
+    ["WAYLAND_SOCKET", "WAYLAND_DISPLAY"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// Try each candidate endpoint in order and start an owner on the first one
+/// that accepts the connection.
+fn start_first<S, F>(candidates: &[Endpoint], mut start: F) -> Result<(S, Endpoint), String>
+where
+    F: FnMut(&Endpoint) -> Result<S, String>,
+{
+    if candidates.is_empty() {
+        return Err(
+            "no Wayland endpoint: cvb-service has no WAYLAND_DISPLAY and no CVB session \
+             has supplied one yet"
+                .into(),
+        );
+    }
+    let mut errors = Vec::new();
+    for candidate in candidates {
+        match start(candidate) {
+            Ok(service) => return Ok((service, candidate.clone())),
+            Err(error) => errors.push(format!("{}: {error}", candidate.describe())),
+        }
+    }
+    Err(errors.join("; "))
 }
 
 #[derive(Default)]
@@ -940,6 +1024,7 @@ pub(super) struct Supervisor {
     shutdown: Arc<AtomicBool>,
     sender: SyncSender<SupervisorRequest>,
     ready: Arc<Mutex<bool>>,
+    supplied: Arc<Mutex<Option<std::path::PathBuf>>>,
     thread: Option<JoinHandle<Result<(), String>>>,
 }
 
@@ -950,17 +1035,47 @@ impl Supervisor {
         let (sender, receiver) = mpsc::sync_channel(crate::clipboard_ipc::TRANSFER_QUEUE_CAPACITY);
         let ready = Arc::new(Mutex::new(false));
         let thread_ready = Arc::clone(&ready);
+        let supplied = Arc::new(Mutex::new(None));
+        let thread_supplied = Arc::clone(&supplied);
         let thread = thread::Builder::new()
             .name("cvb-wayland-supervisor".into())
-            .spawn(move || run_managed(thread_shutdown, receiver, thread_ready))
+            .spawn(move || run_managed(thread_shutdown, receiver, thread_ready, thread_supplied))
             .map_err(|error| format!("clipboard supervisor startup failed: {error}"))?;
 
         Ok(Self {
             shutdown,
             sender,
             ready,
+            supplied,
             thread: Some(thread),
         })
+    }
+
+    /// Remember the compositor socket a registered session runs under. It is
+    /// used the next time the owner (re)connects; an established connection
+    /// is never replaced. While the owner is unavailable, the supervisor is
+    /// woken to retry at once.
+    pub(super) fn supply_endpoint(&self, path: std::path::PathBuf) {
+        let changed = match self.supplied.lock() {
+            Ok(mut supplied) => {
+                if supplied.as_deref() == Some(path.as_path()) {
+                    false
+                } else {
+                    eprintln!(
+                        "CVB_SERVICE event=wayland_endpoint_supplied path={}",
+                        path.display()
+                    );
+                    *supplied = Some(path);
+                    true
+                }
+            }
+            Err(_) => false,
+        };
+        let ready = self.ready.lock().map(|ready| *ready).unwrap_or(true);
+        if changed && !ready {
+            // A full queue already guarantees the supervisor will wake.
+            let _ = self.sender.try_send(SupervisorRequest::Wake);
+        }
     }
 
     pub(super) fn read_text(&self) -> Result<Option<Vec<u8>>, String> {
@@ -1151,12 +1266,28 @@ fn run_managed(
     shutdown: Arc<AtomicBool>,
     requests: Receiver<SupervisorRequest>,
     ready: Arc<Mutex<bool>>,
+    supplied: Arc<Mutex<Option<std::path::PathBuf>>>,
 ) -> Result<(), String> {
     run_managed_with(
         shutdown,
         requests,
         ready,
-        || Service::start(Preference::Auto),
+        move || {
+            let supplied = supplied
+                .lock()
+                .map_err(|_| "clipboard endpoint lock poisoned".to_string())?
+                .clone();
+            let candidates =
+                endpoint_candidates(environment_names_compositor(), supplied.as_deref());
+            let (service, endpoint) = start_first(&candidates, |endpoint| {
+                Service::start_at(Preference::Auto, endpoint.clone())
+            })?;
+            eprintln!(
+                "CVB_SERVICE event=clipboard_endpoint endpoint={}",
+                endpoint.describe()
+            );
+            Ok(service)
+        },
         MIN_RETRY,
         MAX_RETRY,
         CHECK_INTERVAL,
@@ -1231,6 +1362,7 @@ where
                             };
                             let _ = reply.send(result);
                         }
+                        Ok(SupervisorRequest::Wake) => {}
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
                             if shutdown.load(Ordering::Acquire) {
@@ -1272,6 +1404,7 @@ where
                         SupervisorRequest::Restore(_, reply) => {
                             let _ = reply.send(Err("clipboard owner disconnected".into()));
                         }
+                        SupervisorRequest::Wake => {}
                     }
                 }
             }
@@ -1295,6 +1428,8 @@ where
                 Ok(SupervisorRequest::Restore(_, reply)) => {
                     let _ = reply.send(Err("clipboard owner is unavailable".into()));
                 }
+                // A newly supplied endpoint: stop waiting and retry now.
+                Ok(SupervisorRequest::Wake) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             }
@@ -1521,6 +1656,125 @@ mod tests {
 
         assert_eq!(attempts.load(Ordering::Acquire), 2);
         assert_eq!(shutdowns.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn service_environment_is_preferred_and_session_endpoint_is_the_fallback() {
+        let supplied = std::path::Path::new("/run/user/1000/wayland-1");
+
+        assert_eq!(
+            endpoint_candidates(true, Some(supplied)),
+            vec![
+                Endpoint::Environment,
+                Endpoint::Socket(supplied.to_path_buf())
+            ]
+        );
+        assert_eq!(
+            endpoint_candidates(false, Some(supplied)),
+            vec![Endpoint::Socket(supplied.to_path_buf())]
+        );
+        assert_eq!(endpoint_candidates(true, None), vec![Endpoint::Environment]);
+        assert!(endpoint_candidates(false, None).is_empty());
+    }
+
+    #[test]
+    fn missing_endpoint_is_reported_without_a_connection_attempt() {
+        let mut attempts = 0;
+        let error = start_first::<(), _>(&[], |_| {
+            attempts += 1;
+            Ok(())
+        })
+        .unwrap_err();
+
+        assert_eq!(attempts, 0);
+        assert!(error.contains("no CVB session has supplied one"), "{error}");
+    }
+
+    #[test]
+    fn failed_environment_falls_through_to_the_session_endpoint() {
+        let supplied = std::path::PathBuf::from("/run/user/1000/wayland-1");
+        let candidates = vec![Endpoint::Environment, Endpoint::Socket(supplied.clone())];
+
+        let (value, endpoint) = start_first(&candidates, |endpoint| match endpoint {
+            Endpoint::Environment => Err("Could not find wayland compositor".to_string()),
+            Endpoint::Socket(_) => Ok(7),
+        })
+        .unwrap();
+
+        assert_eq!(value, 7);
+        assert_eq!(endpoint, Endpoint::Socket(supplied));
+    }
+
+    #[test]
+    fn all_failed_endpoints_are_named_in_the_error() {
+        let candidates = vec![
+            Endpoint::Environment,
+            Endpoint::Socket("/run/user/1000/wayland-1".into()),
+        ];
+        let error = start_first::<(), _>(&candidates, |_| Err("refused".to_string())).unwrap_err();
+
+        assert!(error.contains("environment: refused"), "{error}");
+        assert!(
+            error.contains("session:/run/user/1000/wayland-1: refused"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn wake_request_cuts_the_retry_delay_short() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let start_shutdown = Arc::clone(&shutdown);
+        let start_attempts = Arc::clone(&attempts);
+        let service_shutdowns = Arc::clone(&shutdowns);
+
+        let (request_sender, request_receiver) = mpsc::sync_channel(1);
+        let ready = Arc::new(Mutex::new(false));
+        // The first attempt fails and would wait a full minute. The wake
+        // request queued below must end that wait at once.
+        request_sender.send(SupervisorRequest::Wake).unwrap();
+        let started = std::time::Instant::now();
+
+        run_managed_with(
+            Arc::clone(&shutdown),
+            request_receiver,
+            ready,
+            move || {
+                if start_attempts.fetch_add(1, Ordering::AcqRel) == 0 {
+                    Err("no Wayland endpoint".to_string())
+                } else {
+                    start_shutdown.store(true, Ordering::Release);
+                    Ok(FakeClipboard {
+                        finished: false,
+                        shutdowns: Arc::clone(&service_shutdowns),
+                    })
+                }
+            },
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Duration::from_millis(1),
+        )
+        .unwrap();
+
+        assert_eq!(attempts.load(Ordering::Acquire), 2);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(request_sender);
+    }
+
+    #[test]
+    fn supplying_an_endpoint_wakes_an_unavailable_supervisor_once() {
+        let supervisor = Supervisor::start().unwrap();
+        let path = std::path::PathBuf::from("/nonexistent/cvb-test-wayland-0");
+
+        supervisor.supply_endpoint(path.clone());
+        supervisor.supply_endpoint(path.clone());
+
+        assert_eq!(
+            supervisor.supplied.lock().unwrap().as_deref(),
+            Some(path.as_path())
+        );
+        supervisor.shutdown().unwrap();
     }
 
     #[test]

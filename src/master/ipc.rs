@@ -73,6 +73,66 @@ pub(super) trait ClipboardOperations: Send + Sync {
     fn restore_displaced(&self, _digest: [u8; 32]) -> Result<(), String> {
         Err("clipboard recovery unsupported".into())
     }
+    /// A registered session runs under this compositor socket.
+    fn supply_endpoint(&self, _path: PathBuf) {}
+}
+
+/// Largest `/proc/<pid>/environ` read when looking for a session's
+/// compositor. Environments are normally a few KiB.
+const MAX_ENVIRON_SIZE: u64 = 1024 * 1024;
+
+/// The compositor socket named by a process environment: `WAYLAND_DISPLAY`
+/// as an absolute path, or relative to that environment's `XDG_RUNTIME_DIR`.
+fn wayland_endpoint_from_environ(environ: &[u8]) -> Option<PathBuf> {
+    let mut display = None;
+    let mut runtime = None;
+    for entry in environ.split(|byte| *byte == 0) {
+        if let Some(value) = entry.strip_prefix(b"WAYLAND_DISPLAY=") {
+            display = Some(value);
+        } else if let Some(value) = entry.strip_prefix(b"XDG_RUNTIME_DIR=") {
+            runtime = Some(value);
+        }
+    }
+    let display = display.filter(|value| !value.is_empty())?;
+    let display = PathBuf::from(std::ffi::OsStr::from_bytes(display));
+    if display.is_absolute() {
+        return Some(display);
+    }
+    let runtime = PathBuf::from(std::ffi::OsStr::from_bytes(runtime?));
+    if !runtime.is_absolute() || display.components().count() != 1 {
+        return None;
+    }
+    Some(runtime.join(display))
+}
+
+/// Only a socket owned by the service's own user is ever used.
+fn is_own_socket(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    fs::metadata(path).is_ok_and(|metadata| {
+        metadata.file_type().is_socket() && metadata.uid() == unsafe { libc::geteuid() }
+    })
+}
+
+/// The compositor socket the registered peer runs under, read from its own
+/// environment. The pidfd check after the read rejects a PID that was reused
+/// by another process after the peer exited.
+fn session_wayland_endpoint(pid: i32, pidfd: std::os::fd::RawFd) -> Option<PathBuf> {
+    let mut environ = Vec::new();
+    File::open(format!("/proc/{pid}/environ"))
+        .ok()?
+        .take(MAX_ENVIRON_SIZE)
+        .read_to_end(&mut environ)
+        .ok()?;
+    let mut descriptor = libc::pollfd {
+        fd: pidfd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // A pidfd becomes readable once its process has exited.
+    if unsafe { libc::poll(&mut descriptor, 1, 0) } != 0 {
+        return None;
+    }
+    wayland_endpoint_from_environ(&environ).filter(|path| is_own_socket(path))
 }
 
 #[cfg(test)]
@@ -1377,6 +1437,10 @@ fn handle_client(
                         "session_registered",
                         &format!("session_id={id} peer_pid={pid}"),
                     );
+
+                    if let Some(endpoint) = session_wayland_endpoint(pid, peer_pidfd.as_raw_fd()) {
+                        clipboard.supply_endpoint(endpoint);
+                    }
                 }
                 UNREGISTER | PING => {
                     match registry.authenticate(connection_id, uid, pid, &frame.payload)? {
@@ -2176,6 +2240,115 @@ mod tests {
     }
 
     #[test]
+    fn wayland_endpoint_is_resolved_from_a_session_environment() {
+        assert_eq!(
+            wayland_endpoint_from_environ(
+                b"HOME=/home/anon\0XDG_RUNTIME_DIR=/run/user/1000\0WAYLAND_DISPLAY=wayland-1\0"
+            ),
+            Some(PathBuf::from("/run/user/1000/wayland-1"))
+        );
+        assert_eq!(
+            wayland_endpoint_from_environ(b"WAYLAND_DISPLAY=/tmp/custom-wayland\0"),
+            Some(PathBuf::from("/tmp/custom-wayland"))
+        );
+    }
+
+    #[test]
+    fn unusable_session_environments_supply_no_endpoint() {
+        // No compositor (a TTY or SSH session).
+        assert_eq!(
+            wayland_endpoint_from_environ(b"XDG_RUNTIME_DIR=/run/user/1000\0"),
+            None
+        );
+        assert_eq!(
+            wayland_endpoint_from_environ(b"WAYLAND_DISPLAY=\0XDG_RUNTIME_DIR=/run/user/1000\0"),
+            None
+        );
+        // A relative name needs an absolute runtime directory.
+        assert_eq!(
+            wayland_endpoint_from_environ(b"WAYLAND_DISPLAY=wayland-1\0"),
+            None
+        );
+        assert_eq!(
+            wayland_endpoint_from_environ(b"WAYLAND_DISPLAY=wayland-1\0XDG_RUNTIME_DIR=run\0"),
+            None
+        );
+        // A relative name may not climb out of the runtime directory.
+        assert_eq!(
+            wayland_endpoint_from_environ(
+                b"WAYLAND_DISPLAY=../other/wayland-0\0XDG_RUNTIME_DIR=/run/user/1000\0"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn only_sockets_owned_by_the_service_user_are_accepted() {
+        let root = std::env::temp_dir().join(format!(
+            "cvb-endpoint-socket-test-{}-{}",
+            std::process::id(),
+            NEXT_TEST_SOCKET.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir(&root).unwrap();
+        let socket = root.join("wayland-test");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let regular = root.join("not-a-socket");
+        fs::write(&regular, b"").unwrap();
+
+        assert!(is_own_socket(&socket));
+        assert!(!is_own_socket(&regular));
+        assert!(!is_own_socket(&root.join("missing")));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn registration_supplies_the_session_compositor_to_the_clipboard() {
+        // Simulate this test process as a session under a compositor socket.
+        // /proc/self/environ holds the process's initial environment, so the
+        // check runs in a child whose environment names the test socket.
+        if let Some(socket) = std::env::var_os("CVB_IPC_ENDPOINT_HELPER_SOCKET") {
+            let pid = std::process::id() as i32;
+            let stream = UnixStream::connect(&socket).unwrap();
+            let pidfd = peer_pidfd(&stream).unwrap();
+            let endpoint = session_wayland_endpoint(pid, pidfd.as_raw_fd());
+            let expected = std::env::var_os("CVB_IPC_ENDPOINT_HELPER_EXPECT").map(PathBuf::from);
+            unsafe { libc::_exit(if endpoint == expected { 0 } else { 1 }) }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "cvb-endpoint-session-test-{}-{}",
+            std::process::id(),
+            NEXT_TEST_SOCKET.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir(&root).unwrap();
+        let compositor = root.join("wayland-9");
+        let _compositor = UnixListener::bind(&compositor).unwrap();
+        // The helper connects to itself through this socket only to obtain a
+        // pidfd for its own process, the way the server does for a peer.
+        let pidfd_socket = root.join("pidfd.sock");
+        let pidfd_listener = UnixListener::bind(&pidfd_socket).unwrap();
+        let accept = thread::spawn(move || pidfd_listener.accept().map(|_| ()));
+
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "master::ipc::tests::registration_supplies_the_session_compositor_to_the_clipboard",
+                "--nocapture",
+            ])
+            .env("CVB_IPC_ENDPOINT_HELPER_SOCKET", &pidfd_socket)
+            .env("CVB_IPC_ENDPOINT_HELPER_EXPECT", &compositor)
+            .env("XDG_RUNTIME_DIR", &root)
+            .env("WAYLAND_DISPLAY", "wayland-9")
+            .status()
+            .unwrap();
+        accept.join().unwrap().unwrap();
+
+        assert!(status.success());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn socket_cleanup_preserves_replacement_socket() {
         let root = std::env::temp_dir().join(format!(
             "cvb-ipc-socket-replacement-test-{}-{}",
@@ -2190,12 +2363,15 @@ mod tests {
 
         let original = UnixListener::bind(&socket_path).unwrap();
         let original_identity = socket_identity_at(&directory, SOCKET_NAME).unwrap();
-        drop(original);
 
         fs::remove_file(root.join(SOCKET_NAME)).unwrap();
 
+        // Keep the unlinked original bound until the replacement exists, so
+        // its inode cannot be recycled for the replacement (ext4 reuses freed
+        // inode numbers immediately; tmpfs usually does not).
         let replacement = UnixListener::bind(&socket_path).unwrap();
         let replacement_identity = socket_identity_at(&directory, SOCKET_NAME).unwrap();
+        drop(original);
         assert_ne!(original_identity, replacement_identity);
 
         remove_socket_if_identity_at(&directory, SOCKET_NAME, original_identity).unwrap();

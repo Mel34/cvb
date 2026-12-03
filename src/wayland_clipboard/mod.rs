@@ -24,6 +24,10 @@ impl Supervisor {
         self.0.restore_displaced(digest)
     }
 
+    pub fn supply_endpoint(&self, path: std::path::PathBuf) {
+        self.0.supply_endpoint(path)
+    }
+
     pub fn shutdown(self) -> Result<(), String> {
         self.0.shutdown()
     }
