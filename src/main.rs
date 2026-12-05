@@ -155,7 +155,43 @@ A capture session ends with:
 }
 
 /// `cvb man`: copies the editable LLM operating manual to the clipboard.
+/// Inside a CVB session, publication is delegated to the proxy so the command's
+/// own empty shell capture cannot race with and overwrite the manual.
 fn run_man() -> ! {
+    if std::env::var("CVB_CONTROL_FD").as_deref() == Ok("3")
+        && unsafe { libc::fcntl(3, libc::F_GETFD) } != -1
+    {
+        let fd = unsafe { OwnedFd::from_raw_fd(3) };
+        let mut control = control::ControlChannel::new(fd);
+        let id = std::process::id() as u64;
+
+        if let Err(error) = control.send(&control::ControlMessage::ManualRequest { id }) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+
+        loop {
+            match control.receive_one() {
+                Ok(control::ControlMessage::TargetResponse {
+                    id: response_id,
+                    status,
+                    message,
+                }) if response_id == id => {
+                    if !message.is_empty() {
+                        eprintln!("{message}");
+                    }
+                    std::process::exit(status);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+
+    // Outside a running session there is no proxy to coordinate publication.
     let text = match context::get_context_initialization() {
         Ok(text) => text,
         Err(error) => {

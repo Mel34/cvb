@@ -9,6 +9,7 @@ const EXIT: u8 = 0x03;
 const TARGET_REQUEST: u8 = 0x04;
 const TARGET_RESPONSE: u8 = 0x05;
 const REPASTE_REQUEST: u8 = 0x06;
+const MANUAL_REQUEST: u8 = 0x07;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ControlMessage {
@@ -26,6 +27,10 @@ pub enum ControlMessage {
     /// Asks the session to copy its last clipboard content again. Answered
     /// with a `TargetResponse` carrying the same id.
     RepasteRequest {
+        id: u64,
+    },
+    /// Asks the session to publish its current LLM operating manual.
+    ManualRequest {
         id: u64,
     },
 }
@@ -187,6 +192,11 @@ fn encode(message: &ControlMessage) -> Result<Vec<u8>, String> {
             payload.extend_from_slice(&id.to_be_bytes());
         }
 
+        ControlMessage::ManualRequest { id } => {
+            payload.push(MANUAL_REQUEST);
+            payload.extend_from_slice(&id.to_be_bytes());
+        }
+
         ControlMessage::TargetResponse {
             id,
             status,
@@ -337,6 +347,20 @@ fn decode(payload: &[u8]) -> Result<ControlMessage, String> {
             Ok(ControlMessage::RepasteRequest { id })
         }
 
+        MANUAL_REQUEST => {
+            if payload.len() != 9 {
+                return Err("CVB: malformed MANUAL_REQUEST message".to_string());
+            }
+
+            let id = u64::from_be_bytes(
+                payload[1..9]
+                    .try_into()
+                    .map_err(|_| "CVB: malformed MANUAL_REQUEST message".to_string())?,
+            );
+
+            Ok(ControlMessage::ManualRequest { id })
+        }
+
         TARGET_RESPONSE => {
             if payload.len() < 17 {
                 return Err("CVB: malformed TARGET_RESPONSE message".to_string());
@@ -418,6 +442,18 @@ mod tests {
         let payload = encode(&message).unwrap();
 
         assert_eq!(decode(&payload).unwrap(), message);
+    }
+
+    #[test]
+    fn encodes_and_decodes_manual_request() {
+        let message = ControlMessage::ManualRequest { id: 19 };
+        let payload = encode(&message).unwrap();
+        assert_eq!(decode(&payload).unwrap(), message);
+    }
+
+    #[test]
+    fn rejects_malformed_manual_request() {
+        assert!(decode(&[MANUAL_REQUEST, 0, 0]).is_err());
     }
 
     #[test]

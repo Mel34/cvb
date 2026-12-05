@@ -2777,6 +2777,11 @@ fn proxy(
     // before replacing the command's own capture with the last copy.
     let mut repaste_command_pending = false;
     let mut repaste_request_confirmed = false;
+    // cvb man is coordinated with the proxy for the same reason as repaste:
+    // its own empty shell capture must not overwrite the requested clipboard.
+    let mut man_command_pending = false;
+    let mut man_request_confirmed = false;
+    let mut man_request_buffer: Option<crate::clipboard::ClipboardBuffer> = None;
     let mut command_block: Option<CommandBlockCapture> = None;
     // The shell is reading input: READY (prompt hooks done) or CONT
     // (continuation prompt) arrived since the last START, END or line CVB
@@ -3270,6 +3275,8 @@ fn proxy(
                         control,
                         &mut transcript,
                         &mut repaste_request_confirmed,
+                        &mut man_request_confirmed,
+                        &mut man_request_buffer,
                     )?;
                 }
 
@@ -3675,8 +3682,10 @@ fn proxy(
                                 // The shell emits COMMAND from its DEBUG trap before
                                 // executing the command, so identify repaste here rather
                                 // than racing its control-socket request against END.
-                                if command.trim() == "cvb repaste" {
-                                    repaste_command_pending = true;
+                                match command.trim() {
+                                    "cvb repaste" => repaste_command_pending = true,
+                                    "cvb man" => man_command_pending = true,
+                                    _ => {}
                                 }
                                 commands.push(command);
                             }
@@ -3711,13 +3720,21 @@ fn proxy(
                                 &mut repaste_command_pending,
                                 &mut repaste_request_confirmed,
                             );
+                            let manual = take_repaste_request(
+                                &mut man_command_pending,
+                                &mut man_request_confirmed,
+                            );
 
                             if !capturing_before {
                                 // Repaste commonly produces no shell output, so its
                                 // marker-end event reaches this branch. Handle it before
                                 // the ordinary no-capture command-block accounting.
-                                if repaste {
-                                    let repaste_buffer = crate::clipboard::last_copy();
+                                if repaste || manual {
+                                    let requested_buffer = if repaste {
+                                        crate::clipboard::last_copy()
+                                    } else {
+                                        man_request_buffer.take()
+                                    };
                                     let block_finished = if let Some(block) = command_block.as_mut()
                                     {
                                         block.line_completes_ignored();
@@ -3751,10 +3768,14 @@ fn proxy(
                                         command_block = None;
                                     }
 
-                                    if let Some(last) = repaste_buffer {
-                                        debug_log("repaste", &format!("bytes={}", last.len()));
+                                    if let Some(buffer) = requested_buffer {
+                                        let bytes = buffer.len();
+                                        debug_log(
+                                            if repaste { "repaste" } else { "manual_publish" },
+                                            &format!("bytes={bytes}"),
+                                        );
                                         retain_or_dispatch_capture(
-                                            last,
+                                            buffer,
                                             focus.as_ref().is_none_or(|focus| focus.is_focused()),
                                             &mut clipboard_dispatch,
                                         )?;
@@ -3803,9 +3824,13 @@ fn proxy(
                             // line without adding its empty output to the command report.
                             // When it is the final line, publish any earlier block report
                             // first and the restored clipboard last.
-                            if repaste {
+                            if repaste || manual {
                                 // Snapshot before a completed block report can update LAST_COPY.
-                                let repaste_buffer = crate::clipboard::last_copy();
+                                let requested_buffer = if repaste {
+                                    crate::clipboard::last_copy()
+                                } else {
+                                    man_request_buffer.take()
+                                };
                                 let block_finished = if let Some(block) = command_block.as_mut() {
                                     block.line_completes_ignored();
                                     block.done()
@@ -3834,10 +3859,14 @@ fn proxy(
                                     command_block = None;
                                 }
 
-                                if let Some(last) = repaste_buffer {
-                                    debug_log("repaste", &format!("bytes={}", last.len()));
+                                if let Some(buffer) = requested_buffer {
+                                    let bytes = buffer.len();
+                                    debug_log(
+                                        if repaste { "repaste" } else { "manual_publish" },
+                                        &format!("bytes={bytes}"),
+                                    );
                                     retain_or_dispatch_capture(
-                                        last,
+                                        buffer,
                                         focus.as_ref().is_none_or(|focus| focus.is_focused()),
                                         &mut clipboard_dispatch,
                                     )?;
@@ -4014,6 +4043,8 @@ fn handle_control_message(
     control: &ControlChannel,
     transcript: &mut Transcript,
     repaste_request_confirmed: &mut bool,
+    man_request_confirmed: &mut bool,
+    man_request_buffer: &mut Option<crate::clipboard::ClipboardBuffer>,
 ) -> Result<(), String> {
     match message {
         ControlMessage::Exit => {}
@@ -4031,6 +4062,26 @@ fn handle_control_message(
 
             debug_log("repaste_request", &format!("id={id} status={status}"));
 
+            control.send(&ControlMessage::TargetResponse {
+                id,
+                status,
+                message,
+            })?;
+        }
+
+        ControlMessage::ManualRequest { id } => {
+            let (status, message) = match crate::context::get_context_initialization() {
+                Ok(text) => {
+                    *man_request_buffer = Some(crate::clipboard::ClipboardBuffer::new(
+                        text.into_bytes(),
+                    ));
+                    *man_request_confirmed = true;
+                    (0, String::new())
+                }
+                Err(error) => (1, error),
+            };
+
+            debug_log("manual_request", &format!("id={id} status={status}"));
             control.send(&ControlMessage::TargetResponse {
                 id,
                 status,
