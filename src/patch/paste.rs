@@ -631,8 +631,12 @@ fn classify(body: Vec<u8>) -> PasteEvent {
     let end_of_text = last.0 + trim_cr(&body[last.0..last.1]).len();
     match std::str::from_utf8(&body[start..end_of_text]) {
         Ok(text) => {
-            let mut patch = String::with_capacity(text.len() + 1);
-            patch.push_str(text);
+            // Terminals may translate pasted LF bytes to CR before the PTY
+            // receives them. Normalize all supported line endings before the
+            // patch parser sees the text.
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            let mut patch = String::with_capacity(normalized.len() + 1);
+            patch.push_str(&normalized);
             patch.push('\n');
             PasteEvent::Patch(patch)
         }
@@ -640,16 +644,26 @@ fn classify(body: Vec<u8>) -> PasteEvent {
     }
 }
 
-/// `(start, end)` of each line, end excluding the line feed.
+/// `(start, end)` of each line, excluding its LF, CRLF, or lone CR terminator.
 fn line_spans(body: &[u8]) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut start = 0;
-    for (i, byte) in body.iter().enumerate() {
-        if *byte == b'\n' {
-            spans.push((start, i));
-            start = i + 1;
+    let mut i = 0;
+
+    while i < body.len() {
+        match body[i] {
+            b'\n' | b'\r' => {
+                spans.push((start, i));
+                if body[i] == b'\r' && body.get(i + 1) == Some(&b'\n') {
+                    i += 1;
+                }
+                start = i + 1;
+            }
+            _ => {}
         }
+        i += 1;
     }
+
     if start < body.len() {
         spans.push((start, body.len()));
     }
@@ -765,6 +779,19 @@ mod tests {
     }
 
     #[test]
+    fn recognizes_and_normalizes_lf_crlf_and_cr_pastes() {
+        for ending in ["\\n", "\\r\\n", "\\r"] {
+            let body = PATCH.replace('\\n', ending);
+            let input = wrapped(&body);
+            for sizes in [&[usize::MAX][..], &[1][..], &[2, 5, 1][..]] {
+                let (events, recognizer) = run(&input, sizes, true);
+                assert_eq!(events, expected_patch(), "line ending {ending:?}, chunks {sizes:?}");
+                assert_eq!(recognizer.pending(), Pending::Nothing);
+            }
+        }
+    }
+
+    #[test]
     fn recognizes_a_patch_for_irregular_chunkings() {
         let input = wrapped(PATCH);
         for sizes in [[1, 7, 2], [5, 1, 1], [3, 3, 11], [2, 9, 1]] {
@@ -780,9 +807,9 @@ mod tests {
         let [PasteEvent::Patch(text)] = events.as_slice() else {
             panic!("expected one patch, got {events:?}");
         };
-        // Structure lines lose their CR at the ends; body lines are untouched.
-        assert!(text.starts_with("*** Begin Patch\r\n*** Update File: a.txt\r\n"));
-        assert!(text.ends_with("\r\n*** End Patch\n"));
+        // CRLF is normalized to LF before the patch parser receives it.
+        assert!(text.starts_with("*** Begin Patch\\n*** Update File: a.txt\\n"));
+        assert!(text.ends_with("\\n*** End Patch\\n"));
     }
 
     #[test]
