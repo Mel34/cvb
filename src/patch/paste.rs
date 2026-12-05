@@ -144,14 +144,14 @@ enum FenceSniff {
 /// Does `rest` (starting with a fence) hold a fence line and then a patch?
 /// The fence line is three backticks and an optional language word, nothing else.
 fn sniff_fence(rest: &[u8], ended: bool) -> FenceSniff {
-    let Some(newline) = rest.iter().position(|b| *b == b'\n') else {
+    let Some(newline) = rest.iter().position(|b| matches!(*b, b'\n' | b'\r')) else {
         return if ended {
             FenceSniff::No
         } else {
             FenceSniff::More
         };
     };
-    let line = trim_cr(&rest[..newline]);
+    let line = &rest[..newline];
     let mut word = &line[FENCE.len()..];
     while let Some((last, before)) = word.split_last() {
         if matches!(*last, b' ' | b'\t') {
@@ -166,13 +166,19 @@ fn sniff_fence(rest: &[u8], ended: bool) -> FenceSniff {
     if !plain || word.len() > 20 {
         return FenceSniff::No;
     }
-    let after = &rest[newline + 1..];
+    // A CR is a complete separator on its own; if it is followed by LF,
+    // the LF is consumed as part of the same CRLF separator.
+    let mut after_start = newline + 1;
+    if rest[newline] == b'\r' && rest.get(after_start) == Some(&b'\n') {
+        after_start += 1;
+    }
+    let after = &rest[after_start..];
     let blank = after
         .iter()
         .take_while(|b| matches!(**b, b' ' | b'\t' | b'\r' | b'\n'))
         .count();
     let inner = &after[blank..];
-    let offset = newline + 1;
+    let offset = after_start;
     if inner.starts_with(BEGIN) {
         return FenceSniff::Patch(offset);
     }
@@ -192,10 +198,11 @@ fn strip_fence(mut body: Vec<u8>, skip: usize) -> Vec<u8> {
         .iter()
         .rposition(|b| !matches!(*b, b' ' | b'\t' | b'\r' | b'\n'))
         .map_or(0, |at| at + 1);
-    let last_line_start = body[..kept]
-        .iter()
-        .rposition(|b| *b == b'\n')
-        .map_or(0, |at| at + 1);
+    let last_line_start = line_spans(&body)
+        .into_iter()
+        .rev()
+        .find(|(start, end)| *start <= kept && kept <= *end)
+        .map_or(0, |(start, _)| start);
     if &body[last_line_start..kept] == FENCE && last_line_start > 0 {
         body.truncate(last_line_start);
     }
@@ -810,6 +817,19 @@ mod tests {
         // CRLF is normalized to LF before the patch parser receives it.
         assert!(text.starts_with("*** Begin Patch\n*** Update File: a.txt\n"));
         assert!(text.ends_with("\n*** End Patch\n"));
+    }
+
+    #[test]
+    fn recognizes_markdown_fenced_patches_with_lf_crlf_and_cr() {
+        for ending in ["\n", "\r\n", "\r"] {
+            let body = format!("```diff{ending}{PATCH}{ending}```{ending}");
+            let input = wrapped(&body);
+            for sizes in [&[usize::MAX][..], &[1][..], &[2, 5, 1][..]] {
+                let (events, recognizer) = run(&input, sizes, true);
+                assert_eq!(events, expected_patch(), "line ending {ending:?}, chunks {sizes:?}");
+                assert_eq!(recognizer.pending(), Pending::Nothing);
+            }
+        }
     }
 
     #[test]
