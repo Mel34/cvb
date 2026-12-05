@@ -1,7 +1,7 @@
 # Maintainer: Petar Margetić
 
 pkgname=cvb
-pkgver=0.9.0
+pkgver=0.9.1
 pkgrel=1
 pkgdesc='Capture, View, Bridge — terminal-to-LLM exchange utility'
 arch=('x86_64')
