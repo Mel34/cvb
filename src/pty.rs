@@ -1217,6 +1217,25 @@ mod marker_scanner_tests {
     use super::{MarkerEvent, MarkerScanner};
 
     #[test]
+    fn osc133_shell_integration_passes_through_without_becoming_cvb_events() {
+        let mut scanner = MarkerScanner::new();
+        let markers = b"\x1b]133;A\x07\x1b]133;B\x07\x1b]133;C\x07\x1b]133;D;0\x07";
+
+        let mut events = scanner.process(markers);
+        events.extend(scanner.process(b"012345678901234567890123456789"));
+
+        let forwarded: Vec<u8> = events
+            .into_iter()
+            .flat_map(|event| match event {
+                MarkerEvent::Data(data) => data,
+                other => panic!("OSC 133 must not become a CVB event: {other:?}"),
+            })
+            .collect();
+
+        assert!(forwarded.starts_with(markers));
+    }
+
+    #[test]
     fn ctrl_c_probe_answers_are_recognized() {
         let mut scanner = MarkerScanner::new();
         assert_eq!(
