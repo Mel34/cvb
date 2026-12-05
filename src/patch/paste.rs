@@ -780,8 +780,8 @@ mod tests {
 
     #[test]
     fn recognizes_and_normalizes_lf_crlf_and_cr_pastes() {
-        for ending in ["\\n", "\\r\\n", "\\r"] {
-            let body = PATCH.replace('\\n', ending);
+        for ending in ["\n", "\r\n", "\r"] {
+            let body = PATCH.replace('\n', ending);
             let input = wrapped(&body);
             for sizes in [&[usize::MAX][..], &[1][..], &[2, 5, 1][..]] {
                 let (events, recognizer) = run(&input, sizes, true);
@@ -808,8 +808,8 @@ mod tests {
             panic!("expected one patch, got {events:?}");
         };
         // CRLF is normalized to LF before the patch parser receives it.
-        assert!(text.starts_with("*** Begin Patch\\n*** Update File: a.txt\\n"));
-        assert!(text.ends_with("\\n*** End Patch\\n"));
+        assert!(text.starts_with("*** Begin Patch\n*** Update File: a.txt\n"));
+        assert!(text.ends_with("\n*** End Patch\n"));
     }
 
     #[test]
