@@ -200,25 +200,6 @@ pub(crate) fn process_with_service(buffer: &ClipboardBuffer) -> Result<(), Strin
     )
 }
 
-/// Synchronous native-service publisher for startup context initialization.
-/// The caller retains the registered session for the subsequent PTY proxy,
-/// avoiding a second service registration for the same CVB terminal. Its
-/// oversized startup pager remains synchronous pending poll-loop integration.
-pub(crate) fn process_with_service_outcome(
-    buffer: &ClipboardBuffer,
-    client: SessionClient,
-) -> Result<(ChunkSequenceOutcome, SessionClient), String> {
-    remember(buffer);
-    let client = std::cell::RefCell::new(client);
-    let outcome = process_with_outcome_using(
-        buffer,
-        configured_copy_limit(),
-        |part| copy_to_clipboard_with_service(&client, part),
-        |chunks| copy_chunk_sequence_with_service(chunks, &client),
-    )?;
-    Ok((outcome, client.into_inner()))
-}
-
 fn copy_chunk_sequence_with_service(
     chunks: &[String],
     client: &std::cell::RefCell<SessionClient>,
@@ -240,6 +221,7 @@ fn copy_chunk_sequence_with_service(
     )
 }
 
+#[cfg(test)]
 fn process_with_outcome_using<C, S>(
     buffer: &ClipboardBuffer,
     limit: usize,
@@ -391,20 +373,17 @@ fn decode_csi(next: &mut impl FnMut() -> Option<u8>) -> ChunkKey {
 }
 
 fn progress_bar(index: usize, total: usize) -> String {
-    let cells = total.clamp(1, PROGRESS_BAR_MAX_CELLS);
-    let current = if total <= PROGRESS_BAR_MAX_CELLS {
-        index
-    } else {
-        index * cells / total
-    };
+    let total = total.max(1);
+    let cells = total.min(PROGRESS_BAR_MAX_CELLS);
+    // Include the current page in the completed portion. Ceiling division
+    // keeps early pages visible when a long sequence is compressed to 30 cells.
+    let page = index.min(total - 1) + 1;
+    let filled = (page * cells).div_ceil(total);
 
-    (0..cells)
-        .map(|cell| match cell.cmp(&current) {
-            std::cmp::Ordering::Less => '=',
-            std::cmp::Ordering::Equal => 'O',
-            std::cmp::Ordering::Greater => '-',
-        })
-        .collect()
+    let mut bar = String::with_capacity(cells * '▰'.len_utf8());
+    bar.extend(std::iter::repeat_n('▰', filled.min(cells)));
+    bar.extend(std::iter::repeat_n('▱', cells - filled.min(cells)));
+    bar
 }
 
 pub(crate) fn chunk_status_line(index: usize, total: usize) -> String {
@@ -412,9 +391,11 @@ pub(crate) fn chunk_status_line(index: usize, total: usize) -> String {
     let number = index + 1;
 
     if number == total {
-        format!("[{bar}]({number}/{total}) \u{2190} back, Space/q done")
+        format!("{bar}  {number}/{total}  ·  \u{2190} back  ·  Space/q done")
     } else {
-        format!("[{bar}]({number}/{total}) \u{2190}/\u{2192} Space next, q cancel")
+        format!(
+            "{bar}  {number}/{total}  ·  \u{2190}/\u{2192} navigate  ·  Space next  ·  q cancel"
+        )
     }
 }
 
@@ -1499,31 +1480,44 @@ mod tests {
     }
 
     #[test]
-    fn progress_bar_marks_done_current_and_pending_parts() {
-        assert_eq!(super::progress_bar(0, 8), "O-------");
-        assert_eq!(super::progress_bar(2, 8), "==O-----");
-        assert_eq!(super::progress_bar(7, 8), "=======O");
+    fn progress_bar_marks_completed_and_remaining_pages() {
+        assert_eq!(super::progress_bar(0, 4), "▰▱▱▱");
+        assert_eq!(super::progress_bar(2, 4), "▰▰▰▱");
+        assert_eq!(super::progress_bar(3, 4), "▰▰▰▰");
     }
 
     #[test]
-    fn progress_bar_scales_to_a_bounded_width() {
-        let bar = super::progress_bar(50, 100);
-        assert_eq!(bar.chars().count(), super::PROGRESS_BAR_MAX_CELLS);
-        assert_eq!(bar.chars().filter(|c| *c == 'O').count(), 1);
-        assert!(bar.starts_with('='));
-        assert!(bar.ends_with('-'));
-        assert!(super::progress_bar(99, 100).ends_with('O'));
+    fn progress_bar_scales_to_a_bounded_width_and_shows_early_progress() {
+        let first = super::progress_bar(0, 100);
+        let middle = super::progress_bar(50, 100);
+        let last = super::progress_bar(99, 100);
+
+        assert_eq!(first.chars().count(), super::PROGRESS_BAR_MAX_CELLS);
+        assert_eq!(first.chars().filter(|c| *c == '▰').count(), 1);
+        assert_eq!(middle.chars().filter(|c| *c == '▰').count(), 16);
+        assert_eq!(last.chars().filter(|c| *c == '▰').count(), 30);
+        assert!(first.contains('▱'));
+        assert!(!last.contains('▱'));
     }
 
     #[test]
-    fn status_line_shows_position_and_hints() {
-        let middle = super::chunk_status_line(2, 8);
-        assert!(middle.starts_with("[==O-----](3/8)"));
+    fn progress_bar_handles_single_and_empty_totals() {
+        assert_eq!(super::progress_bar(0, 1), "▰");
+        assert_eq!(super::progress_bar(0, 0), "▰");
+    }
+
+    #[test]
+    fn status_line_shows_position_and_navigation_hints() {
+        let middle = super::chunk_status_line(2, 4);
+        assert!(middle.starts_with("▰▰▰▱  3/4"));
+        assert!(middle.contains("navigate"));
         assert!(middle.contains("Space next"));
+        assert!(middle.contains("q cancel"));
 
-        let last = super::chunk_status_line(7, 8);
-        assert!(last.starts_with("[=======O](8/8)"));
+        let last = super::chunk_status_line(3, 4);
+        assert!(last.starts_with("▰▰▰▰  4/4"));
         assert!(last.contains("back"));
+        assert!(last.contains("Space/q done"));
     }
 
     #[test]
@@ -1799,7 +1793,7 @@ mod tests {
         assert!(pager.is_publishing());
 
         let status = pager.mark_published();
-        assert!(status.contains("(1/"));
+        assert!(status.contains("1/"));
         assert!(matches!(
             pager.feed_input(b" ", std::time::Instant::now()),
             super::ChunkPagerAction::Publish(_)

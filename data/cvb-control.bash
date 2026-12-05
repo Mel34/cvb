@@ -6,10 +6,17 @@ CVB_READY_MARKER=$'\e]777;CVB;READY\a'
 CVB_CTRL_C_EMPTY_MARKER=$'\e]777;CVB;CTRLC;EMPTY\a'
 CVB_CTRL_C_LINE_MARKER=$'\e]777;CVB;CTRLC;LINE\a'
 
+# Standard terminal shell-integration markers. These are deliberately
+# separate from CVB's private OSC 777 control protocol.
+CVB_OSC133_PROMPT_START=$'\e]133;A\a'
+CVB_OSC133_PROMPT_END=$'\e]133;B\a'
+CVB_OSC133_COMMAND_START=$'\e]133;C\a'
+
 # Top-level simple commands run since the last prompt, recorded by the DEBUG
 # trap. Used to decide whether an empty capture may be skipped (see
 # cvb_control_skip_listed).
 CVB_TRACED_COMMANDS=()
+CVB_COMMAND_STARTED=0
 
 CVB_SAVED_PROMPT_COMMAND=()
 CVB_SAVED_PROMPT_IS_ARRAY=0
@@ -89,6 +96,14 @@ cvb_control_debug() {
     # unless `functrace` is on and the command runs inside another function.
     # The prompt hook itself is not part of the user's command line.
     if ((${#FUNCNAME[@]} == 1)) && [[ $command != cvb_control_prompt && $command != cvb_control_ctrl_c_probe ]]; then
+        # PS0 is not reliably emitted for commands delivered through CVB's
+        # PTY proxy. The first top-level DEBUG trap runs immediately before
+        # execution, so it is the authoritative command-start boundary.
+        if (( ! CVB_COMMAND_STARTED )); then
+            CVB_COMMAND_STARTED=1
+            printf '%s%s' "$CVB_START_MARKER" "$CVB_OSC133_COMMAND_START"
+        fi
+
         CVB_TRACED_COMMANDS+=("$command")
         cvb_control_emit_command "$command"
     fi
@@ -156,16 +171,26 @@ cvb_control_restore_status() {
 cvb_control_prompt() {
     local status=$?
     local command
+    local command_ran=0
 
     history -a
+
+    ((${#CVB_TRACED_COMMANDS[@]})) && command_ran=1
 
     if cvb_control_skip_listed; then
         printf '%s' "$CVB_SKIP_MARKER"
     fi
 
     CVB_TRACED_COMMANDS=()
+    CVB_COMMAND_STARTED=0
 
     printf '%s%03d\a' "$CVB_END_MARKER_PREFIX" "$status"
+
+    # Report the completed command to terminal emulators implementing
+    # the standard OSC 133 shell-integration protocol.
+    if ((command_ran)); then
+        printf '\e]133;D;%d\a' "$status"
+    fi
 
     if ((CVB_SAVED_PROMPT_IS_ARRAY)); then
         for command in "${CVB_SAVED_PROMPT_COMMAND[@]}"; do
@@ -178,6 +203,10 @@ cvb_control_prompt() {
     fi
 
     cvb_control_save_directory
+
+    # The prompt hooks have finished. The prompt itself follows, ending
+    # with OSC 133;B below.
+    printf '%s' "$CVB_OSC133_PROMPT_START"
 
     # END above means the command finished; READY means the shell is about to
     # read input. The user's prompt hooks run in between and may start
@@ -196,11 +225,10 @@ if declare -p PROMPT_COMMAND &>/dev/null; then
     fi
 fi
 
-PS0=$CVB_START_MARKER
 PROMPT_COMMAND=cvb_control_prompt
 
 CVB_SAVED_PS1=$PS1
-PS1='\[\e[31m\]●\[\e[0m\] '"$CVB_SAVED_PS1"
+PS1='\[\e[31m\]●\[\e[0m\] '"$CVB_SAVED_PS1"'\[\e]133;B\a\]'
 
 # Every line the shell reads from a pasted command block ends either in a
 # completed prompt (PROMPT_COMMAND prints the END marker) or in a continuation

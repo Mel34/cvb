@@ -51,8 +51,6 @@ fn main() {
                         None
                     }
                 };
-                let service_client = context::initialize(service_client);
-
                 let result = pty::run(&rcfile, service_client);
                 let _ = std::fs::remove_file(&rcfile);
 
@@ -77,6 +75,7 @@ Usage:
     cvb pull file:PATH lines:N|START-END... <search-term>...
     cvb pull callers:NAME [file:PATH]...
     cvb context
+    cvb man
     cvb repaste
     cvb --help
     cvb --version
@@ -89,6 +88,7 @@ Modes:
     cvb pull callers:NAME     Find syntactic call-site candidates (not proof)
     cvb pull list: TERM       List matching units without their bodies
     cvb context               Print the LLM operating manual
+    cvb man                   Copy the LLM operating manual to the clipboard
     cvb repaste               Copy the session's last clipboard content again
 
 Options:
@@ -109,6 +109,7 @@ A capture session ends with:
                 std::process::exit(2);
             }
         },
+        cli::Command::Man => run_man(),
         cli::Command::Repaste => run_repaste(),
         cli::Command::Pull(args) => {
             if args.is_empty() {
@@ -149,6 +150,62 @@ A capture session ends with:
                     std::process::exit(1);
                 }
             }
+        }
+    }
+}
+
+/// `cvb man`: copies the editable LLM operating manual to the clipboard.
+/// Inside a CVB session, publication is delegated to the proxy so the command's
+/// own empty shell capture cannot race with and overwrite the manual.
+fn run_man() -> ! {
+    if std::env::var("CVB_CONTROL_FD").as_deref() == Ok("3")
+        && unsafe { libc::fcntl(3, libc::F_GETFD) } != -1
+    {
+        let fd = unsafe { OwnedFd::from_raw_fd(3) };
+        let mut control = control::ControlChannel::new(fd);
+        let id = std::process::id() as u64;
+
+        if let Err(error) = control.send(&control::ControlMessage::ManualRequest { id }) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+
+        loop {
+            match control.receive_one() {
+                Ok(control::ControlMessage::TargetResponse {
+                    id: response_id,
+                    status,
+                    message,
+                }) if response_id == id => {
+                    if !message.is_empty() {
+                        eprintln!("{message}");
+                    }
+                    std::process::exit(status);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+
+    // Outside a running session there is no proxy to coordinate publication.
+    let text = match context::get_context_initialization() {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    };
+
+    let buffer = clipboard::ClipboardBuffer::new(text.into_bytes());
+    match clipboard::process_with_service(&buffer) {
+        Ok(()) => std::process::exit(0),
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
         }
     }
 }

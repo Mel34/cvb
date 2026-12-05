@@ -1,100 +1,14 @@
-//! Startup context initialization.
+//! Runtime loading of CVB's editable LLM operating manual.
 //!
-//! When a CVB session starts, the LLM operating manual is placed on the
-//! clipboard so the user can paste it into the LLM to begin. Rust owns this
-//! step: it reads the manual and hands it to the clipboard directly, so no
-//! shell command runs and no shell-history entry is created.
-//!
-//! The manual is an external, editable file read at runtime. It is deliberately
-//! not embedded in the binary.
+//! The manual is deliberately kept outside the binary so updates to the
+//! installed integration can be used without rebuilding CVB.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::client::ipc::SessionClient;
-use crate::clipboard::{self, ClipboardBuffer};
-
 pub(crate) const CONTEXT_MAX_CHARS: usize = 20_000;
 const MANUAL_FILE: &str = "manual.md";
-
-const READY_MESSAGE: &str =
-    "CVB: initialization context is ready on the clipboard. Paste it into your LLM to begin.";
-
-const NOT_PREPARED_MESSAGE: &str = "CVB: warning: initialization context was not prepared";
-
-#[derive(Debug, PartialEq, Eq)]
-enum Outcome {
-    /// The whole manual is on the clipboard.
-    Ready,
-    /// The manual was larger than the copy limit, so the chunk pager already
-    /// walked the user through pasting each part.
-    SentInParts,
-    /// The user quit the chunk pager before completing the sequence.
-    Cancelled,
-}
-
-/// Prepares the initialization context for a new session.
-///
-/// Failure is reported but never fatal: the session still starts, and the user
-/// is not told to paste anything that was not prepared.
-pub(crate) fn initialize(client: Option<SessionClient>) -> Option<SessionClient> {
-    let Some(bash_source) = env::var_os("CVB_BASH_SOURCE") else {
-        eprintln!("{NOT_PREPARED_MESSAGE}: CVB_BASH_SOURCE is not set");
-        return client;
-    };
-    let Some(client) = client else {
-        eprintln!("{NOT_PREPARED_MESSAGE}: native clipboard service is unavailable");
-        return None;
-    };
-
-    match prepare_context_with_service(Path::new(&bash_source), client) {
-        Ok((Outcome::Ready, client)) => {
-            eprintln!("{READY_MESSAGE}");
-            Some(client)
-        }
-        Ok((Outcome::SentInParts | Outcome::Cancelled, client)) => Some(client),
-        Err(error) => {
-            eprintln!("{error}\n{NOT_PREPARED_MESSAGE}");
-            None
-        }
-    }
-}
-
-fn prepare_context_with_service(
-    bash_source: &Path,
-    client: SessionClient,
-) -> Result<(Outcome, SessionClient), String> {
-    let manual = load_manual_text(Some(bash_source))?;
-    let context = assemble_context(&manual)?;
-    let buffer = ClipboardBuffer::new(context.into_bytes());
-    let chunked = clipboard::needs_chunking(&buffer);
-    let (result, client) = clipboard::process_with_service_outcome(&buffer, client)?;
-    let outcome = match result {
-        clipboard::ChunkSequenceOutcome::Completed if chunked => Outcome::SentInParts,
-        clipboard::ChunkSequenceOutcome::Completed => Outcome::Ready,
-        clipboard::ChunkSequenceOutcome::Cancelled => Outcome::Cancelled,
-    };
-    Ok((outcome, client))
-}
-
-#[cfg(test)]
-fn prepare_context_with(
-    bash_source: &Path,
-    will_chunk: impl FnOnce(&ClipboardBuffer) -> bool,
-    process: impl FnOnce(&ClipboardBuffer) -> Result<clipboard::ChunkSequenceOutcome, String>,
-) -> Result<Outcome, String> {
-    let manual = load_manual_text(Some(bash_source))?;
-    let context = assemble_context(&manual)?;
-    let buffer = ClipboardBuffer::new(context.into_bytes());
-    let chunked = will_chunk(&buffer);
-
-    match process(&buffer)? {
-        clipboard::ChunkSequenceOutcome::Completed if chunked => Ok(Outcome::SentInParts),
-        clipboard::ChunkSequenceOutcome::Completed => Ok(Outcome::Ready),
-        clipboard::ChunkSequenceOutcome::Cancelled => Ok(Outcome::Cancelled),
-    }
-}
 
 pub(crate) fn assemble_context(manual: &str) -> Result<String, String> {
     assemble_context_with_limit(manual, CONTEXT_MAX_CHARS)
@@ -106,7 +20,7 @@ pub(crate) fn assemble_context_with_limit(manual: &str, limit: usize) -> Result<
 
     if chars > limit {
         return Err(format!(
-            "CVB: initialization context is {chars} characters, exceeding the configured limit of {limit}"
+            "CVB: manual is {chars} characters, exceeding the configured limit of {limit}"
         ));
     }
 
@@ -152,7 +66,7 @@ pub(crate) fn load_manual_text(bash_source: Option<&Path>) -> Result<String, Str
     Ok(contents)
 }
 
-/// The single source of truth for launch context and `cvb context`.
+/// Loads the same manual text for `cvb context` and `cvb man`.
 pub(crate) fn get_context_initialization() -> Result<String, String> {
     let manual = load_manual_text(None)?;
     assemble_context(&manual)
@@ -186,7 +100,6 @@ fn locate_manual(bash_source: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::{Cell, RefCell};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct TempDir(PathBuf);
@@ -262,76 +175,44 @@ mod tests {
     }
 
     #[test]
-    fn missing_manual_is_a_clear_error_and_nothing_is_copied() {
+    fn missing_manual_is_a_clear_error() {
         let dir = TempDir::new("missing");
         let bash = dir.path().join("cvb.bash");
         fs::write(&bash, "# wrapper\n").unwrap();
-        let copied = Cell::new(false);
 
-        let error = prepare_context_with(
-            &bash,
-            |_| false,
-            |_| {
-                copied.set(true);
-                Ok(clipboard::ChunkSequenceOutcome::Completed)
-            },
-        )
-        .unwrap_err();
+        let error = load_manual_text(Some(&bash)).unwrap_err();
 
         assert!(error.contains("manual not found"), "{error}");
-        assert!(!copied.get(), "clipboard must not be touched");
     }
 
     #[test]
-    fn empty_manual_is_an_error_and_nothing_is_copied() {
+    fn empty_manual_is_an_error() {
         let dir = TempDir::new("empty");
         let bash = installed_layout(dir.path(), "");
-        let copied = Cell::new(false);
 
-        let error = prepare_context_with(
-            &bash,
-            |_| false,
-            |_| {
-                copied.set(true);
-                Ok(clipboard::ChunkSequenceOutcome::Completed)
-            },
-        )
-        .unwrap_err();
+        let error = load_manual_text(Some(&bash)).unwrap_err();
 
         assert!(error.contains("empty"), "{error}");
-        assert!(!copied.get(), "clipboard must not be touched");
     }
 
     #[test]
-    fn copies_the_manual_bytes_exactly() {
+    fn manual_text_is_returned_unchanged() {
         let dir = TempDir::new("exact");
         let bash = installed_layout(dir.path(), "# Manual\n\nüñí\n");
-        let seen = RefCell::new(Vec::new());
 
-        let outcome = prepare_context_with(
-            &bash,
-            |_| false,
-            |buffer| {
-                seen.borrow_mut().extend_from_slice(buffer.as_bytes());
-                Ok(clipboard::ChunkSequenceOutcome::Completed)
-            },
-        )
-        .unwrap();
-
-        assert_eq!(outcome, Outcome::Ready);
-        assert_eq!(seen.into_inner(), "# Manual\n\nüñí\n".as_bytes());
+        assert_eq!(load_manual_text(Some(&bash)).unwrap(), "# Manual\n\nüñí\n");
     }
 
     #[test]
-    fn launch_context_is_the_manual_unchanged() {
+    fn assemble_context_preserves_manual_text() {
         let manual = "MANUAL_SENTINEL {TOKEN} END";
-        let context = assemble_context(manual).expect("build launch context");
+        let context = assemble_context(manual).expect("load manual text");
 
         assert_eq!(context, manual);
     }
 
     #[test]
-    fn launch_context_respects_exact_character_limit() {
+    fn manual_text_respects_exact_character_limit() {
         let manual = "MANUAL_SENTINEL";
         let exact_limit = manual.chars().count();
 
@@ -349,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn the_manual_in_the_repository_fits_the_launch_budget() {
+    fn the_manual_in_the_repository_fits_the_size_limit() {
         let manual_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(MANUAL_FILE);
         let manual = fs::read_to_string(&manual_path).expect("read manual.md");
         let context = assemble_context(&manual).expect("assemble context within budget");
@@ -366,72 +247,9 @@ mod tests {
         let dir = TempDir::new("runtime");
         let bash = installed_layout(dir.path(), "first edition");
 
-        let capture = |expected: &str| {
-            let seen = RefCell::new(Vec::new());
-            prepare_context_with(
-                &bash,
-                |_| false,
-                |buffer| {
-                    seen.borrow_mut().extend_from_slice(buffer.as_bytes());
-                    Ok(clipboard::ChunkSequenceOutcome::Completed)
-                },
-            )
-            .unwrap();
-            assert_eq!(String::from_utf8(seen.into_inner()).unwrap(), expected);
-        };
-
-        capture("first edition");
+        assert_eq!(load_manual_text(Some(&bash)).unwrap(), "first edition");
         fs::write(dir.path().join(MANUAL_FILE), "second edition").unwrap();
-        capture("second edition");
-    }
-
-    #[test]
-    fn clipboard_failure_is_propagated() {
-        let dir = TempDir::new("clipfail");
-        let bash = installed_layout(dir.path(), "manual");
-
-        let error = prepare_context_with(
-            &bash,
-            |_| false,
-            |_| Err("CVB: native clipboard service is unavailable".to_string()),
-        )
-        .unwrap_err();
-
-        assert!(error.contains("clipboard service"), "{error}");
-    }
-
-    #[test]
-    fn context_preparation_preserves_pager_cancellation() {
-        let dir = TempDir::new("cancelled");
-        let bash = installed_layout(dir.path(), "manual {TOKEN}");
-        let outcome = prepare_context_with(
-            &bash,
-            |_| true,
-            |_| Ok(clipboard::ChunkSequenceOutcome::Cancelled),
-        );
-
-        assert_eq!(outcome, Ok(Outcome::Cancelled));
-    }
-
-    #[test]
-    fn oversized_manual_reports_that_it_was_sent_in_parts() {
-        let dir = TempDir::new("parts");
-        let bash = installed_layout(dir.path(), "manual");
-
-        let outcome = prepare_context_with(
-            &bash,
-            |_| true,
-            |_| Ok(clipboard::ChunkSequenceOutcome::Completed),
-        )
-        .unwrap();
-
-        assert_eq!(outcome, Outcome::SentInParts);
-    }
-
-    #[test]
-    fn paste_instruction_is_only_in_the_success_message() {
-        assert!(READY_MESSAGE.contains("Paste it into your LLM"));
-        assert!(!NOT_PREPARED_MESSAGE.to_lowercase().contains("paste"));
+        assert_eq!(load_manual_text(Some(&bash)).unwrap(), "second edition");
     }
 
     #[test]
@@ -454,11 +272,11 @@ mod tests {
     }
 
     #[test]
-    fn context_text_equals_launch_text_byte_for_byte() {
+    fn context_command_outputs_manual_byte_for_byte() {
         let manual_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(MANUAL_FILE);
         let manual = fs::read_to_string(&manual_path).expect("read manual.md");
-        let launch_text = assemble_context(&manual).unwrap();
-        let context_cmd_text = get_context_initialization().unwrap();
-        assert_eq!(launch_text, context_cmd_text);
+        let expected = assemble_context(&manual).unwrap();
+        let context_command_text = get_context_initialization().unwrap();
+        assert_eq!(expected, context_command_text);
     }
 }
