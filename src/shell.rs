@@ -120,7 +120,6 @@ fn control_script() -> Result<String, String> {
     use sha2::{Digest, Sha256};
 
     let installed = PathBuf::from("/usr/share/cvb/cvb-control.bash");
-    let development = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/cvb-control.bash");
 
     // Integration tests and relocatable development builds can explicitly
     // select the script paired with this binary. Its content is still checked
@@ -129,10 +128,26 @@ fn control_script() -> Result<String, String> {
         PathBuf::from(override_path)
     } else if installed.is_file() {
         installed
-    } else if development.is_file() {
-        development
     } else {
-        return Err("CVB: unable to verify cvb-control.bash: script file not found".to_string());
+        #[cfg(debug_assertions)]
+        {
+            let development =
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/cvb-control.bash");
+            if development.is_file() {
+                development
+            } else {
+                return Err(
+                    "CVB: unable to verify cvb-control.bash: script file not found".to_string(),
+                );
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            return Err(
+                "CVB: unable to verify cvb-control.bash: installed script file not found"
+                    .to_string(),
+            );
+        }
     };
 
     let contents = fs::read(&path).map_err(|error| {

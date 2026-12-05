@@ -4072,9 +4072,8 @@ fn handle_control_message(
         ControlMessage::ManualRequest { id } => {
             let (status, message) = match crate::context::get_context_initialization() {
                 Ok(text) => {
-                    *man_request_buffer = Some(crate::clipboard::ClipboardBuffer::new(
-                        text.into_bytes(),
-                    ));
+                    *man_request_buffer =
+                        Some(crate::clipboard::ClipboardBuffer::new(text.into_bytes()));
                     *man_request_confirmed = true;
                     (0, String::new())
                 }
