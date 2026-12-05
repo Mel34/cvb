@@ -200,14 +200,11 @@ mod tests {
         let dir = TempDir::new("exact");
         let bash = installed_layout(dir.path(), "# Manual\n\nüñí\n");
 
-        assert_eq!(
-            load_manual_text(Some(&bash)).unwrap(),
-            "# Manual\n\nüñí\n"
-        );
+        assert_eq!(load_manual_text(Some(&bash)).unwrap(), "# Manual\n\nüñí\n");
     }
 
     #[test]
-    fn manual_text_is_returned_unchanged() {
+    fn assemble_context_preserves_manual_text() {
         let manual = "MANUAL_SENTINEL {TOKEN} END";
         let context = assemble_context(manual).expect("load manual text");
 
