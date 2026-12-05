@@ -792,7 +792,11 @@ mod tests {
             let input = wrapped(&body);
             for sizes in [&[usize::MAX][..], &[1][..], &[2, 5, 1][..]] {
                 let (events, recognizer) = run(&input, sizes, true);
-                assert_eq!(events, expected_patch(), "line ending {ending:?}, chunks {sizes:?}");
+                assert_eq!(
+                    events,
+                    expected_patch(),
+                    "line ending {ending:?}, chunks {sizes:?}"
+                );
                 assert_eq!(recognizer.pending(), Pending::Nothing);
             }
         }
@@ -826,7 +830,11 @@ mod tests {
             let input = wrapped(&body);
             for sizes in [&[usize::MAX][..], &[1][..], &[2, 5, 1][..]] {
                 let (events, recognizer) = run(&input, sizes, true);
-                assert_eq!(events, expected_patch(), "line ending {ending:?}, chunks {sizes:?}");
+                assert_eq!(
+                    events,
+                    expected_patch(),
+                    "line ending {ending:?}, chunks {sizes:?}"
+                );
                 assert_eq!(recognizer.pending(), Pending::Nothing);
             }
         }
