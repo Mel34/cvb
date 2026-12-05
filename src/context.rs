@@ -20,7 +20,7 @@ pub(crate) fn assemble_context_with_limit(manual: &str, limit: usize) -> Result<
 
     if chars > limit {
         return Err(format!(
-            "CVB: initialization context is {chars} characters, exceeding the configured limit of {limit}"
+            "CVB: manual is {chars} characters, exceeding the configured limit of {limit}"
         ));
     }
 
@@ -66,7 +66,7 @@ pub(crate) fn load_manual_text(bash_source: Option<&Path>) -> Result<String, Str
     Ok(contents)
 }
 
-/// The single source of truth for launch context and `cvb context`.
+/// Loads the same manual text for `cvb context` and `cvb man`.
 pub(crate) fn get_context_initialization() -> Result<String, String> {
     let manual = load_manual_text(None)?;
     assemble_context(&manual)
@@ -207,9 +207,9 @@ mod tests {
     }
 
     #[test]
-    fn manual_text_is_unchanged() {
+    fn manual_text_is_returned_unchanged() {
         let manual = "MANUAL_SENTINEL {TOKEN} END";
-        let context = assemble_context(manual).expect("build launch context");
+        let context = assemble_context(manual).expect("load manual text");
 
         assert_eq!(context, manual);
     }
@@ -275,11 +275,11 @@ mod tests {
     }
 
     #[test]
-    fn context_text_equals_launch_text_byte_for_byte() {
+    fn context_command_outputs_manual_byte_for_byte() {
         let manual_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(MANUAL_FILE);
         let manual = fs::read_to_string(&manual_path).expect("read manual.md");
-        let launch_text = assemble_context(&manual).unwrap();
-        let context_cmd_text = get_context_initialization().unwrap();
-        assert_eq!(launch_text, context_cmd_text);
+        let expected = assemble_context(&manual).unwrap();
+        let context_command_text = get_context_initialization().unwrap();
+        assert_eq!(expected, context_command_text);
     }
 }
