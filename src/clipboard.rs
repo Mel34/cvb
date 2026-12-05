@@ -200,25 +200,6 @@ pub(crate) fn process_with_service(buffer: &ClipboardBuffer) -> Result<(), Strin
     )
 }
 
-/// Synchronous native-service publisher for startup context initialization.
-/// The caller retains the registered session for the subsequent PTY proxy,
-/// avoiding a second service registration for the same CVB terminal. Its
-/// oversized startup pager remains synchronous pending poll-loop integration.
-pub(crate) fn process_with_service_outcome(
-    buffer: &ClipboardBuffer,
-    client: SessionClient,
-) -> Result<(ChunkSequenceOutcome, SessionClient), String> {
-    remember(buffer);
-    let client = std::cell::RefCell::new(client);
-    let outcome = process_with_outcome_using(
-        buffer,
-        configured_copy_limit(),
-        |part| copy_to_clipboard_with_service(&client, part),
-        |chunks| copy_chunk_sequence_with_service(chunks, &client),
-    )?;
-    Ok((outcome, client.into_inner()))
-}
-
 fn copy_chunk_sequence_with_service(
     chunks: &[String],
     client: &std::cell::RefCell<SessionClient>,
@@ -240,6 +221,7 @@ fn copy_chunk_sequence_with_service(
     )
 }
 
+#[cfg(test)]
 fn process_with_outcome_using<C, S>(
     buffer: &ClipboardBuffer,
     limit: usize,
