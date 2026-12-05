@@ -94,15 +94,12 @@ cvb_control_debug() {
     # Record only top-level commands. FUNCNAME holds just this trap function
     # unless `functrace` is on and the command runs inside another function.
     # The prompt hook itself is not part of the user's command line.
-    if ((${"#"}{FUNCNAME[@]} == 1)) && [[ $command != cvb_control_prompt && $command != cvb_control_ctrl_c_probe ]]; then
+    if ((${#FUNCNAME[@]} == 1)) && [[ $command != cvb_control_prompt && $command != cvb_control_ctrl_c_probe ]]; then
         # Emit the command boundary immediately before the first top-level
         # command executes. Do not rely on PS0 for CVB's private marker.
-        if (("${"#"}{CVB_TRACED_COMMANDS[@]}" == 0)); then
+        if ((${#CVB_TRACED_COMMANDS[@]} == 0)); then
             printf '%s%s' "$CVB_START_MARKER" "$CVB_OSC133_COMMAND_START"
         fi
-        CVB_TRACED_COMMANDS+=("$command")
-        cvb_control_emit_command "$command"
-    fi
         CVB_TRACED_COMMANDS+=("$command")
         cvb_control_emit_command "$command"
     fi
