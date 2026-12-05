@@ -2821,6 +2821,18 @@ fn proxy(
         ),
     );
 
+    // The CLI completes the initial master registration before entering the
+    // PTY proxy. Record that already-established state here; the poll-loop
+    // transition below only observes registrations completed after startup.
+    if let Some(client) = master_client.as_ref()
+        && client.state() == ConnectionState::Registered
+    {
+        debug_log(
+            "master_ipc_registered",
+            &format!("session_id={:?}", client.session_id()),
+        );
+    }
+
     let proxy_result = (|| -> Result<(), String> {
         loop {
             if let Some(block) = command_block.as_mut() {
