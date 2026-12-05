@@ -144,14 +144,14 @@ enum FenceSniff {
 /// Does `rest` (starting with a fence) hold a fence line and then a patch?
 /// The fence line is three backticks and an optional language word, nothing else.
 fn sniff_fence(rest: &[u8], ended: bool) -> FenceSniff {
-    let Some(newline) = rest.iter().position(|b| *b == b'\n') else {
+    let Some(newline) = rest.iter().position(|b| matches!(*b, b'\n' | b'\r')) else {
         return if ended {
             FenceSniff::No
         } else {
             FenceSniff::More
         };
     };
-    let line = trim_cr(&rest[..newline]);
+    let line = &rest[..newline];
     let mut word = &line[FENCE.len()..];
     while let Some((last, before)) = word.split_last() {
         if matches!(*last, b' ' | b'\t') {
@@ -166,13 +166,19 @@ fn sniff_fence(rest: &[u8], ended: bool) -> FenceSniff {
     if !plain || word.len() > 20 {
         return FenceSniff::No;
     }
-    let after = &rest[newline + 1..];
+    // A CR is a complete separator on its own; if it is followed by LF,
+    // the LF is consumed as part of the same CRLF separator.
+    let mut after_start = newline + 1;
+    if rest[newline] == b'\r' && rest.get(after_start) == Some(&b'\n') {
+        after_start += 1;
+    }
+    let after = &rest[after_start..];
     let blank = after
         .iter()
         .take_while(|b| matches!(**b, b' ' | b'\t' | b'\r' | b'\n'))
         .count();
     let inner = &after[blank..];
-    let offset = newline + 1;
+    let offset = after_start;
     if inner.starts_with(BEGIN) {
         return FenceSniff::Patch(offset);
     }
@@ -192,10 +198,11 @@ fn strip_fence(mut body: Vec<u8>, skip: usize) -> Vec<u8> {
         .iter()
         .rposition(|b| !matches!(*b, b' ' | b'\t' | b'\r' | b'\n'))
         .map_or(0, |at| at + 1);
-    let last_line_start = body[..kept]
-        .iter()
-        .rposition(|b| *b == b'\n')
-        .map_or(0, |at| at + 1);
+    let last_line_start = line_spans(&body)
+        .into_iter()
+        .rev()
+        .find(|(start, end)| *start <= kept && kept <= *end)
+        .map_or(0, |(start, _)| start);
     if &body[last_line_start..kept] == FENCE && last_line_start > 0 {
         body.truncate(last_line_start);
     }
@@ -631,8 +638,12 @@ fn classify(body: Vec<u8>) -> PasteEvent {
     let end_of_text = last.0 + trim_cr(&body[last.0..last.1]).len();
     match std::str::from_utf8(&body[start..end_of_text]) {
         Ok(text) => {
-            let mut patch = String::with_capacity(text.len() + 1);
-            patch.push_str(text);
+            // Terminals may translate pasted LF bytes to CR before the PTY
+            // receives them. Normalize all supported line endings before the
+            // patch parser sees the text.
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            let mut patch = String::with_capacity(normalized.len() + 1);
+            patch.push_str(&normalized);
             patch.push('\n');
             PasteEvent::Patch(patch)
         }
@@ -640,16 +651,26 @@ fn classify(body: Vec<u8>) -> PasteEvent {
     }
 }
 
-/// `(start, end)` of each line, end excluding the line feed.
+/// `(start, end)` of each line, excluding its LF, CRLF, or lone CR terminator.
 fn line_spans(body: &[u8]) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut start = 0;
-    for (i, byte) in body.iter().enumerate() {
-        if *byte == b'\n' {
-            spans.push((start, i));
-            start = i + 1;
+    let mut i = 0;
+
+    while i < body.len() {
+        match body[i] {
+            b'\n' | b'\r' => {
+                spans.push((start, i));
+                if body[i] == b'\r' && body.get(i + 1) == Some(&b'\n') {
+                    i += 1;
+                }
+                start = i + 1;
+            }
+            _ => {}
         }
+        i += 1;
     }
+
     if start < body.len() {
         spans.push((start, body.len()));
     }
@@ -765,6 +786,19 @@ mod tests {
     }
 
     #[test]
+    fn recognizes_and_normalizes_lf_crlf_and_cr_pastes() {
+        for ending in ["\n", "\r\n", "\r"] {
+            let body = PATCH.replace('\n', ending);
+            let input = wrapped(&body);
+            for sizes in [&[usize::MAX][..], &[1][..], &[2, 5, 1][..]] {
+                let (events, recognizer) = run(&input, sizes, true);
+                assert_eq!(events, expected_patch(), "line ending {ending:?}, chunks {sizes:?}");
+                assert_eq!(recognizer.pending(), Pending::Nothing);
+            }
+        }
+    }
+
+    #[test]
     fn recognizes_a_patch_for_irregular_chunkings() {
         let input = wrapped(PATCH);
         for sizes in [[1, 7, 2], [5, 1, 1], [3, 3, 11], [2, 9, 1]] {
@@ -780,9 +814,22 @@ mod tests {
         let [PasteEvent::Patch(text)] = events.as_slice() else {
             panic!("expected one patch, got {events:?}");
         };
-        // Structure lines lose their CR at the ends; body lines are untouched.
-        assert!(text.starts_with("*** Begin Patch\r\n*** Update File: a.txt\r\n"));
-        assert!(text.ends_with("\r\n*** End Patch\n"));
+        // CRLF is normalized to LF before the patch parser receives it.
+        assert!(text.starts_with("*** Begin Patch\n*** Update File: a.txt\n"));
+        assert!(text.ends_with("\n*** End Patch\n"));
+    }
+
+    #[test]
+    fn recognizes_markdown_fenced_patches_with_lf_crlf_and_cr() {
+        for ending in ["\n", "\r\n", "\r"] {
+            let body = format!("```diff{ending}{PATCH}{ending}```{ending}");
+            let input = wrapped(&body);
+            for sizes in [&[usize::MAX][..], &[1][..], &[2, 5, 1][..]] {
+                let (events, recognizer) = run(&input, sizes, true);
+                assert_eq!(events, expected_patch(), "line ending {ending:?}, chunks {sizes:?}");
+                assert_eq!(recognizer.pending(), Pending::Nothing);
+            }
+        }
     }
 
     #[test]
