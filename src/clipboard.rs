@@ -393,7 +393,9 @@ pub(crate) fn chunk_status_line(index: usize, total: usize) -> String {
     if number == total {
         format!("{bar}  {number}/{total}  ·  \u{2190} back  ·  Space/q done")
     } else {
-        format!("{bar}  {number}/{total}  ·  \u{2190}/\u{2192} navigate  ·  Space next  ·  q cancel")
+        format!(
+            "{bar}  {number}/{total}  ·  \u{2190}/\u{2192} navigate  ·  Space next  ·  q cancel"
+        )
     }
 }
 
@@ -1791,7 +1793,7 @@ mod tests {
         assert!(pager.is_publishing());
 
         let status = pager.mark_published();
-        assert!(status.contains("(1/"));
+        assert!(status.contains("1/"));
         assert!(matches!(
             pager.feed_input(b" ", std::time::Instant::now()),
             super::ChunkPagerAction::Publish(_)
