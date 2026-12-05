@@ -16,6 +16,7 @@ CVB_OSC133_COMMAND_START=$'\e]133;C\a'
 # trap. Used to decide whether an empty capture may be skipped (see
 # cvb_control_skip_listed).
 CVB_TRACED_COMMANDS=()
+CVB_COMMAND_STARTED=0
 
 CVB_SAVED_PROMPT_COMMAND=()
 CVB_SAVED_PROMPT_IS_ARRAY=0
@@ -95,6 +96,14 @@ cvb_control_debug() {
     # unless `functrace` is on and the command runs inside another function.
     # The prompt hook itself is not part of the user's command line.
     if ((${#FUNCNAME[@]} == 1)) && [[ $command != cvb_control_prompt && $command != cvb_control_ctrl_c_probe ]]; then
+        # PS0 is not reliably emitted for commands delivered through CVB's
+        # PTY proxy. The first top-level DEBUG trap runs immediately before
+        # execution, so it is the authoritative command-start boundary.
+        if (( ! CVB_COMMAND_STARTED )); then
+            CVB_COMMAND_STARTED=1
+            printf '%s%s' "$CVB_START_MARKER" "$CVB_OSC133_COMMAND_START"
+        fi
+
         CVB_TRACED_COMMANDS+=("$command")
         cvb_control_emit_command "$command"
     fi
@@ -173,6 +182,7 @@ cvb_control_prompt() {
     fi
 
     CVB_TRACED_COMMANDS=()
+    CVB_COMMAND_STARTED=0
 
     printf '%s%03d\a' "$CVB_END_MARKER_PREFIX" "$status"
 
@@ -216,7 +226,6 @@ if declare -p PROMPT_COMMAND &>/dev/null; then
 fi
 
 PROMPT_COMMAND=cvb_control_prompt
-PS0=$CVB_START_MARKER$CVB_OSC133_COMMAND_START
 
 CVB_SAVED_PS1=$PS1
 PS1='\[\e[31m\]●\[\e[0m\] '"$CVB_SAVED_PS1"'\[\e]133;B\a\]'
