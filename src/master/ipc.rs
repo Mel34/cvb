@@ -1240,22 +1240,36 @@ fn authenticate_clipboard_request(
     }
 }
 
-/// Publication authorization for an authenticated session: bound to the
-/// registered session identity and to the focus generation currently in
-/// evidence for that session's process. Fails closed when the focus
-/// registry is missing, unreadable, stale or contested.
+/// Publication authorization for an authenticated session. An automatic
+/// capture is bound to the registered session identity and to the focus
+/// generation currently in evidence for that session's process; it fails
+/// closed when the focus registry is missing, unreadable, stale or
+/// contested. A deliberate user action declared by the session is bound
+/// through the explicit-intent policy instead, which requires no focus
+/// evidence.
 fn authorize_publication(
     registry: &SessionRegistry,
     authority: &PublicationAuthority,
     connection_id: u64,
     pid: i32,
+    intent: clipboard_protocol::PublicationIntent,
 ) -> Result<PublicationGrant, u16> {
     let (session_id, retired) = registry
         .session_identity(connection_id)
         .map_err(|_| STATUS_INVALID_TOKEN)?;
-    authority
-        .authorize(session_id, retired, pid)
-        .ok_or(clipboard_protocol::STATUS_UNAUTHORIZED)
+    match intent {
+        clipboard_protocol::PublicationIntent::Explicit => {
+            let grant = PublicationGrant::new_explicit(session_id, retired);
+            super::logging::event(
+                "publication_admitted",
+                &format!("session_id={session_id} peer_pid={pid} intent=explicit"),
+            );
+            Ok(grant)
+        }
+        clipboard_protocol::PublicationIntent::Automatic => authority
+            .authorize(session_id, retired, pid)
+            .ok_or(clipboard_protocol::STATUS_UNAUTHORIZED),
+    }
 }
 
 fn handle_clipboard_read(
@@ -1657,20 +1671,25 @@ fn handle_client(
                         continue;
                     }
                     // Recovery follows the same admission policy as a fresh
-                    // publication: bound to the registered session and to
-                    // the current focus generation.
-                    let grant =
-                        match authorize_publication(&registry, &authority, connection_id, pid) {
-                            Ok(grant) => grant,
-                            Err(status) => {
-                                super::logging::event(
-                                    "publication_denied",
-                                    &format!("peer_pid={pid} operation=restore status={status}"),
-                                );
-                                send_status(&mut stream, operation, frame.request_id, status)?;
-                                continue;
-                            }
-                        };
+                    // automatic publication: bound to the registered session
+                    // and to the current focus generation.
+                    let grant = match authorize_publication(
+                        &registry,
+                        &authority,
+                        connection_id,
+                        pid,
+                        clipboard_protocol::PublicationIntent::Automatic,
+                    ) {
+                        Ok(grant) => grant,
+                        Err(status) => {
+                            super::logging::event(
+                                "publication_denied",
+                                &format!("peer_pid={pid} operation=restore status={status}"),
+                            );
+                            send_status(&mut stream, operation, frame.request_id, status)?;
+                            continue;
+                        }
+                    };
                     let digest: [u8; 32] = frame.payload[TOKEN_SIZE..].try_into().unwrap();
                     let status = match clipboard.restore_displaced(digest, grant) {
                         Ok(()) => clipboard_protocol::STATUS_OK,
@@ -1693,27 +1712,47 @@ fn handle_client(
                         send_status(&mut stream, operation, frame.request_id, status)?;
                         continue;
                     }
-                    if frame.payload.len() != TOKEN_SIZE + 4 {
+                    if frame.payload.len() != TOKEN_SIZE + 5 {
                         send_status(&mut stream, operation, frame.request_id, STATUS_BAD_REQUEST)?;
                         continue;
                     }
                     // Bind publication authorization before transfer
-                    // assembly, from the authenticated session identity.
+                    // assembly, from the authenticated session identity and
+                    // the declared intent.
+                    let intent =
+                        match clipboard_protocol::PublicationIntent::from_wire(
+                            frame.payload[TOKEN_SIZE + 4],
+                        ) {
+                            Some(intent) => intent,
+                            None => {
+                                send_status(
+                                    &mut stream,
+                                    operation,
+                                    frame.request_id,
+                                    STATUS_BAD_REQUEST,
+                                )?;
+                                continue;
+                            }
+                        };
                     let grant =
-                        match authorize_publication(&registry, &authority, connection_id, pid) {
+                        match authorize_publication(&registry, &authority, connection_id, pid, intent)
+                        {
                             Ok(grant) => grant,
                             Err(status) => {
                                 super::logging::event(
                                     "publication_denied",
-                                    &format!("peer_pid={pid} operation=write status={status}"),
+                                    &format!(
+                                        "peer_pid={pid} operation=write intent={} status={status}",
+                                        intent.wire()
+                                    ),
                                 );
                                 send_status(&mut stream, operation, frame.request_id, status)?;
                                 continue;
                             }
                         };
-                    let declared_length =
-                        u32::from_be_bytes(frame.payload[TOKEN_SIZE..].try_into().unwrap())
-                            as usize;
+                    let declared_length = u32::from_be_bytes(
+                        frame.payload[TOKEN_SIZE..TOKEN_SIZE + 4].try_into().unwrap(),
+                    ) as usize;
                     handle_clipboard_write(
                         &mut stream,
                         frame.request_id,
@@ -1956,6 +1995,18 @@ mod tests {
             .unwrap()
     }
 
+    /// A `CLIPBOARD_WRITE_BEGIN` payload: token, declared length, intent.
+    fn write_begin_payload(
+        token: &[u8],
+        length: u32,
+        intent: clipboard_protocol::PublicationIntent,
+    ) -> Vec<u8> {
+        let mut payload = token.to_vec();
+        payload.extend_from_slice(&length.to_be_bytes());
+        payload.push(intent.wire());
+        payload
+    }
+
     #[test]
     fn clipboard_restore_requires_authenticated_fixed_size_request() {
         let clipboard = Arc::new(TestClipboard::new(Some(b"external".to_vec())));
@@ -2058,8 +2109,11 @@ mod tests {
         let (_, token) = register_test_client(&mut stream);
         let expected = vec![0x3c; clipboard_protocol::MAX_CHUNK_SIZE + 31];
 
-        let mut begin = token.to_vec();
-        begin.extend_from_slice(&(expected.len() as u32).to_be_bytes());
+        let begin = write_begin_payload(
+            &token,
+            expected.len() as u32,
+            clipboard_protocol::PublicationIntent::Automatic,
+        );
         write_frame(
             &mut stream,
             clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
@@ -2107,8 +2161,11 @@ mod tests {
         let mut stream = UnixStream::connect(&server.path).unwrap();
         let (_, token) = register_test_client(&mut stream);
 
-        let mut begin = token.to_vec();
-        begin.extend_from_slice(&((clipboard_protocol::MAX_CHUNK_SIZE + 1) as u32).to_be_bytes());
+        let begin = write_begin_payload(
+            &token,
+            (clipboard_protocol::MAX_CHUNK_SIZE + 1) as u32,
+            clipboard_protocol::PublicationIntent::Automatic,
+        );
         write_frame(
             &mut stream,
             clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
@@ -2152,9 +2209,11 @@ mod tests {
         let mut stream = UnixStream::connect(&server.path).unwrap();
         let (_, token) = register_test_client(&mut stream);
 
-        let mut oversized = token.to_vec();
-        oversized
-            .extend_from_slice(&((clipboard_protocol::MAX_TRANSFER_SIZE + 1) as u32).to_be_bytes());
+        let oversized = write_begin_payload(
+            &token,
+            (clipboard_protocol::MAX_TRANSFER_SIZE + 1) as u32,
+            clipboard_protocol::PublicationIntent::Automatic,
+        );
         write_frame(
             &mut stream,
             clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
@@ -2168,8 +2227,11 @@ mod tests {
             clipboard_protocol::STATUS_TOO_LARGE
         );
 
-        let mut begin = token.to_vec();
-        begin.extend_from_slice(&1u32.to_be_bytes());
+        let begin = write_begin_payload(
+            &token,
+            1,
+            clipboard_protocol::PublicationIntent::Automatic,
+        );
         write_frame(
             &mut stream,
             clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
@@ -2205,6 +2267,7 @@ mod tests {
         // a focus report must not be authorized to publish.
         let mut begin = token.to_vec();
         begin.extend_from_slice(&64u32.to_be_bytes());
+        begin.push(clipboard_protocol::PublicationIntent::Automatic.wire());
         write_frame(
             &mut stream,
             clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
@@ -2237,6 +2300,66 @@ mod tests {
             clipboard_protocol::STATUS_UNAUTHORIZED
         );
         assert!(clipboard.authorized.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn deliberate_actions_publish_under_explicit_intent_without_focus_evidence() {
+        let clipboard = Arc::new(TestClipboard::new(Some(b"external".to_vec())));
+        // The session has no confirmed focus evidence at all.
+        let server = TestServer::start_with_focus(clipboard.clone(), false);
+        let mut stream = UnixStream::connect(&server.path).unwrap();
+        let (_, token) = register_test_client(&mut stream);
+
+        let expected = b"deliberate copy".to_vec();
+        let begin = write_begin_payload(
+            &token,
+            expected.len() as u32,
+            clipboard_protocol::PublicationIntent::Explicit,
+        );
+        write_frame(
+            &mut stream,
+            clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
+            90,
+            &begin,
+        )
+        .unwrap();
+        let mut chunk = 0u32.to_be_bytes().to_vec();
+        chunk.extend_from_slice(&expected);
+        write_frame(
+            &mut stream,
+            clipboard_protocol::CLIPBOARD_WRITE_CHUNK,
+            90,
+            &chunk,
+        )
+        .unwrap();
+
+        let response = read_test_frame(&mut stream);
+        assert_eq!(
+            u16::from_be_bytes(response.payload[..2].try_into().unwrap()),
+            clipboard_protocol::STATUS_OK,
+            "an explicit user action must not require focus evidence"
+        );
+        assert_eq!(*clipboard.bytes.lock().unwrap(), Some(expected));
+        assert_eq!(*clipboard.authorized.lock().unwrap(), vec![true]);
+
+        // An unknown intent byte is a protocol error, not a silent
+        // authorization.
+        let mut bad = write_begin_payload(
+            &token,
+            4,
+            clipboard_protocol::PublicationIntent::Explicit,
+        );
+        bad[TOKEN_SIZE + 4] = 9;
+        let response = test_request(
+            &mut stream,
+            clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
+            91,
+            &bad,
+        );
+        assert_eq!(
+            u16::from_be_bytes(response.payload.try_into().unwrap()),
+            STATUS_BAD_REQUEST
+        );
     }
 
     #[test]

@@ -1860,6 +1860,10 @@ struct ClipboardOutage {
 enum OutageCause {
     ServiceUnreachable,
     WriteRejected,
+    /// The terminal did not hold focus, so the output was never queued for
+    /// publication. It is retained locally for explicit repaste and is not
+    /// published automatically when focus returns.
+    NotFocused,
 }
 
 impl ClipboardOutage {
@@ -1885,6 +1889,18 @@ It is copied once the service starts (systemctl --user start cvb.service)."
         self.fail(OutageCause::WriteRejected, format!(
             "CVB: output was not copied: {reason}. Run `cvb repaste` once the clipboard works again."
         ));
+    }
+
+    /// The owner's deferred-output policy: without focus the output is not
+    /// published — not now, and not automatically when focus returns. It is
+    /// retained locally for an explicit repaste.
+    fn not_focused(&mut self) {
+        self.fail(
+            OutageCause::NotFocused,
+            "CVB: this window did not have focus, so the output was not copied. \
+Run `cvb repaste` to copy it."
+                .into(),
+        );
     }
 
     fn fail(&mut self, cause: OutageCause, note: String) {
@@ -1916,12 +1932,16 @@ mod screen_note_tests {
         outage.recovered();
         outage.write_rejected("CVB clipboard owner is unavailable");
         let rejected = outage.take_note().unwrap();
+        outage.recovered();
+        outage.not_focused();
+        let not_focused = outage.take_note().unwrap();
 
         for note in [
             super::CTRL_C_REPASTE_NOTE,
             super::BLOCK_BUSY_NOTE,
             unreachable.as_str(),
             rejected.as_str(),
+            not_focused.as_str(),
         ] {
             assert!(!note.chars().any(char::is_control), "{note:?}");
             let screen = String::from_utf8(crate::patch::deliver::screen_bytes(note)).unwrap();
@@ -2067,10 +2087,11 @@ fn publish_command_block_report(
     block: &CommandBlockCapture,
     focused: bool,
     dispatch: &mut ClipboardDispatch,
+    outage: &mut ClipboardOutage,
 ) -> Result<(), String> {
     let rendered = render_command_block_report(block);
     let buffer = crate::clipboard::ClipboardBuffer::new(rendered).with_execution_summary(command_block_report_parts(block).0);
-    retain_or_dispatch_capture(buffer, focused, dispatch)
+    retain_or_dispatch_capture(buffer, focused, dispatch, outage)
 }
 
 /// What the proxy holds about a pasted patch between keystrokes.
@@ -2483,20 +2504,45 @@ fn present_patch_report(
     write_to_master(master, crate::patch::deliver::REDRAW_SEQUENCE)
 }
 
+/// Route a completed automatic capture. With confirmed publication
+/// eligibility the capture is queued for service publication. Without it
+/// the output is retained locally for an explicit repaste and is never
+/// published automatically — not when the service returns, and not when
+/// focus returns.
 fn retain_or_dispatch_capture(
     buffer: crate::clipboard::ClipboardBuffer,
     focused: bool,
     dispatch: &mut ClipboardDispatch,
+    outage: &mut ClipboardOutage,
 ) -> Result<(), String> {
     let bytes = buffer.len();
-    dispatch.queue(buffer);
 
     if focused {
+        dispatch.queue(buffer);
         debug_log("clipboard_dispatch_queued", &format!("bytes={bytes}"));
     } else {
-        debug_log("clipboard_dispatch_deferred", &format!("bytes={bytes}"));
+        // The capture is retained for repaste without entering the
+        // publication queue, so a later focus return cannot publish it.
+        crate::clipboard::remember(&buffer);
+        debug_log("clipboard_capture_retained_locally", &format!("bytes={bytes}"));
+        outage.not_focused();
     }
 
+    Ok(())
+}
+
+/// Queue a deliberate user publication — a repaste, the manual request, or
+/// restored content the user explicitly asked for. Declaring explicit
+/// intent is the statement that the user asked for this publication; the
+/// service admits it under the explicit-intent policy of the authenticated
+/// session, without focus evidence.
+fn publish_explicit_capture(
+    buffer: crate::clipboard::ClipboardBuffer,
+    dispatch: &mut ClipboardDispatch,
+) -> Result<(), String> {
+    let bytes = buffer.len();
+    dispatch.queue_explicit(buffer);
+    debug_log("clipboard_explicit_queued", &format!("bytes={bytes}"));
     Ok(())
 }
 
@@ -2505,6 +2551,7 @@ fn start_pending_clipboard_write(
     dispatch: &mut ClipboardDispatch,
     focused: bool,
     pager: &mut Option<crate::clipboard::ChunkPager>,
+    pager_intent: &mut crate::clipboard_ipc::PublicationIntent,
     stdin_fd: std::os::fd::BorrowedFd<'_>,
 ) -> Result<bool, String> {
     let Some(client) = client else {
@@ -2516,8 +2563,11 @@ fn start_pending_clipboard_write(
     if client.has_clipboard_transfer() {
         return Ok(false);
     }
-    if pager.is_none() && focused && registered {
-        if let Some(buffer) = dispatch.take_chunked_pending() {
+    // An oversized deliberate action must reach the interactive pager even
+    // without focus evidence; an automatic capture needs eligibility.
+    let chunk_eligible = focused || dispatch.has_chunked_explicit_pending();
+    if pager.is_none() && chunk_eligible && registered {
+        if let Some((buffer, intent)) = dispatch.take_chunked_pending() {
             match crate::clipboard::ChunkPager::new(
                 buffer,
                 crate::clipboard::configured_copy_limit()
@@ -2530,11 +2580,12 @@ fn start_pending_clipboard_write(
                         "clipboard_chunk_pager_started",
                         &format!("parts_pending=true bytes={}", first.len()),
                     );
-                    dispatch.queue_pager_chunk(first);
+                    dispatch.queue_pager_chunk(first, intent);
+                    *pager_intent = intent;
                     *pager = Some(new_pager);
                 }
                 Err((buffer, error)) => {
-                    dispatch.queue(buffer);
+                    dispatch.queue_with_intent(buffer, intent);
                     dispatch.block_chunked_retry();
                     debug_log("clipboard_chunk_pager_failed", &error);
                     return Ok(false);
@@ -2549,11 +2600,11 @@ fn start_pending_clipboard_write(
         return Ok(false);
     }
 
-    let Some(bytes) = dispatch.begin(focused, registered) else {
+    let Some((bytes, intent)) = dispatch.begin(focused, registered) else {
         return Ok(false);
     };
 
-    if let Err(error) = client.start_clipboard_write(bytes) {
+    if let Err(error) = client.start_clipboard_write(bytes, intent) {
         dispatch.transfer_failed();
         return Err(error);
     }
@@ -2587,13 +2638,16 @@ fn handle_chunk_pager_action(
     master: &OwnedFd,
     action: crate::clipboard::ChunkPagerAction,
     pager: &mut Option<crate::clipboard::ChunkPager>,
+    pager_intent: crate::clipboard_ipc::PublicationIntent,
     dispatch: &mut ClipboardDispatch,
     shell_idle: bool,
 ) -> Result<(), String> {
     match action {
         crate::clipboard::ChunkPagerAction::None => {}
         crate::clipboard::ChunkPagerAction::Publish(buffer) => {
-            dispatch.queue_pager_chunk(buffer);
+            // Later parts keep the intent of the capture the pager is
+            // publishing: a deliberate action stays explicit.
+            dispatch.queue_pager_chunk(buffer, pager_intent);
         }
         crate::clipboard::ChunkPagerAction::Completed => {
             finish_chunk_pager(master, pager, true, shell_idle)?;
@@ -2667,6 +2721,7 @@ mod execution_summary_tests {
 fn fail_chunk_pager(
     master: &OwnedFd,
     pager: &mut Option<crate::clipboard::ChunkPager>,
+    pager_intent: crate::clipboard_ipc::PublicationIntent,
     dispatch: &mut ClipboardDispatch,
     error: &str,
     shell_idle: bool,
@@ -2678,7 +2733,7 @@ fn fail_chunk_pager(
     if let Some(mut pager) = pager.take()
         && let Some(original) = pager.take_original()
     {
-        dispatch.retain_failed_pager(original);
+        dispatch.retain_failed_pager(original, pager_intent);
     }
     debug_log("clipboard_chunk_pager_failed", error);
     Ok(())
@@ -2861,6 +2916,9 @@ fn proxy(
     let mut clipboard_dispatch = ClipboardDispatch::default();
     let mut restore_in_flight = false;
     let mut chunk_pager: Option<crate::clipboard::ChunkPager> = None;
+    // The intent of the capture the pager is publishing; parts of a
+    // deliberate action stay explicit.
+    let mut chunk_pager_intent = crate::clipboard_ipc::PublicationIntent::Automatic;
     let mut commands = Vec::new();
     // Set by the SKIP marker: the finished command line consisted only of
     // commands from the skip list. Consumed by the next END marker.
@@ -2968,6 +3026,7 @@ fn proxy(
                         block,
                         focus.as_ref().is_some_and(|focus| focus.may_publish()),
                         &mut clipboard_dispatch,
+                        &mut clipboard_outage,
                     )?;
                     command_block = None;
                 }
@@ -3085,6 +3144,7 @@ fn proxy(
                 &mut clipboard_dispatch,
                 focused,
                 &mut chunk_pager,
+                &mut chunk_pager_intent,
                 stdin.as_fd(),
             ) {
                 schedule_master_reconnect(
@@ -3368,7 +3428,22 @@ fn proxy(
                         expired_focus_prefix = Some(expired);
                         for report in reports {
                             debug_log("focus_report", &format!("{report:?}"));
+                            let was_eligible = focus.is_focused();
                             focus.handle(report);
+
+                            if was_eligible && !focus.is_focused() {
+                                // The focus generation ended. Automatic
+                                // publications waiting in the queue are
+                                // retained locally for explicit repaste;
+                                // they must not publish when focus returns.
+                                if clipboard_dispatch.automatic_focus_lost() {
+                                    clipboard_outage.not_focused();
+                                    debug_log(
+                                        "clipboard_automatic_dropped",
+                                        "reason=focus_generation_ended",
+                                    );
+                                }
+                            }
 
                             if report == crate::focus::FocusEvent::In {
                                 clipboard_dispatch.retry_chunked();
@@ -3403,6 +3478,7 @@ fn proxy(
                         master,
                         action,
                         &mut chunk_pager,
+                        chunk_pager_intent,
                         &mut clipboard_dispatch,
                         !capture.capturing,
                     )?;
@@ -3460,6 +3536,7 @@ fn proxy(
                         master,
                         action,
                         &mut chunk_pager,
+                        chunk_pager_intent,
                         &mut clipboard_dispatch,
                         !capture.capturing,
                     )?;
@@ -3545,6 +3622,7 @@ fn proxy(
                                                 master,
                                                 action,
                                                 &mut chunk_pager,
+                                                chunk_pager_intent,
                                                 &mut clipboard_dispatch,
                                                 !capture.capturing,
                                             )?;
@@ -3566,6 +3644,7 @@ fn proxy(
                                             fail_chunk_pager(
                                                 master,
                                                 &mut chunk_pager,
+                                                chunk_pager_intent,
                                                 &mut clipboard_dispatch,
                                                 &error,
                                                 !capture.capturing,
@@ -3671,6 +3750,7 @@ fn proxy(
                     master,
                     action,
                     &mut chunk_pager,
+                    chunk_pager_intent,
                     &mut clipboard_dispatch,
                     !capture.capturing,
                 )?;
@@ -3710,7 +3790,18 @@ fn proxy(
                 if let Some(focus) = focus.as_mut()
                     && focus_mode.mentions_mode(output)
                 {
+                    let was_eligible = focus.is_focused();
                     focus.invalidate();
+                    // The focus generation ended: waiting automatic
+                    // publications are retained locally, never published on
+                    // a later focus return.
+                    if was_eligible && clipboard_dispatch.automatic_focus_lost() {
+                        clipboard_outage.not_focused();
+                        debug_log(
+                            "clipboard_automatic_dropped",
+                            "reason=focus_mode_interruption",
+                        );
+                    }
                     stdout
                         .write_all(crate::focus::ENABLE)
                         .map_err(|error| format!("CVB: stdout write failed: {error}"))?;
@@ -3760,11 +3851,9 @@ fn proxy(
                             match crate::clipboard::last_copy() {
                                 Some(last) if empty => {
                                     debug_log("ctrl_c_repaste", &format!("bytes={}", last.len()));
-                                    retain_or_dispatch_capture(
-                                        last,
-                                        focus.as_ref().is_some_and(|focus| focus.may_publish()),
-                                        &mut clipboard_dispatch,
-                                    )?;
+                                    // A deliberate repaste: explicit intent, no
+                                    // focus evidence required.
+                                    publish_explicit_capture(last, &mut clipboard_dispatch)?;
                                     ctrl_c_repaste_note = true;
                                 }
                                 _ => {
@@ -3796,6 +3885,7 @@ fn proxy(
                                         buffer,
                                         focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                         &mut clipboard_dispatch,
+                                        &mut clipboard_outage,
                                     )?;
                                     command_block = None;
                                 }
@@ -3890,6 +3980,7 @@ fn proxy(
                                                     .as_ref()
                                                     .is_some_and(|focus| focus.may_publish()),
                                                 &mut clipboard_dispatch,
+                                                &mut clipboard_outage,
                                             )?;
                                         }
                                         command_block = None;
@@ -3901,9 +3992,11 @@ fn proxy(
                                             if repaste { "repaste" } else { "manual_publish" },
                                             &format!("bytes={bytes}"),
                                         );
-                                        retain_or_dispatch_capture(
+                                        // A deliberate request from the session
+                                        // user: explicit intent, no focus
+                                        // evidence required.
+                                        publish_explicit_capture(
                                             buffer,
-                                            focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                             &mut clipboard_dispatch,
                                         )?;
                                     }
@@ -3939,6 +4032,7 @@ fn proxy(
                                             buffer,
                                             focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                             &mut clipboard_dispatch,
+                                            &mut clipboard_outage,
                                         )?;
                                         command_block = None;
                                     }
@@ -3985,6 +4079,7 @@ fn proxy(
                                             buffer,
                                             focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                             &mut clipboard_dispatch,
+                                            &mut clipboard_outage,
                                         )?;
                                     }
                                     command_block = None;
@@ -3996,9 +4091,11 @@ fn proxy(
                                         if repaste { "repaste" } else { "manual_publish" },
                                         &format!("bytes={bytes}"),
                                     );
-                                    retain_or_dispatch_capture(
+                                    // A deliberate request from the session
+                                    // user: explicit intent, no focus
+                                    // evidence required.
+                                    publish_explicit_capture(
                                         buffer,
-                                        focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                         &mut clipboard_dispatch,
                                     )?;
                                 }
@@ -4044,6 +4141,7 @@ fn proxy(
                                         buffer,
                                         focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                         &mut clipboard_dispatch,
+                                        &mut clipboard_outage,
                                     )?;
                                     command_block = None;
                                 }
@@ -4080,6 +4178,7 @@ fn proxy(
                                 buffer,
                                 focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                 &mut clipboard_dispatch,
+                                &mut clipboard_outage,
                             )?;
                             debug_log(
                                 "clipboard_capture_retained",
@@ -4145,8 +4244,13 @@ fn proxy(
         if focus.as_ref().is_some_and(|focus| focus.may_publish()) {
             // The proxy event loop has ended, so retain the existing bounded
             // finalization path until shutdown publication is moved onto the
-            // same asynchronous drain in a follow-up batch.
-            crate::clipboard::process_with_service(&buffer)
+            // same asynchronous drain in a follow-up batch. An automatic
+            // capture: the service grants it only against current focus
+            // evidence, and it is retained locally otherwise.
+            crate::clipboard::process_with_service(
+                &buffer,
+                crate::clipboard_ipc::PublicationIntent::Automatic,
+            )
         } else {
             crate::clipboard::remember(&buffer);
             Ok(())
@@ -4396,7 +4500,10 @@ fn terminate_and_reap_child(child: Pid) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{screen_to_text, screen_viewport_to_text, take_repaste_request};
+    use super::{
+        screen_to_text, screen_viewport_to_text, publish_explicit_capture,
+        retain_or_dispatch_capture, take_repaste_request, ClipboardDispatch, ClipboardOutage,
+    };
 
     #[test]
     fn repaste_requires_both_command_marker_and_control_request() {
@@ -4519,5 +4626,81 @@ mod tests {
 
         assert!(capture.end().is_empty());
         assert!(transcript.segments.is_empty());
+    }
+
+    #[test]
+    fn unfocused_output_is_retained_locally_and_never_queued() {
+        // Bytes no other test produces, so a parallel test cannot fake a
+        // pass or a failure through the shared saved buffer.
+        let output = format!(
+            "unfocused-output-{}-{:?}",
+            std::process::id(),
+            std::time::Instant::now()
+        )
+        .into_bytes();
+        let buffer = crate::clipboard::ClipboardBuffer::new(output.clone());
+        let mut dispatch = ClipboardDispatch::default();
+        let mut outage = ClipboardOutage::default();
+
+        retain_or_dispatch_capture(buffer, false, &mut dispatch, &mut outage).unwrap();
+
+        // Retained for explicit repaste, but never published: nothing is
+        // eligible, with or without focus.
+        assert_eq!(
+            crate::clipboard::last_copy().map(|last| last.as_bytes().to_vec()),
+            Some(output)
+        );
+        assert!(!dispatch.has_pending());
+        assert!(dispatch.begin(true, true).is_none());
+        // The user is told the output was not copied.
+        assert!(outage.take_note().is_some_and(|note| {
+            note.contains("did not have focus") && note.contains("cvb repaste")
+        }));
+    }
+
+    #[test]
+    fn focused_output_is_queued_for_publication() {
+        let output = format!(
+            "focused-output-{}-{:?}",
+            std::process::id(),
+            std::time::Instant::now()
+        )
+        .into_bytes();
+        let buffer = crate::clipboard::ClipboardBuffer::new(output.clone());
+        let mut dispatch = ClipboardDispatch::default();
+        let mut outage = ClipboardOutage::default();
+
+        retain_or_dispatch_capture(buffer, true, &mut dispatch, &mut outage).unwrap();
+
+        assert_eq!(
+            dispatch.begin(true, true).map(|(bytes, _)| bytes),
+            Some(output)
+        );
+        assert!(outage.take_note().is_none());
+    }
+
+    #[test]
+    fn deliberate_publications_are_queued_with_explicit_intent() {
+        let requested = format!(
+            "repaste-target-{}-{:?}",
+            std::process::id(),
+            std::time::Instant::now()
+        )
+        .into_bytes();
+        let buffer = crate::clipboard::ClipboardBuffer::new(requested.clone());
+        let mut dispatch = ClipboardDispatch::default();
+
+        publish_explicit_capture(buffer, &mut dispatch).unwrap();
+
+        // A deliberate action publishes without focus evidence and stays
+        // available for repaste.
+        assert_eq!(
+            crate::clipboard::last_copy().map(|last| last.as_bytes().to_vec()),
+            Some(requested.clone())
+        );
+        assert_eq!(
+            dispatch.begin(false, true),
+            Some((requested, crate::clipboard_ipc::PublicationIntent::Explicit))
+        );
     }
 }

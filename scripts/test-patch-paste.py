@@ -161,6 +161,11 @@ class Session:
         self.pid, self.master = pid, master
         fcntl.ioctl(master, 0x5414, struct.pack("HHHH", 24, 100, 0, 0))
         self.read_until_end()
+        # The acting terminal reports focus: a session never assumes it, and
+        # patch reports are automatic publications that need focus evidence.
+        # Sent after session start because raw-mode entry flushes earlier
+        # input.
+        os.write(master, b"\x1b[I")
         self.settle()
 
     # -- terminal plumbing -------------------------------------------------

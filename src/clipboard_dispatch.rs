@@ -1,6 +1,40 @@
 use crate::client::ipc::ClipboardResult;
 use crate::clipboard::ClipboardBuffer;
+use crate::clipboard_ipc::PublicationIntent;
 use std::collections::VecDeque;
+
+/// One capture waiting for (or in) publication, with the intent it must be
+/// published under.
+struct QueuedCapture {
+    buffer: ClipboardBuffer,
+    intent: PublicationIntent,
+}
+
+impl QueuedCapture {
+    fn automatic(buffer: ClipboardBuffer) -> Self {
+        Self {
+            buffer,
+            intent: PublicationIntent::Automatic,
+        }
+    }
+
+    fn explicit(buffer: ClipboardBuffer) -> Self {
+        Self {
+            buffer,
+            intent: PublicationIntent::Explicit,
+        }
+    }
+
+    /// Whether this capture was placed by a deliberate user action.
+    fn explicit_intent(&self) -> bool {
+        matches!(self.intent, PublicationIntent::Explicit)
+    }
+
+    fn needs_chunking(&self) -> bool {
+        crate::clipboard::needs_chunking(&self.buffer)
+            || self.buffer.len() > crate::clipboard_ipc::MAX_TRANSFER_SIZE
+    }
+}
 
 /// Owns the latest capture awaiting native clipboard publication.
 ///
@@ -10,10 +44,10 @@ use std::collections::VecDeque;
 /// a server rejection or uncertain disconnect never replays a started write.
 #[derive(Default)]
 pub(crate) struct ClipboardDispatch {
-    pending: Option<ClipboardBuffer>,
-    ordered: VecDeque<ClipboardBuffer>,
-    in_flight: Option<ClipboardBuffer>,
-    pager_pending: Option<ClipboardBuffer>,
+    pending: Option<QueuedCapture>,
+    ordered: VecDeque<QueuedCapture>,
+    in_flight: Option<QueuedCapture>,
+    pager_pending: Option<QueuedCapture>,
     in_flight_is_pager: bool,
     in_flight_is_ordered: bool,
     chunked_retry_blocked: bool,
@@ -22,15 +56,26 @@ pub(crate) struct ClipboardDispatch {
 impl ClipboardDispatch {
     pub(crate) fn queue(&mut self, buffer: ClipboardBuffer) {
         crate::clipboard::remember(&buffer);
-        self.pending = Some(buffer);
+        self.pending = Some(QueuedCapture::automatic(buffer));
         self.chunked_retry_blocked = false;
     }
 
-    /// Queue a hotkey screen capture. It is published like any capture but is
-    /// not remembered: Ctrl+C at an empty prompt and `cvb repaste` give back
-    /// the last command output, not a screenshot taken since.
+    /// Queue a deliberate user publication (repaste, manual request).
+    /// Explicit intent needs no focus evidence: the service admits it under
+    /// the explicit-intent policy of the authenticated session. A newer
+    /// deliberate action replaces an older one still waiting.
+    pub(crate) fn queue_explicit(&mut self, buffer: ClipboardBuffer) {
+        crate::clipboard::remember(&buffer);
+        self.pending = Some(QueuedCapture::explicit(buffer));
+        self.chunked_retry_blocked = false;
+    }
+
+    /// Queue a hotkey screen capture. A deliberate global action: published
+    /// through the explicit-intent policy, and not remembered — Ctrl+C at an
+    /// empty prompt and `cvb repaste` give back the last command output, not a
+    /// screenshot taken since.
     pub(crate) fn queue_screenshot(&mut self, buffer: ClipboardBuffer) {
-        self.pending = Some(buffer);
+        self.pending = Some(QueuedCapture::explicit(buffer));
         self.chunked_retry_blocked = false;
     }
 
@@ -42,31 +87,53 @@ impl ClipboardDispatch {
         if let Some(pending) = self.pending.take() {
             self.ordered.push_back(pending);
         }
-        self.ordered.push_back(buffer);
+        self.ordered.push_back(QueuedCapture::automatic(buffer));
         self.chunked_retry_blocked = false;
     }
 
     /// Take a pending oversized capture for the nonblocking interactive
     /// chunk pager, which now owns key handling in the proxy poll loop.
-    pub(crate) fn take_chunked_pending(&mut self) -> Option<ClipboardBuffer> {
+    pub(crate) fn take_chunked_pending(&mut self) -> Option<(ClipboardBuffer, PublicationIntent)> {
         if self.in_flight.is_some() || self.chunked_retry_blocked {
             return None;
         }
-        let oversized = self.pending.as_ref().is_some_and(|buffer| {
-            crate::clipboard::needs_chunking(buffer)
-                || buffer.len() > crate::clipboard_ipc::MAX_TRANSFER_SIZE
-        });
+        let oversized = self
+            .pending
+            .as_ref()
+            .is_some_and(|queued| queued.needs_chunking());
         if !oversized {
             return None;
         }
-        self.pending.take()
+        self.pending
+            .take()
+            .map(|queued| (queued.buffer, queued.intent))
+    }
+
+    /// Whether the pending capture is an oversized deliberate action that
+    /// must reach the interactive pager even without focus evidence.
+    pub(crate) fn has_chunked_explicit_pending(&self) -> bool {
+        self.in_flight.is_none()
+            && !self.chunked_retry_blocked
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|queued| queued.explicit_intent() && queued.needs_chunking())
+    }
+
+    /// Re-queue a capture under its original intent (a failed pager start).
+    pub(crate) fn queue_with_intent(&mut self, buffer: ClipboardBuffer, intent: PublicationIntent) {
+        match intent {
+            PublicationIntent::Automatic => self.queue(buffer),
+            PublicationIntent::Explicit => self.queue_explicit(buffer),
+        }
     }
 
     /// Queue one pager part ahead of ordinary captures. Pager parts are never
-    /// coalesced or replaced by a newer capture.
-    pub(crate) fn queue_pager_chunk(&mut self, buffer: ClipboardBuffer) {
+    /// coalesced or replaced by a newer capture, and keep the intent of the
+    /// capture the pager is publishing.
+    pub(crate) fn queue_pager_chunk(&mut self, buffer: ClipboardBuffer, intent: PublicationIntent) {
         debug_assert!(self.pager_pending.is_none());
-        self.pager_pending = Some(buffer);
+        self.pager_pending = Some(QueuedCapture { buffer, intent });
     }
 
     /// A capture or ordered report is waiting for publication.
@@ -91,10 +158,15 @@ impl ClipboardDispatch {
     }
 
     /// Retain a failed pager's original capture only when no newer capture
-    /// arrived while the user was navigating it.
-    pub(crate) fn retain_failed_pager(&mut self, buffer: ClipboardBuffer) {
+    /// arrived while the user was navigating it. The original keeps the
+    /// intent of the capture the pager was publishing.
+    pub(crate) fn retain_failed_pager(
+        &mut self,
+        buffer: ClipboardBuffer,
+        intent: PublicationIntent,
+    ) {
         if self.pending.is_none() {
-            self.pending = Some(buffer);
+            self.pending = Some(QueuedCapture { buffer, intent });
             self.chunked_retry_blocked = true;
         }
     }
@@ -107,34 +179,77 @@ impl ClipboardDispatch {
         self.chunked_retry_blocked = false;
     }
 
-    /// Move the latest pending capture into the in-flight slot when the
-    /// session is registered and the terminal is eligible to publish.
-    /// Returns a separate byte vector for SessionClient ownership.
-    pub(crate) fn begin(&mut self, focused: bool, registered: bool) -> Option<Vec<u8>> {
-        if !focused || !registered || self.in_flight.is_some() {
+    /// Move the next eligible publication into the in-flight slot when the
+    /// session is registered. An explicit publication needs no focus
+    /// evidence; an automatic capture additionally requires confirmed
+    /// publication eligibility. Returns the bytes to send and the intent
+    /// they must be declared with.
+    pub(crate) fn begin(
+        &mut self,
+        focused: bool,
+        registered: bool,
+    ) -> Option<(Vec<u8>, PublicationIntent)> {
+        if !registered || self.in_flight.is_some() {
             return None;
         }
         if self.chunked_retry_blocked
-            && self.pending.as_ref().is_some_and(|buffer| {
-                crate::clipboard::needs_chunking(buffer)
-                    || buffer.len() > crate::clipboard_ipc::MAX_TRANSFER_SIZE
-            })
+            && self.pending.as_ref().is_some_and(|queued| queued.needs_chunking())
         {
             return None;
         }
 
-        let (buffer, is_pager, is_ordered) = if let Some(buffer) = self.pager_pending.take() {
-            (buffer, true, false)
-        } else if let Some(buffer) = self.ordered.pop_front() {
-            (buffer, false, true)
-        } else {
-            (self.pending.take()?, false, false)
-        };
+        let eligible =
+            |queued: &QueuedCapture| matches!(queued.intent, PublicationIntent::Explicit) || focused;
+
+        let (queued, is_pager, is_ordered) =
+            if self.pager_pending.as_ref().is_some_and(eligible) {
+                (self.pager_pending.take().expect("checked above"), true, false)
+            } else if self.ordered.front().is_some_and(eligible) {
+                (
+                    self.ordered.pop_front().expect("checked above"),
+                    false,
+                    true,
+                )
+            } else if self.pending.as_ref().is_some_and(eligible) {
+                (self.pending.take().expect("checked above"), false, false)
+            } else {
+                return None;
+            };
+
+        let QueuedCapture { buffer, intent } = queued;
         let bytes = buffer.as_bytes().to_vec();
-        self.in_flight = Some(buffer);
+        self.in_flight = Some(QueuedCapture { buffer, intent });
         self.in_flight_is_pager = is_pager;
         self.in_flight_is_ordered = is_ordered;
-        Some(bytes)
+        Some((bytes, intent))
+    }
+
+    /// The owner's deferred-output policy: when the focus generation ends,
+    /// waiting automatic publications are dropped from the queue — they were
+    /// remembered when queued and stay available for explicit repaste, but
+    /// are never published automatically on a later focus return. Deliberate
+    /// publications are not focus-bound and are retained.
+    ///
+    /// Returns whether any automatic publication was dropped.
+    pub(crate) fn automatic_focus_lost(&mut self) -> bool {
+        let mut dropped = false;
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|queued| !queued.explicit_intent())
+        {
+            self.pending = None;
+            dropped = true;
+        }
+        if self
+            .ordered
+            .iter()
+            .any(|queued| !queued.explicit_intent())
+        {
+            self.ordered.retain(|queued| queued.explicit_intent());
+            dropped = true;
+        }
+        dropped
     }
 
     /// Complete the one active transfer. Only an acknowledged write is
@@ -148,10 +263,10 @@ impl ClipboardDispatch {
             Ok(ClipboardResult::Write) => {
                 self.in_flight_is_pager = false;
                 self.in_flight_is_ordered = false;
-                let buffer = self.in_flight.take().ok_or_else(|| {
+                let queued = self.in_flight.take().ok_or_else(|| {
                     "clipboard write completed without an in-flight capture".to_string()
                 })?;
-                crate::clipboard::note_published(&buffer);
+                crate::clipboard::note_published(&queued.buffer);
                 Ok(())
             }
             Ok(ClipboardResult::Read(_)) | Ok(ClipboardResult::Restore) => {
@@ -188,17 +303,17 @@ impl ClipboardDispatch {
     }
 
     fn restore_in_flight(&mut self) {
-        let buffer = self.in_flight.take();
+        let queued = self.in_flight.take();
         if self.in_flight_is_pager {
-            self.pager_pending = buffer;
-        } else if self.in_flight_is_ordered {
-            if let Some(buffer) = buffer {
-                self.ordered.push_front(buffer);
-            }
-        } else if let Some(buffer) = buffer
+            self.pager_pending = queued;
+        } else if self.in_flight_is_ordered
+            && let Some(queued) = queued
+        {
+            self.ordered.push_front(queued);
+        } else if let Some(queued) = queued
             && self.pending.is_none()
         {
-            self.pending = Some(buffer);
+            self.pending = Some(queued);
         }
         self.in_flight_is_pager = false;
         self.in_flight_is_ordered = false;
@@ -206,12 +321,14 @@ impl ClipboardDispatch {
 
     #[cfg(test)]
     fn pending_bytes(&self) -> Option<&[u8]> {
-        self.pending.as_ref().map(ClipboardBuffer::as_bytes)
+        self.pending.as_ref().map(|queued| queued.buffer.as_bytes())
     }
 
     #[cfg(test)]
     fn in_flight_bytes(&self) -> Option<&[u8]> {
-        self.in_flight.as_ref().map(ClipboardBuffer::as_bytes)
+        self.in_flight
+            .as_ref()
+            .map(|queued| queued.buffer.as_bytes())
     }
 }
 
@@ -220,9 +337,14 @@ mod tests {
     use super::ClipboardDispatch;
     use crate::client::ipc::ClipboardResult;
     use crate::clipboard::ClipboardBuffer;
+    use crate::clipboard_ipc::PublicationIntent;
 
     fn buffer(bytes: &[u8]) -> ClipboardBuffer {
         ClipboardBuffer::new(bytes.to_vec())
+    }
+
+    fn automatic(bytes: &[u8]) -> Option<(Vec<u8>, PublicationIntent)> {
+        Some((bytes.to_vec(), PublicationIntent::Automatic))
     }
 
     #[test]
@@ -233,9 +355,64 @@ mod tests {
         assert!(dispatch.begin(false, true).is_none());
         assert!(dispatch.begin(true, false).is_none());
         assert_eq!(dispatch.pending_bytes(), Some(b"capture".as_slice()));
-        assert_eq!(dispatch.begin(true, true), Some(b"capture".to_vec()));
+        assert_eq!(dispatch.begin(true, true), automatic(b"capture"));
         assert!(dispatch.pending_bytes().is_none());
         assert_eq!(dispatch.in_flight_bytes(), Some(b"capture".as_slice()));
+    }
+
+    #[test]
+    fn explicit_publication_needs_no_focus_evidence() {
+        let mut dispatch = ClipboardDispatch::default();
+        dispatch.queue_explicit(buffer(b"deliberate"));
+
+        assert_eq!(
+            dispatch.begin(false, true),
+            Some((b"deliberate".to_vec(), PublicationIntent::Explicit))
+        );
+        // Registration is still required: the service must know the session.
+        let mut dispatch = ClipboardDispatch::default();
+        dispatch.queue_explicit(buffer(b"deliberate"));
+        assert!(dispatch.begin(false, false).is_none());
+    }
+
+    #[test]
+    fn a_newer_deliberate_action_replaces_an_older_waiting_one() {
+        let mut dispatch = ClipboardDispatch::default();
+        dispatch.queue_explicit(buffer(b"first request"));
+        dispatch.queue_explicit(buffer(b"second request"));
+
+        assert_eq!(
+            dispatch.begin(true, true),
+            Some((b"second request".to_vec(), PublicationIntent::Explicit))
+        );
+    }
+
+    #[test]
+    fn focus_loss_drops_waiting_automatic_publications_but_not_explicit_ones() {
+        let mut dispatch = ClipboardDispatch::default();
+        dispatch.queue(buffer(b"automatic"));
+        dispatch.queue_ordered(buffer(b"ordered report"));
+        dispatch.queue_explicit(buffer(b"deliberate"));
+
+        assert!(dispatch.automatic_focus_lost());
+        assert_eq!(dispatch.pending_bytes(), Some(b"deliberate".as_slice()));
+        assert!(!dispatch.has_ordered_pending());
+
+        // The retained deliberate action still publishes without focus.
+        assert_eq!(
+            dispatch.begin(false, true),
+            Some((b"deliberate".to_vec(), PublicationIntent::Explicit))
+        );
+    }
+
+    #[test]
+    fn focus_loss_without_waiting_publications_reports_nothing_dropped() {
+        let mut dispatch = ClipboardDispatch::default();
+        assert!(!dispatch.automatic_focus_lost());
+
+        dispatch.queue_explicit(buffer(b"deliberate"));
+        assert!(!dispatch.automatic_focus_lost());
+        assert_eq!(dispatch.pending_bytes(), Some(b"deliberate".as_slice()));
     }
 
     #[test]
@@ -243,7 +420,7 @@ mod tests {
         let mut dispatch = ClipboardDispatch::default();
         dispatch.queue(buffer(b"first"));
 
-        assert_eq!(dispatch.begin(true, true), Some(b"first".to_vec()));
+        assert_eq!(dispatch.begin(true, true), automatic(b"first"));
         dispatch.queue(buffer(b"second"));
 
         assert!(dispatch.begin(true, true).is_none());
@@ -262,7 +439,7 @@ mod tests {
 
         assert!(dispatch.in_flight_bytes().is_none());
         assert_eq!(dispatch.pending_bytes(), Some(b"second".as_slice()));
-        assert_eq!(dispatch.begin(true, true), Some(b"second".to_vec()));
+        assert_eq!(dispatch.begin(true, true), automatic(b"second"));
     }
 
     #[test]
@@ -337,34 +514,50 @@ mod tests {
     fn pager_chunk_is_prioritized_without_replacing_newer_capture() {
         let mut dispatch = ClipboardDispatch::default();
         dispatch.queue(buffer(b"newer capture"));
-        dispatch.queue_pager_chunk(buffer(b"pager part"));
+        dispatch.queue_pager_chunk(buffer(b"pager part"), PublicationIntent::Automatic);
 
-        assert_eq!(dispatch.begin(true, true), Some(b"pager part".to_vec()));
+        assert_eq!(dispatch.begin(true, true), automatic(b"pager part"));
         assert!(dispatch.in_flight_is_pager());
         assert_eq!(dispatch.pending_bytes(), Some(b"newer capture".as_slice()));
 
         dispatch.complete(Ok(ClipboardResult::Write)).unwrap();
         assert!(!dispatch.in_flight_is_pager());
-        assert_eq!(dispatch.begin(true, true), Some(b"newer capture".to_vec()));
+        assert_eq!(dispatch.begin(true, true), automatic(b"newer capture"));
+    }
+
+    #[test]
+    fn explicit_pager_parts_publish_while_an_automatic_pager_part_waits_for_focus() {
+        let mut dispatch = ClipboardDispatch::default();
+        dispatch.queue_pager_chunk(buffer(b"repaste part"), PublicationIntent::Explicit);
+
+        assert_eq!(
+            dispatch.begin(false, true),
+            Some((b"repaste part".to_vec(), PublicationIntent::Explicit))
+        );
+
+        let mut dispatch = ClipboardDispatch::default();
+        dispatch.queue_pager_chunk(buffer(b"capture part"), PublicationIntent::Automatic);
+        assert!(dispatch.begin(false, true).is_none());
+        assert!(dispatch.has_pager_pending());
     }
 
     #[test]
     fn failed_pager_transfer_restores_only_the_pager_part() {
         let mut dispatch = ClipboardDispatch::default();
-        dispatch.queue_pager_chunk(buffer(b"part"));
-        assert_eq!(dispatch.begin(true, true), Some(b"part".to_vec()));
+        dispatch.queue_pager_chunk(buffer(b"part"), PublicationIntent::Automatic);
+        assert_eq!(dispatch.begin(true, true), automatic(b"part"));
 
         dispatch.transfer_failed();
 
         assert!(dispatch.has_pager_pending());
-        assert_eq!(dispatch.begin(true, true), Some(b"part".to_vec()));
+        assert_eq!(dispatch.begin(true, true), automatic(b"part"));
         assert!(dispatch.in_flight_is_pager());
     }
 
     #[test]
     fn disconnect_discards_uncertain_pager_part_but_keeps_newer_capture() {
         let mut dispatch = ClipboardDispatch::default();
-        dispatch.queue_pager_chunk(buffer(b"uncertain part"));
+        dispatch.queue_pager_chunk(buffer(b"uncertain part"), PublicationIntent::Automatic);
         dispatch.begin(true, true).unwrap();
         dispatch.queue(buffer(b"newer capture"));
 
@@ -379,17 +572,17 @@ mod tests {
     fn failed_pager_does_not_replace_a_newer_pending_capture() {
         let mut dispatch = ClipboardDispatch::default();
         dispatch.queue(buffer(b"newer"));
-        dispatch.retain_failed_pager(buffer(b"original oversized capture"));
+        dispatch.retain_failed_pager(buffer(b"original oversized capture"), PublicationIntent::Automatic);
 
         assert_eq!(dispatch.pending_bytes(), Some(b"newer".as_slice()));
-        assert_eq!(dispatch.begin(true, true), Some(b"newer".to_vec()));
+        assert_eq!(dispatch.begin(true, true), automatic(b"newer"));
     }
 
     #[test]
     fn failed_pager_retains_original_only_when_no_newer_capture_exists() {
         let mut dispatch = ClipboardDispatch::default();
         let oversized = buffer(&vec![b'x'; crate::clipboard_ipc::MAX_TRANSFER_SIZE + 1]);
-        dispatch.retain_failed_pager(oversized);
+        dispatch.retain_failed_pager(oversized, PublicationIntent::Automatic);
 
         assert!(dispatch.begin(true, true).is_none());
         dispatch.retry_chunked();
@@ -416,13 +609,13 @@ mod tests {
         dispatch.queue_ordered(buffer(b"review bundle"));
         dispatch.queue(buffer(b"newer terminal capture"));
 
-        assert_eq!(dispatch.begin(true, true), Some(b"failure report".to_vec()));
+        assert_eq!(dispatch.begin(true, true), automatic(b"failure report"));
         dispatch.complete(Ok(ClipboardResult::Write)).unwrap();
-        assert_eq!(dispatch.begin(true, true), Some(b"review bundle".to_vec()));
+        assert_eq!(dispatch.begin(true, true), automatic(b"review bundle"));
         dispatch.complete(Ok(ClipboardResult::Write)).unwrap();
         assert_eq!(
             dispatch.begin(true, true),
-            Some(b"newer terminal capture".to_vec())
+            automatic(b"newer terminal capture")
         );
     }
 
@@ -432,11 +625,11 @@ mod tests {
         dispatch.queue_ordered(buffer(b"first report"));
         dispatch.queue_ordered(buffer(b"second report"));
 
-        assert_eq!(dispatch.begin(true, true), Some(b"first report".to_vec()));
+        assert_eq!(dispatch.begin(true, true), automatic(b"first report"));
         dispatch.transfer_failed();
-        assert_eq!(dispatch.begin(true, true), Some(b"first report".to_vec()));
+        assert_eq!(dispatch.begin(true, true), automatic(b"first report"));
         dispatch.complete(Ok(ClipboardResult::Write)).unwrap();
-        assert_eq!(dispatch.begin(true, true), Some(b"second report".to_vec()));
+        assert_eq!(dispatch.begin(true, true), automatic(b"second report"));
     }
 
     #[test]
@@ -465,6 +658,10 @@ mod tests {
             crate::clipboard::last_copy().map(|last| last.as_bytes().to_vec()),
             Some(screenshot.clone().into_bytes())
         );
-        assert_eq!(dispatch.begin(true, true), Some(screenshot.into_bytes()));
+        // A deliberate global action: explicit intent, no focus needed.
+        assert_eq!(
+            dispatch.begin(false, true),
+            Some((screenshot.into_bytes(), PublicationIntent::Explicit))
+        );
     }
 }

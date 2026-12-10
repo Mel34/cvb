@@ -297,11 +297,19 @@ impl PublicationEpoch {
 /// Terminal sessions only publish focus *evidence*: asynchronous reports in
 /// the shared registry. Authorization is a separate, service-owned grant,
 /// minted only after the requesting session is authenticated, and bound to
-/// that registered session and to one focus generation. The grant travels
-/// with a request through every asynchronous queue and is revalidated at the
-/// native selection boundary. It is never refreshed: once focus is lost —
-/// or lost and regained — the bound generation is gone, and the publication
-/// must be rejected rather than re-authorized from newer evidence.
+/// that registered session. The grant travels with a request through every
+/// asynchronous queue and is revalidated at the native selection boundary.
+/// It is never refreshed: once its binding is gone, the publication must be
+/// rejected rather than re-authorized from newer evidence.
+///
+/// An automatic capture is additionally bound to one focus generation: a
+/// focus loss — or a loss followed by reacquisition — ends that generation,
+/// and a queued request can never adopt the new one.
+///
+/// A deliberate user action (repaste, manual request, screen capture,
+/// standalone copy) is bound through the explicit-intent policy instead: it
+/// needs no focus generation and keeps its authorization as long as the
+/// session lives.
 ///
 /// Because terminal focus reports are asynchronous, revalidation proves the
 /// evidence at the moment of the check; it cannot prove the compositor's
@@ -313,9 +321,21 @@ pub struct PublicationGrant {
     /// Set when the registered session retires, so a queued publication can
     /// never outlive its session.
     retired: Arc<AtomicBool>,
-    epoch: PublicationEpoch,
-    /// The registry the epoch was observed from.
-    dir: PathBuf,
+    binding: GrantBinding,
+}
+
+#[allow(dead_code)]
+#[derive(Clone)]
+enum GrantBinding {
+    /// Automatic publication: one independently observed focus generation.
+    FocusGeneration {
+        epoch: PublicationEpoch,
+        /// The registry the epoch was observed from.
+        dir: PathBuf,
+    },
+    /// Deliberate user action declared by the session under the
+    /// explicit-intent policy.
+    ExplicitIntent,
 }
 
 #[allow(dead_code)]
@@ -332,29 +352,53 @@ impl PublicationGrant {
         Self {
             session_id,
             retired,
-            epoch,
-            dir,
+            binding: GrantBinding::FocusGeneration { epoch, dir },
         }
     }
 
-    /// Whether both binding conditions still hold: the registered session is
-    /// still alive, and the focus generation that authorized publication is
-    /// still current. Missing, malformed, stale or conflicting evidence
-    /// denies publication.
+    /// Mints an authorization for a deliberate user action. Explicit intent
+    /// publishes without focus evidence; declaring it is the authenticated
+    /// session's statement that the user asked for the publication, so it
+    /// is reserved for explicit actions and never attached to automatic
+    /// output.
+    pub fn new_explicit(session_id: u64, retired: Arc<AtomicBool>) -> Self {
+        Self {
+            session_id,
+            retired,
+            binding: GrantBinding::ExplicitIntent,
+        }
+    }
+
+    /// Whether the binding still holds: the registered session is still
+    /// alive, and — for an automatic publication — the focus generation
+    /// that authorized it is still current. Missing, malformed, stale or
+    /// conflicting evidence denies publication.
     pub fn remains_authorized(&self) -> bool {
         if self.retired.load(Ordering::Acquire) {
             return false;
         }
-        self.epoch.remains_current_at(&self.dir)
+        match &self.binding {
+            GrantBinding::ExplicitIntent => true,
+            GrantBinding::FocusGeneration { epoch, dir } => epoch.remains_current_at(dir),
+        }
+    }
+
+    /// Whether this grant was minted under the explicit-intent policy.
+    pub fn is_explicit(&self) -> bool {
+        matches!(self.binding, GrantBinding::ExplicitIntent)
     }
 
     pub fn session_id(&self) -> u64 {
         self.session_id
     }
 
-    /// The registered session's process; for diagnostics only.
-    pub fn pid(&self) -> u32 {
-        self.epoch.pid
+    /// The registered session's process, for diagnostics only. Explicit
+    /// intent grants are not bound to a process's focus evidence.
+    pub fn pid(&self) -> Option<u32> {
+        match &self.binding {
+            GrantBinding::ExplicitIntent => None,
+            GrantBinding::FocusGeneration { epoch, .. } => Some(epoch.pid),
+        }
     }
 }
 
@@ -815,6 +859,7 @@ mod tests {
         let retired = Arc::new(AtomicBool::new(false));
         let grant = PublicationGrant::new(7, Arc::clone(&retired), epoch, dir.clone());
         assert!(grant.remains_authorized());
+        assert!(!grant.is_explicit());
 
         retired.store(true, Ordering::Release);
         assert!(
@@ -823,6 +868,28 @@ mod tests {
         );
 
         drop(registry);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_intent_publishes_without_focus_evidence() {
+        let dir = temp_dir("grant-explicit");
+        let retired = Arc::new(AtomicBool::new(false));
+        let grant = PublicationGrant::new_explicit(9, Arc::clone(&retired));
+        assert!(grant.is_explicit());
+        assert!(grant.remains_authorized());
+        assert_eq!(grant.pid(), None);
+
+        // Focus loss and conflicting registry state cannot end an explicit
+        // authorization; only session retirement can.
+        let mut other = FocusRegistry::with_dir(dir.clone(), std::process::id()).unwrap();
+        other.handle(FocusEvent::In);
+        other.handle(FocusEvent::Out);
+        drop(other);
+        assert!(grant.remains_authorized());
+
+        retired.store(true, Ordering::Release);
+        assert!(!grant.remains_authorized());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -726,10 +726,14 @@ impl Owner {
         let marker = publication_marker()?;
 
         if !grant.remains_authorized() {
+            let pid = grant
+                .pid()
+                .map(|pid| pid.to_string())
+                .unwrap_or_else(|| "unknown".to_string());
             eprintln!(
                 "CVB_SERVICE event=publication_denied session={} pid={} phase=selection_boundary",
                 grant.session_id(),
-                grant.pid()
+                pid
             );
             // Nothing has been created yet: no data source, no selection,
             // no publication resources are left behind.

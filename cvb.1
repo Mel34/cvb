@@ -56,7 +56,11 @@ Start a resident CVB Bash session. The Bash wrapper must have been sourced (see 
 
 Commands entered in the session are captured when they complete. Their visible terminal output is copied to the Wayland clipboard.
 
-A session copies to the clipboard only while its terminal window has keyboard focus. Output that completes while the window is unfocused is kept and copied when the window regains focus; a newer capture replaces an older one that was still waiting.
+A session copies to the clipboard only while its terminal window has confirmed keyboard focus. Output that completes while the window is unfocused is not copied: it is kept in the session and never published automatically on a later focus return; run
+.B "cvb repaste"
+to copy it. A newer capture replaces an older one that was still waiting. Deliberate actions
+.RB ( "cvb repaste" ", " "cvb man" ", the screen-capture hotkey, standalone copies)
+publish through the session's explicit-intent policy without a focus check.
 
 The active session is indicated by a red dot in the shell prompt. The session ends with the shell's own
 .BR exit .
@@ -214,13 +218,15 @@ CVB asks the terminal for focus reports (DECSET 1004) and handles them itself; t
 Each session records its focus state in
 .IR $XDG_RUNTIME_DIR/cvb/focus/ .
 A session that cannot read or write that directory answers anyway.
-A new session counts as focused, so a terminal that sends no focus reports needs
-.BR CVB_FOCUS=off .
+A new session does not count as focused: it waits for its terminal's first focus-in report before any automatic copy, so a terminal that sends no focus reports never publishes output automatically (captures are kept for
+.BR "cvb repaste" "; "
+deliberate actions still copy).
 .TP
 .B CVB_FOCUS
 Set to
 .B off
-(also 0, false, no) to turn focus tracking off: every session answers the hotkey and copies its output when it completes.
+(also 0, false, no) to turn focus tracking off: every session answers the hotkey and deliberate actions copy through the explicit-intent policy, but automatic output copies are denied and kept for
+.BR "cvb repaste" .
 .SH FILE BRIDGING
 An existing filesystem path takes precedence over an external command.
 .PP

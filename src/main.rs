@@ -192,6 +192,8 @@ fn run_man() -> ! {
     }
 
     // Outside a running session there is no proxy to coordinate publication.
+    // The user invoked cvb directly: a deliberate action, published under the
+    // explicit-intent policy.
     let text = match context::get_context_initialization() {
         Ok(text) => text,
         Err(error) => {
@@ -201,7 +203,7 @@ fn run_man() -> ! {
     };
 
     let buffer = clipboard::ClipboardBuffer::new(text.into_bytes());
-    match clipboard::process_with_service(&buffer) {
+    match clipboard::process_with_service(&buffer, clipboard_ipc::PublicationIntent::Explicit) {
         Ok(()) => std::process::exit(0),
         Err(error) => {
             eprintln!("{error}");
@@ -328,7 +330,9 @@ fn target_paths(args: &[String]) -> Option<Vec<std::path::PathBuf>> {
 pub(crate) fn bridge_paths(paths: &[std::path::PathBuf]) -> Result<(), String> {
     let (contents, _message) = build_bridge_output(paths)?;
     let buffer = clipboard::ClipboardBuffer::new(contents);
-    clipboard::process_with_service(&buffer)?;
+    // The user asked cvb to copy these paths: a deliberate action under the
+    // explicit-intent policy.
+    clipboard::process_with_service(&buffer, clipboard_ipc::PublicationIntent::Explicit)?;
     Ok(())
 }
 

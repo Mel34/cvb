@@ -188,22 +188,31 @@ pub(crate) fn last_copy() -> Option<ClipboardBuffer> {
         .map(ClipboardBuffer::new)
 }
 
-/// Publish a one-shot CLI capture through the authenticated native service.
+/// Publish a one-shot capture through the authenticated native service.
 /// The interactive PTY path uses ClipboardDispatch and never blocks on IPC.
-pub(crate) fn process_with_service(buffer: &ClipboardBuffer) -> Result<(), String> {
+///
+/// Standalone CLI copies (`cvb man`, `cvb <PATH>...` outside a session) are
+/// deliberate user actions and publish under the explicit-intent policy.
+/// The proxy's shutdown finalization is an automatic capture and needs the
+/// service's focus-generation authorization.
+pub(crate) fn process_with_service(
+    buffer: &ClipboardBuffer,
+    intent: crate::clipboard_ipc::PublicationIntent,
+) -> Result<(), String> {
     remember(buffer);
     let client = std::cell::RefCell::new(SessionClient::connect_blocking()?);
     process_with(
         buffer,
         configured_copy_limit(),
-        |part| copy_to_clipboard_with_service(&client, part),
-        |chunks| copy_chunk_sequence_with_service(chunks, &client).map(|_| ()),
+        |part| copy_to_clipboard_with_service(&client, part, intent),
+        |chunks| copy_chunk_sequence_with_service(chunks, &client, intent).map(|_| ()),
     )
 }
 
 fn copy_chunk_sequence_with_service(
     chunks: &[String],
     client: &std::cell::RefCell<SessionClient>,
+    intent: crate::clipboard_ipc::PublicationIntent,
 ) -> Result<ChunkSequenceOutcome, String> {
     use std::os::fd::AsFd;
 
@@ -212,7 +221,7 @@ fn copy_chunk_sequence_with_service(
 
     copy_chunk_sequence_with_outcome(
         chunks,
-        |part| copy_to_clipboard_with_service(client, part),
+        |part| copy_to_clipboard_with_service(client, part, intent),
         || {
             let first = read_stdin_byte()?;
             Ok(decode_chunk_key(first, || {
@@ -952,17 +961,19 @@ pub(crate) fn intercept_report_paste(body: &[u8]) -> bool {
 fn write_clipboard(
     client: &std::cell::RefCell<SessionClient>,
     buffer: &ClipboardBuffer,
+    intent: crate::clipboard_ipc::PublicationIntent,
 ) -> Result<(), String> {
     client
         .borrow_mut()
-        .write_text_blocking(buffer.as_bytes().to_vec())
+        .write_text_blocking(buffer.as_bytes().to_vec(), intent)
 }
 
 fn copy_to_clipboard_with_service(
     client: &std::cell::RefCell<SessionClient>,
     buffer: &ClipboardBuffer,
+    intent: crate::clipboard_ipc::PublicationIntent,
 ) -> Result<(), String> {
-    write_clipboard(client, buffer)?;
+    write_clipboard(client, buffer, intent)?;
     note_published(buffer);
     Ok(())
 }

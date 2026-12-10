@@ -1,6 +1,6 @@
 # Clipboard focus integrity
 
-Status: design checkpoint; implementation and native qualification pending.
+Status: batches 1–3 implemented; native qualification (batch 4) pending.
 Date: 2026-12-10
 
 ## Problem
@@ -31,14 +31,14 @@ One shared service-owned publication authority for all clipboard mutations. Auto
 
 Cover normal captures, command blocks, ordered reports, pager chunks, repaste, recovery, shutdown, screen capture, file bridging and manual publication, including standalone commands. Explicit user actions require appropriate evidence of intent through the same authority; preserve deliberate global hotkey semantics without a general bypass. Clipboard reads do not require mutation authorization.
 
-Open owner decision: recommend retaining old deferred output for explicit repaste instead of automatically publishing on focus regain. Earlier policy allowed deferred publication on regain; do not silently change that policy. Resolve before implementation of deferred dispatch.
+Resolved owner decision (2026-12-10): deferred output is never published automatically when focus returns. Output rejected or never queued for publication is retained locally for explicit repaste. Explicit repaste requires fresh publication authorization — each explicit request is admitted anew by the service. An existing publication grant is never refreshed, and a publication with an uncertain outcome is never replayed automatically. Deliberate global publication actions (screen-capture hotkey, manual requests, standalone CLI copies) are preserved through a separate explicit-intent policy: the authenticated session declares the user's intent, and the service authorizes that declaration without focus evidence; automatic captures can never declare it.
 
 ## Implementation batches
 
-1. Complete audit and establish focus evidence and shared ownership. Remove fail-open defaults and distinguish unknown from confirmed focus. Determine how initial focus can be established without assuming it.
-2. Add service-owned authorization and revocation. Bind requests to session identity, intent and focus generation. Revalidate at the native selection boundary, including queued operations. Define definite rejection versus uncertain outcome.
-3. Migrate all publication paths to the shared authority. Remove independent automatic publication bypasses. Preserve local capture, explicit operations and pager behaviour. Resolve the deferred-output policy with the owner.
-4. Add regression coverage and run complete native qualification. Keep the changes in one PR; do not merge without owner approval.
+1. Complete audit and establish focus evidence and shared ownership. Remove fail-open defaults and distinguish unknown from confirmed focus. Determine how initial focus can be established without assuming it. — Done: the proxy starts without confirmed focus, rejects conflicting claims and invalidates evidence when reporting is interrupted or the mode changes.
+2. Add service-owned authorization and revocation. Bind requests to session identity, intent and focus generation. Revalidate at the native selection boundary, including queued operations. Define definite rejection versus uncertain outcome. — Done: every production write and restore is bound to a `PublicationGrant` (registered session + focus generation, or explicit intent), revalidated after assembly and at the selection boundary; a definite `STATUS_UNAUTHORIZED` rejection tells the proxy a publication never happened.
+3. Migrate all publication paths to the shared authority. Remove independent automatic publication bypasses. Preserve local capture, explicit operations and pager behaviour. — Done: command captures, command blocks, ordered reports, pager parts and shutdown finalization publish as automatic intent; repaste (control and Ctrl+C), the manual request, the screen-capture hotkey and standalone CLI copies publish as explicit intent; deferred output is retained locally instead of published on focus regain.
+4. Add regression coverage and run complete native qualification. Keep the changes in one PR; do not merge without owner approval. — Pending.
 
 ## Acceptance
 

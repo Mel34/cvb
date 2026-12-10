@@ -434,7 +434,14 @@ impl SessionClient {
 
     /// Start one authenticated clipboard write without constructing a second
     /// full-size framed copy. At most one bounded chunk frame is queued.
-    pub(crate) fn start_clipboard_write(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+    /// The intent byte declares whether this publication is an automatic
+    /// capture or a deliberate user action; the service admits them under
+    /// different policies.
+    pub(crate) fn start_clipboard_write(
+        &mut self,
+        bytes: Vec<u8>,
+        intent: clipboard_ipc::PublicationIntent,
+    ) -> Result<(), String> {
         self.ensure_transfer_available()?;
         if bytes.len() > clipboard_ipc::MAX_TRANSFER_SIZE {
             return Err("clipboard transfer exceeds maximum size".into());
@@ -445,9 +452,10 @@ impl SessionClient {
             .ok_or_else(|| "CVB master IPC session has no authentication token".to_string())?;
         let length = u32::try_from(bytes.len())
             .map_err(|_| "clipboard transfer length exceeds protocol range".to_string())?;
-        let mut payload = Vec::with_capacity(TOKEN_SIZE + 4);
+        let mut payload = Vec::with_capacity(TOKEN_SIZE + 5);
         payload.extend_from_slice(&token);
         payload.extend_from_slice(&length.to_be_bytes());
+        payload.push(intent.wire());
         self.write_buffer =
             encode_frame(clipboard_ipc::CLIPBOARD_WRITE_BEGIN, request_id, &payload)?;
         self.write_offset = 0;
@@ -495,8 +503,12 @@ impl SessionClient {
     }
 
     /// Publish text and wait for the native service's publication acknowledgement.
-    pub(crate) fn write_text_blocking(&mut self, bytes: Vec<u8>) -> Result<(), String> {
-        self.start_clipboard_write(bytes)?;
+    pub(crate) fn write_text_blocking(
+        &mut self,
+        bytes: Vec<u8>,
+        intent: clipboard_ipc::PublicationIntent,
+    ) -> Result<(), String> {
+        self.start_clipboard_write(bytes, intent)?;
         match self.wait_for_clipboard_result()? {
             ClipboardResult::Write => Ok(()),
             ClipboardResult::Read(_) | ClipboardResult::Restore => {
@@ -1205,6 +1217,11 @@ mod tests {
                 stream.write_all(fragment).unwrap();
                 thread::sleep(Duration::from_millis(1));
             }
+            // Hold the connection open until the client is done: the
+            // client must not observe the server's close while it is still
+            // reading the fragmented registration response.
+            let mut byte = [0u8; 1];
+            let _ = stream.read(&mut byte);
         });
 
         let mut client = SessionClient::connect_at(&path).unwrap();
@@ -1287,8 +1304,14 @@ mod tests {
             assert_eq!(begin.operation, clipboard_ipc::CLIPBOARD_WRITE_BEGIN);
             assert_eq!(&begin.payload[..TOKEN_SIZE], &[0x5a; TOKEN_SIZE]);
             assert_eq!(
-                u32::from_be_bytes(begin.payload[TOKEN_SIZE..].try_into().unwrap()) as usize,
+                u32::from_be_bytes(
+                    begin.payload[TOKEN_SIZE..TOKEN_SIZE + 4].try_into().unwrap()
+                ) as usize,
                 server_write.len()
+            );
+            assert_eq!(
+                clipboard_ipc::PublicationIntent::from_wire(begin.payload[TOKEN_SIZE + 4]),
+                Some(clipboard_ipc::PublicationIntent::Explicit)
             );
 
             let write_chunk = read_request(&mut peer);
@@ -1311,7 +1334,9 @@ mod tests {
         });
 
         assert_eq!(client.read_text_blocking().unwrap(), Some(expected_read));
-        client.write_text_blocking(expected_write).unwrap();
+        client
+            .write_text_blocking(expected_write, clipboard_ipc::PublicationIntent::Explicit)
+            .unwrap();
 
         drop(client);
         server.join().unwrap();
@@ -1321,6 +1346,9 @@ mod tests {
     fn registered_client_rejects_unsolicited_server_data() {
         let path = socket_path();
         let listener = UnixListener::bind(&path).unwrap();
+        // A complete garbage frame, not a single byte: a lone byte below the
+        // frame header size is buffered without invalidating the connection,
+        // so the rejection must be observed from real frame decoding.
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let request = read_request(&mut stream);
@@ -1329,16 +1357,34 @@ mod tests {
                 .write_all(&registration_frame(request.request_id, 42))
                 .unwrap();
             thread::sleep(Duration::from_millis(20));
-            stream.write_all(&[0x5a]).unwrap();
+            stream.write_all(&[0x5a; 32]).unwrap();
         });
 
         let mut client = SessionClient::connect_at(&path).unwrap();
-        drive_until_registered(&mut client).unwrap();
-        assert_eq!(client.state(), ConnectionState::Registered);
-
+        let registration = drive_until_registered(&mut client);
         server.join().unwrap();
+
+        // The garbage may land in the same read as the registration frame
+        // (rejected during registration) or afterwards (rejected by frame
+        // decoding). Both orderings must invalidate the connection.
+        let rejected = if registration.is_ok() {
+            assert_eq!(client.state(), ConnectionState::Registered);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut rejected = false;
+            while Instant::now() < deadline {
+                if client.on_readable(Instant::now()).is_err() {
+                    rejected = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            rejected
+        } else {
+            true
+        };
+
         assert!(
-            client.on_readable(Instant::now()).is_err(),
+            rejected,
             "unsolicited bytes after registration must invalidate the connection"
         );
 
@@ -1427,7 +1473,9 @@ mod tests {
     fn clipboard_write_streams_authenticated_ordered_bounded_chunks() {
         let (mut client, mut peer) = registered_client_pair();
         let bytes = vec![0x37; clipboard_ipc::MAX_CHUNK_SIZE + 1];
-        client.start_clipboard_write(bytes).unwrap();
+        client
+            .start_clipboard_write(bytes, clipboard_ipc::PublicationIntent::Automatic)
+            .unwrap();
 
         while client.wants_write() {
             client.on_writable(Instant::now()).unwrap();
@@ -1437,8 +1485,14 @@ mod tests {
         assert_eq!(begin.operation, clipboard_ipc::CLIPBOARD_WRITE_BEGIN);
         assert_eq!(&begin.payload[..TOKEN_SIZE], &[0x5a; TOKEN_SIZE]);
         assert_eq!(
-            u32::from_be_bytes(begin.payload[TOKEN_SIZE..].try_into().unwrap()) as usize,
+            u32::from_be_bytes(
+                begin.payload[TOKEN_SIZE..TOKEN_SIZE + 4].try_into().unwrap()
+            ) as usize,
             clipboard_ipc::MAX_CHUNK_SIZE + 1
+        );
+        assert_eq!(
+            clipboard_ipc::PublicationIntent::from_wire(begin.payload[TOKEN_SIZE + 4]),
+            Some(clipboard_ipc::PublicationIntent::Automatic)
         );
 
         let first = read_request(&mut peer);

@@ -18,6 +18,44 @@ pub(crate) const CLIPBOARD_WRITE_CHUNK: u16 = 6;
 pub(crate) const CLIPBOARD_CANCEL: u16 = 7;
 pub(crate) const CLIPBOARD_RESTORE: u16 = 8;
 
+/// Publication intent declared with `CLIPBOARD_WRITE_BEGIN`.
+///
+/// `Automatic` covers captures the proxy takes by itself (command output,
+/// command blocks, ordered reports, pager parts, shutdown finalization).
+/// The service admits them only against a focus-generation grant, and the
+/// proxy never publishes such deferred output merely because focus later
+/// returns.
+///
+/// `Explicit` covers deliberate user actions: repaste, the manual request,
+/// the screen-capture hotkey and standalone CLI copies. The service admits
+/// them under the explicit-intent policy of the authenticated session
+/// without requiring focus evidence; declaring intent is the session's
+/// statement that the user asked for this publication, so it must never
+/// be attached to automatic output for convenience.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PublicationIntent {
+    Automatic,
+    Explicit,
+}
+
+impl PublicationIntent {
+    /// The trailing byte of a `CLIPBOARD_WRITE_BEGIN` payload.
+    pub(crate) fn wire(self) -> u8 {
+        match self {
+            Self::Automatic => 0,
+            Self::Explicit => 1,
+        }
+    }
+
+    pub(crate) fn from_wire(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Automatic),
+            1 => Some(Self::Explicit),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) const STATUS_OK: u16 = 0;
 pub(crate) const STATUS_BAD_REQUEST: u16 = 1;
 pub(crate) const STATUS_NOT_REGISTERED: u16 = 2;
@@ -213,6 +251,14 @@ impl ChunkAssembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_intent_round_trips_through_the_wire() {
+        for intent in [PublicationIntent::Automatic, PublicationIntent::Explicit] {
+            assert_eq!(PublicationIntent::from_wire(intent.wire()), Some(intent));
+        }
+        assert_eq!(PublicationIntent::from_wire(2), None);
+    }
 
     #[test]
     fn report_digest_normalizes_final_line_ending() {
