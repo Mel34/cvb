@@ -3078,7 +3078,8 @@ fn proxy(
                 summary_pending = false;
             }
 
-            let focused = focus.as_ref().is_some_and(|focus| focus.may_publish());
+            let focused = focus_reports.poll_timeout_ms(Instant::now()).is_none()
+                && focus.as_ref().is_some_and(|focus| focus.may_publish());
             if let Err(error) = start_pending_clipboard_write(
                 master_client.as_mut(),
                 &mut clipboard_dispatch,
@@ -3218,149 +3219,6 @@ fn proxy(
             } else {
                 nix::poll::PollFlags::empty()
             };
-
-            let mut ipc_failure = None;
-            if let Some(client) = master_client.as_mut() {
-                let was_registered = client.state() == ConnectionState::Registered;
-                let mut failure = None;
-
-                if ipc_events.contains(nix::poll::PollFlags::POLLNVAL) {
-                    failure = Some("master IPC descriptor became invalid (POLLNVAL)".to_string());
-                } else {
-                    if ipc_events.intersects(
-                        nix::poll::PollFlags::POLLOUT
-                            | nix::poll::PollFlags::POLLERR
-                            | nix::poll::PollFlags::POLLHUP,
-                    ) && (client.wants_write() || client.state() == ConnectionState::Connecting)
-                    {
-                        if let Err(error) = client.on_writable(Instant::now()) {
-                            failure = Some(error);
-                        }
-                    }
-
-                    if failure.is_none() && ipc_events.contains(nix::poll::PollFlags::POLLIN) {
-                        if let Err(error) = client.on_readable(Instant::now()) {
-                            failure = Some(error);
-                        } else if let Some(result) = client.take_clipboard_result() {
-                            if restore_in_flight {
-                                restore_in_flight = false;
-                                match result {
-                                    Ok(ClipboardResult::Restore) => {
-                                        debug_log(
-                                            "clipboard_report_recovered",
-                                            "conditional recovery completed",
-                                        );
-                                    }
-                                    Ok(_) => debug_log(
-                                        "clipboard_restore_unexpected",
-                                        "unexpected clipboard response",
-                                    ),
-                                    Err(error) => debug_log("clipboard_restore_failed", &error),
-                                }
-                            } else {
-                                let pager_write = clipboard_dispatch.in_flight_is_pager();
-                                let ordered_write = clipboard_dispatch.in_flight_is_ordered();
-                                match clipboard_dispatch.complete(result) {
-                                    Ok(()) => {
-                                        clipboard_outage.recovered();
-                                        debug_log(
-                                            "clipboard_dispatch_acknowledged",
-                                            "native clipboard write completed",
-                                        );
-                                        if ordered_write
-                                            && !clipboard_dispatch.has_ordered_pending()
-                                        {
-                                            show_note(
-                                                "CVB: all candidate comparisons copied",
-                                                master,
-                                                &stdout,
-                                                &mut screen_terminal,
-                                            )?;
-                                        }
-                                        if pager_write && let Some(pager) = chunk_pager.as_mut() {
-                                            pager.mark_published();
-                                            show_chunk_pager_status(pager, cols)?;
-                                            let action = pager.process_buffered(Instant::now());
-                                            handle_chunk_pager_action(
-                                                master,
-                                                action,
-                                                &mut chunk_pager,
-                                                &mut clipboard_dispatch,
-                                                !capture.capturing,
-                                            )?;
-                                        }
-                                    }
-                                    Err(error) => {
-                                        // A valid clipboard response such as
-                                        // STATUS_UNAVAILABLE is an operation-level
-                                        // failure, not a broken session transport.
-                                        // Keep the authenticated session alive.
-                                        debug_log(
-                                            "clipboard_dispatch_failed",
-                                            &format!("clipboard write rejected: {error}"),
-                                        );
-                                        if !pager_write {
-                                            clipboard_outage.write_rejected(&error);
-                                        }
-                                        if pager_write {
-                                            fail_chunk_pager(
-                                                master,
-                                                &mut chunk_pager,
-                                                &mut clipboard_dispatch,
-                                                &error,
-                                                !capture.capturing,
-                                            )?;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if failure.is_none()
-                        && ipc_events.intersects(
-                            nix::poll::PollFlags::POLLERR | nix::poll::PollFlags::POLLHUP,
-                        )
-                    {
-                        failure = Some(format!("master IPC socket closed: {ipc_events:?}"));
-                    }
-
-                    if failure.is_none()
-                        && let Err(error) = client.check_deadline(Instant::now())
-                    {
-                        failure = Some(error);
-                    }
-                }
-
-                if failure.is_none()
-                    && !was_registered
-                    && client.state() == ConnectionState::Registered
-                {
-                    master_backoff.reset();
-                    debug_log(
-                        "master_ipc_registered",
-                        &format!("session_id={:?}", client.session_id()),
-                    );
-                }
-
-                if let Some(error) = failure {
-                    ipc_failure = Some(error);
-                }
-            }
-
-            if let Some(error) = ipc_failure {
-                let pager_was_active = chunk_pager.is_some();
-                clipboard_dispatch.disconnected();
-                if pager_was_active {
-                    abort_chunk_pager_uncertain(master, &mut chunk_pager, !capture.capturing)?;
-                }
-                schedule_master_reconnect(
-                    &mut master_client,
-                    &mut master_backoff,
-                    &mut master_retry_at,
-                    &error,
-                );
-            }
 
             for (name, events) in [
                 ("stdin", stdin_events),
@@ -3618,6 +3476,150 @@ fn proxy(
                         &mut clipboard_dispatch,
                     )?;
                 }
+            }
+
+            // Observe readable terminal focus reports before advancing IPC.
+            let mut ipc_failure = None;
+            if let Some(client) = master_client.as_mut() {
+                let was_registered = client.state() == ConnectionState::Registered;
+                let mut failure = None;
+
+                if ipc_events.contains(nix::poll::PollFlags::POLLNVAL) {
+                    failure = Some("master IPC descriptor became invalid (POLLNVAL)".to_string());
+                } else {
+                    if ipc_events.intersects(
+                        nix::poll::PollFlags::POLLOUT
+                            | nix::poll::PollFlags::POLLERR
+                            | nix::poll::PollFlags::POLLHUP,
+                    ) && (client.wants_write() || client.state() == ConnectionState::Connecting)
+                    {
+                        if let Err(error) = client.on_writable(Instant::now()) {
+                            failure = Some(error);
+                        }
+                    }
+
+                    if failure.is_none() && ipc_events.contains(nix::poll::PollFlags::POLLIN) {
+                        if let Err(error) = client.on_readable(Instant::now()) {
+                            failure = Some(error);
+                        } else if let Some(result) = client.take_clipboard_result() {
+                            if restore_in_flight {
+                                restore_in_flight = false;
+                                match result {
+                                    Ok(ClipboardResult::Restore) => {
+                                        debug_log(
+                                            "clipboard_report_recovered",
+                                            "conditional recovery completed",
+                                        );
+                                    }
+                                    Ok(_) => debug_log(
+                                        "clipboard_restore_unexpected",
+                                        "unexpected clipboard response",
+                                    ),
+                                    Err(error) => debug_log("clipboard_restore_failed", &error),
+                                }
+                            } else {
+                                let pager_write = clipboard_dispatch.in_flight_is_pager();
+                                let ordered_write = clipboard_dispatch.in_flight_is_ordered();
+                                match clipboard_dispatch.complete(result) {
+                                    Ok(()) => {
+                                        clipboard_outage.recovered();
+                                        debug_log(
+                                            "clipboard_dispatch_acknowledged",
+                                            "native clipboard write completed",
+                                        );
+                                        if ordered_write
+                                            && !clipboard_dispatch.has_ordered_pending()
+                                        {
+                                            show_note(
+                                                "CVB: all candidate comparisons copied",
+                                                master,
+                                                &stdout,
+                                                &mut screen_terminal,
+                                            )?;
+                                        }
+                                        if pager_write && let Some(pager) = chunk_pager.as_mut() {
+                                            pager.mark_published();
+                                            show_chunk_pager_status(pager, cols)?;
+                                            let action = pager.process_buffered(Instant::now());
+                                            handle_chunk_pager_action(
+                                                master,
+                                                action,
+                                                &mut chunk_pager,
+                                                &mut clipboard_dispatch,
+                                                !capture.capturing,
+                                            )?;
+                                        }
+                                    }
+                                    Err(error) => {
+                                        // A valid clipboard response such as
+                                        // STATUS_UNAVAILABLE is an operation-level
+                                        // failure, not a broken session transport.
+                                        // Keep the authenticated session alive.
+                                        debug_log(
+                                            "clipboard_dispatch_failed",
+                                            &format!("clipboard write rejected: {error}"),
+                                        );
+                                        if !pager_write {
+                                            clipboard_outage.write_rejected(&error);
+                                        }
+                                        if pager_write {
+                                            fail_chunk_pager(
+                                                master,
+                                                &mut chunk_pager,
+                                                &mut clipboard_dispatch,
+                                                &error,
+                                                !capture.capturing,
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if failure.is_none()
+                        && ipc_events.intersects(
+                            nix::poll::PollFlags::POLLERR | nix::poll::PollFlags::POLLHUP,
+                        )
+                    {
+                        failure = Some(format!("master IPC socket closed: {ipc_events:?}"));
+                    }
+
+                    if failure.is_none()
+                        && let Err(error) = client.check_deadline(Instant::now())
+                    {
+                        failure = Some(error);
+                    }
+                }
+
+                if failure.is_none()
+                    && !was_registered
+                    && client.state() == ConnectionState::Registered
+                {
+                    master_backoff.reset();
+                    debug_log(
+                        "master_ipc_registered",
+                        &format!("session_id={:?}", client.session_id()),
+                    );
+                }
+
+                if let Some(error) = failure {
+                    ipc_failure = Some(error);
+                }
+            }
+
+            if let Some(error) = ipc_failure {
+                let pager_was_active = chunk_pager.is_some();
+                clipboard_dispatch.disconnected();
+                if pager_was_active {
+                    abort_chunk_pager_uncertain(master, &mut chunk_pager, !capture.capturing)?;
+                }
+                schedule_master_reconnect(
+                    &mut master_client,
+                    &mut master_backoff,
+                    &mut master_retry_at,
+                    &error,
+                );
             }
 
             // Consume bytes reported readable by poll() before expiring a paste.
