@@ -2966,7 +2966,7 @@ fn proxy(
                     summary_pending = true;
                     publish_command_block_report(
                         block,
-                        focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                        focus.as_ref().is_some_and(|focus| focus.may_publish()),
                         &mut clipboard_dispatch,
                     )?;
                     command_block = None;
@@ -3078,7 +3078,7 @@ fn proxy(
                 summary_pending = false;
             }
 
-            let focused = focus.as_ref().is_none_or(|focus| focus.is_focused());
+            let focused = focus.as_ref().is_some_and(|focus| focus.may_publish());
             if let Err(error) = start_pending_clipboard_write(
                 master_client.as_mut(),
                 &mut clipboard_dispatch,
@@ -3757,7 +3757,7 @@ fn proxy(
                                     debug_log("ctrl_c_repaste", &format!("bytes={}", last.len()));
                                     retain_or_dispatch_capture(
                                         last,
-                                        focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                        focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                         &mut clipboard_dispatch,
                                     )?;
                                     ctrl_c_repaste_note = true;
@@ -3789,7 +3789,7 @@ fn proxy(
                                     let buffer = crate::clipboard::ClipboardBuffer::new(rendered).with_execution_summary(command_block_report_parts(block).0);
                                     retain_or_dispatch_capture(
                                         buffer,
-                                        focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                        focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                         &mut clipboard_dispatch,
                                     )?;
                                     command_block = None;
@@ -3883,7 +3883,7 @@ fn proxy(
                                                 buffer,
                                                 focus
                                                     .as_ref()
-                                                    .is_none_or(|focus| focus.is_focused()),
+                                                    .is_some_and(|focus| focus.may_publish()),
                                                 &mut clipboard_dispatch,
                                             )?;
                                         }
@@ -3898,7 +3898,7 @@ fn proxy(
                                         );
                                         retain_or_dispatch_capture(
                                             buffer,
-                                            focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                            focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                             &mut clipboard_dispatch,
                                         )?;
                                     }
@@ -3932,7 +3932,7 @@ fn proxy(
                                             crate::clipboard::ClipboardBuffer::new(rendered).with_execution_summary(command_block_report_parts(block).0);
                                         retain_or_dispatch_capture(
                                             buffer,
-                                            focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                            focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                             &mut clipboard_dispatch,
                                         )?;
                                         command_block = None;
@@ -3978,7 +3978,7 @@ fn proxy(
                                             crate::clipboard::ClipboardBuffer::new(rendered).with_execution_summary(command_block_report_parts(block).0);
                                         retain_or_dispatch_capture(
                                             buffer,
-                                            focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                            focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                             &mut clipboard_dispatch,
                                         )?;
                                     }
@@ -3993,7 +3993,7 @@ fn proxy(
                                     );
                                     retain_or_dispatch_capture(
                                         buffer,
-                                        focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                        focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                         &mut clipboard_dispatch,
                                     )?;
                                 }
@@ -4037,7 +4037,7 @@ fn proxy(
                                     );
                                     retain_or_dispatch_capture(
                                         buffer,
-                                        focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                        focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                         &mut clipboard_dispatch,
                                     )?;
                                     command_block = None;
@@ -4073,7 +4073,7 @@ fn proxy(
 
                             retain_or_dispatch_capture(
                                 buffer,
-                                focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                 &mut clipboard_dispatch,
                             )?;
                             debug_log(
@@ -4137,7 +4137,7 @@ fn proxy(
                 block.results.len()
             ),
         );
-        if focus.as_ref().is_none_or(|focus| focus.is_focused()) {
+        if focus.as_ref().is_some_and(|focus| focus.may_publish()) {
             // The proxy event loop has ended, so retain the existing bounded
             // finalization path until shutdown publication is moved onto the
             // same asynchronous drain in a follow-up batch.
