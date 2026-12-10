@@ -28,6 +28,11 @@ pub(crate) const STATUS_UNAVAILABLE: u16 = 6;
 pub(crate) const STATUS_TOO_LARGE: u16 = 7;
 pub(crate) const STATUS_CANCELLED: u16 = 8;
 pub(crate) const STATUS_TIMED_OUT: u16 = 9;
+/// Publication was denied because the session holds no valid publication
+/// authorization: missing, stale, conflicting or revoked focus evidence.
+/// A definite rejection — the payload was never published and must not be
+/// replayed automatically.
+pub(crate) const STATUS_UNAUTHORIZED: u16 = 10;
 
 /// Correlate a suppressed report with the latest publication recorded by
 /// the service. The session token, not this digest, authenticates the caller.

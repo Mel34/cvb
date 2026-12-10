@@ -5,6 +5,8 @@ mod selection;
 mod service;
 mod transfer;
 
+use crate::focus::PublicationGrant;
+
 pub struct Supervisor(service::Supervisor);
 
 pub fn start_supervisor() -> Result<Supervisor, String> {
@@ -16,12 +18,21 @@ impl Supervisor {
         self.0.read_text()
     }
 
-    pub fn write_text(&self, bytes: Vec<u8>) -> Result<(), String> {
-        self.0.write_text(bytes)
+    /// Authorized publication: the grant bound at IPC admission travels to
+    /// the native engine unchanged and is revalidated at the selection
+    /// boundary.
+    pub fn write_text(&self, bytes: Vec<u8>, grant: PublicationGrant) -> Result<(), String> {
+        self.0.write_text(bytes, grant)
     }
 
-    pub fn restore_displaced(&self, digest: [u8; 32]) -> Result<(), String> {
-        self.0.restore_displaced(digest)
+    /// Conditional recovery of displaced content under the restoring
+    /// session's original authorization.
+    pub fn restore_displaced(
+        &self,
+        digest: [u8; 32],
+        grant: PublicationGrant,
+    ) -> Result<(), String> {
+        self.0.restore_displaced(digest, grant)
     }
 
     pub fn supply_endpoint(&self, path: std::path::PathBuf) {

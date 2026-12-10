@@ -4,6 +4,12 @@
 #[path = "../clipboard_ipc.rs"]
 mod clipboard_ipc;
 
+// The focus module provides the publication authorization type carried by
+// the shared engine.
+#[allow(dead_code)]
+#[path = "../focus.rs"]
+mod focus;
+
 // The shared module also contains service-only supervisor entry points;
 // the diagnostic binary intentionally uses the probe interface instead.
 #[allow(dead_code)]

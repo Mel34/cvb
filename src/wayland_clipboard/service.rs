@@ -19,6 +19,7 @@ use super::selection::{
     ext_device, ext_manager, ext_offer, ext_source, wlr_device, wlr_manager, wlr_offer, wlr_source,
 };
 use super::transfer;
+use crate::focus::PublicationGrant;
 
 const REQUEST_CAPACITY: usize = 16;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(3);
@@ -29,7 +30,18 @@ enum Command {
     Ping(SyncSender<Result<(), String>>),
     ReadText(SyncSender<Result<Option<Vec<u8>>, String>>),
     Snapshot(SyncSender<Result<SelectionSnapshot, String>>),
-    WriteText(Vec<u8>, Option<u64>, SyncSender<Result<(), String>>),
+    /// Production publication. The authorization granted at IPC admission
+    /// is carried unchanged and revalidated at the selection boundary; it
+    /// is never refreshed while queued.
+    WriteText(
+        Vec<u8>,
+        Option<u64>,
+        PublicationGrant,
+        SyncSender<Result<(), String>>,
+    ),
+    /// Diagnostic publication from the standalone clipboard probe. A
+    /// production service request can never reach this variant.
+    ProbeWrite(Vec<u8>, SyncSender<Result<(), String>>),
     Shutdown(SyncSender<()>),
 }
 
@@ -582,8 +594,12 @@ impl Owner {
                                 self.start_read(ReadReply::Snapshot(reply, generation));
                             }
                         }
-                        Ok(Command::WriteText(bytes, expected_generation, reply)) => {
-                            let result = self.start_write(bytes, expected_generation);
+                        Ok(Command::WriteText(bytes, expected_generation, grant, reply)) => {
+                            let result = self.start_write(bytes, expected_generation, &grant);
+                            let _ = reply.send(result);
+                        }
+                        Ok(Command::ProbeWrite(bytes, reply)) => {
+                            let result = self.start_probe_write(bytes);
                             let _ = reply.send(result);
                         }
                         Ok(Command::Shutdown(reply)) => {
@@ -678,10 +694,22 @@ impl Owner {
         }
     }
 
+    /// The final publication boundary. Both conditions must pass:
+    ///
+    /// * the focus generation — the authorization granted at IPC admission
+    ///   must still be valid (the session alive, the evidence current,
+    ///   uncontested and well-formed), and
+    /// * the selection generation — the clipboard must not have changed
+    ///   since the publication snapshot.
+    ///
+    /// The bound authorization is revalidated here, after preparation and
+    /// before selection replacement; a queued request can never acquire a
+    /// fresh focus generation instead.
     fn start_write(
         &mut self,
         bytes: Vec<u8>,
         expected_generation: Option<u64>,
+        grant: &PublicationGrant,
     ) -> Result<(), String> {
         self.queue
             .dispatch_pending(&mut self.state)
@@ -696,6 +724,39 @@ impl Owner {
         }
         let publication = Publication::from_bytes(bytes, Duration::from_secs(2))?;
         let marker = publication_marker()?;
+
+        if !grant.remains_authorized() {
+            eprintln!(
+                "CVB_SERVICE event=publication_denied session={} pid={} phase=selection_boundary",
+                grant.session_id(),
+                grant.pid()
+            );
+            // Nothing has been created yet: no data source, no selection,
+            // no publication resources are left behind.
+            return Err(
+                "clipboard publication authorization was revoked or is no longer current".into(),
+            );
+        }
+
+        self.replace_selection(publication, marker)
+    }
+
+    /// Diagnostic publication from the standalone clipboard probe. This
+    /// path never serves production requests, which must always arrive with
+    /// an authorization granted by the authenticated service.
+    fn start_probe_write(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        let publication = Publication::from_bytes(bytes, Duration::from_secs(2))?;
+        let marker = publication_marker()?;
+        self.replace_selection(publication, marker)
+    }
+
+    /// Replaces the compositor selection with a prepared publication,
+    /// applying the ext-data-control and wlr-data-control device paths.
+    fn replace_selection(
+        &mut self,
+        publication: Publication,
+        marker: String,
+    ) -> Result<(), String> {
         let handle = self.queue.handle();
         let previous_generation = self.state.selection_generation;
 
@@ -852,18 +913,35 @@ impl Service {
             .map_err(|error| format!("clipboard snapshot timed out: {error}"))?
     }
 
+    /// Diagnostic publication from the standalone clipboard probe; never
+    /// used by production service requests, which carry an authorization.
     pub(super) fn write_text(&self, bytes: Vec<u8>) -> Result<(), String> {
-        self.write_text_at_generation(bytes, None)
+        let (reply, response) = mpsc::sync_channel(1);
+        self.sender
+            .try_send(Command::ProbeWrite(bytes, reply))
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => "clipboard service busy".to_string(),
+                mpsc::TrySendError::Disconnected(_) => {
+                    "clipboard service is not running".to_string()
+                }
+            })?;
+        self.wake.notify()?;
+        response
+            .recv_timeout(REQUEST_TIMEOUT)
+            .map_err(|error| format!("clipboard write request timed out: {error}"))?
     }
 
+    /// Authorized publication at the expected selection generation. The
+    /// grant is revalidated by the engine at the selection boundary.
     fn write_text_at_generation(
         &self,
         bytes: Vec<u8>,
-        expected: Option<u64>,
+        expected: u64,
+        grant: PublicationGrant,
     ) -> Result<(), String> {
         let (reply, response) = mpsc::sync_channel(1);
         self.sender
-            .try_send(Command::WriteText(bytes, expected, reply))
+            .try_send(Command::WriteText(bytes, Some(expected), grant, reply))
             .map_err(|error| match error {
                 mpsc::TrySendError::Full(_) => "clipboard service busy".to_string(),
                 mpsc::TrySendError::Disconnected(_) => {
@@ -925,8 +1003,12 @@ impl Drop for Service {
 
 enum SupervisorRequest {
     ReadText(SyncSender<Result<Option<Vec<u8>>, String>>),
-    WriteText(Vec<u8>, SyncSender<Result<(), String>>),
-    Restore([u8; 32], SyncSender<Result<(), String>>),
+    /// Production publication; the authorization bound at IPC admission is
+    /// carried to the engine unchanged, never refreshed while queued.
+    WriteText(Vec<u8>, PublicationGrant, SyncSender<Result<(), String>>),
+    /// Conditional recovery of displaced content, retaining the restoring
+    /// session's original authorization.
+    Restore([u8; 32], PublicationGrant, SyncSender<Result<(), String>>),
     /// A session supplied a Wayland endpoint: retry now instead of waiting
     /// out the backoff delay.
     Wake,
@@ -1191,7 +1273,7 @@ impl Supervisor {
             .map_err(|error| format!("clipboard read request timed out: {error}"))?
     }
 
-    pub(super) fn write_text(&self, bytes: Vec<u8>) -> Result<(), String> {
+    pub(super) fn write_text(&self, bytes: Vec<u8>, grant: PublicationGrant) -> Result<(), String> {
         if bytes.len() > crate::clipboard_ipc::MAX_TRANSFER_SIZE {
             return Err("clipboard transfer exceeds maximum size".into());
         }
@@ -1201,7 +1283,7 @@ impl Supervisor {
             return Err("clipboard owner is unavailable".into());
         }
         self.sender
-            .try_send(SupervisorRequest::WriteText(bytes, reply))
+            .try_send(SupervisorRequest::WriteText(bytes, grant, reply))
             .map_err(|error| match error {
                 mpsc::TrySendError::Full(_) => "clipboard service busy".to_string(),
                 mpsc::TrySendError::Disconnected(_) => {
@@ -1216,14 +1298,18 @@ impl Supervisor {
             .map_err(|error| format!("clipboard write request timed out: {error}"))?
     }
 
-    pub(super) fn restore_displaced(&self, digest: [u8; 32]) -> Result<(), String> {
+    pub(super) fn restore_displaced(
+        &self,
+        digest: [u8; 32],
+        grant: PublicationGrant,
+    ) -> Result<(), String> {
         let (reply, response) = mpsc::sync_channel(1);
         let ready = self.ready.wait_for_pending_attempt(ATTEMPT_WAIT)?;
         if !ready.ready {
             return Err("clipboard owner is unavailable".into());
         }
         self.sender
-            .try_send(SupervisorRequest::Restore(digest, reply))
+            .try_send(SupervisorRequest::Restore(digest, grant, reply))
             .map_err(|error| match error {
                 mpsc::TrySendError::Full(_) => "clipboard service busy".to_string(),
                 mpsc::TrySendError::Disconnected(_) => {
@@ -1305,13 +1391,18 @@ trait ManagedClipboard {
     fn join_finished(&mut self) -> Result<(), String>;
     fn shutdown(&mut self) -> Result<(), String>;
     fn read_text(&self) -> Result<Option<Vec<u8>>, String>;
-    fn write_text(&self, bytes: Vec<u8>) -> Result<(), String>;
     fn snapshot(&self) -> Result<SelectionSnapshot, String> {
         Err("clipboard snapshot unavailable".into())
     }
-    fn write_text_at_generation(&self, bytes: Vec<u8>, _expected: u64) -> Result<(), String> {
-        self.write_text(bytes)
-    }
+    /// Authorized publication at the native engine boundary. There is no
+    /// authorization-free fallback: an owner that cannot validate the grant
+    /// must reject the publication.
+    fn write_text_at_generation(
+        &self,
+        bytes: Vec<u8>,
+        expected: u64,
+        grant: &PublicationGrant,
+    ) -> Result<(), String>;
 }
 
 impl ManagedClipboard for Service {
@@ -1331,16 +1422,17 @@ impl ManagedClipboard for Service {
         Service::read_text(self)
     }
 
-    fn write_text(&self, bytes: Vec<u8>) -> Result<(), String> {
-        Service::write_text(self, bytes)
-    }
-
     fn snapshot(&self) -> Result<SelectionSnapshot, String> {
         Service::snapshot(self)
     }
 
-    fn write_text_at_generation(&self, bytes: Vec<u8>, expected: u64) -> Result<(), String> {
-        Service::write_text_at_generation(self, bytes, Some(expected))
+    fn write_text_at_generation(
+        &self,
+        bytes: Vec<u8>,
+        expected: u64,
+        grant: &PublicationGrant,
+    ) -> Result<(), String> {
+        Service::write_text_at_generation(self, bytes, expected, grant.clone())
     }
 }
 
@@ -1410,11 +1502,17 @@ where
                         Ok(SupervisorRequest::ReadText(reply)) => {
                             let _ = reply.send(service.read_text());
                         }
-                        Ok(SupervisorRequest::WriteText(bytes, reply)) => {
+                        Ok(SupervisorRequest::WriteText(bytes, grant, reply)) => {
+                            // The snapshot before publication preserves the
+                            // selection-generation protection; the original
+                            // authorization travels to the engine unchanged.
                             let snapshot = service.snapshot();
                             let result = match snapshot.as_ref() {
-                                Ok(selection) => service
-                                    .write_text_at_generation(bytes.clone(), selection.generation),
+                                Ok(selection) => service.write_text_at_generation(
+                                    bytes.clone(),
+                                    selection.generation,
+                                    &grant,
+                                ),
                                 Err(error) => Err(error.clone()),
                             };
                             if result.is_ok() {
@@ -1422,14 +1520,19 @@ where
                             }
                             let _ = reply.send(result);
                         }
-                        Ok(SupervisorRequest::Restore(digest, reply)) => {
+                        Ok(SupervisorRequest::Restore(digest, grant, reply)) => {
                             let result = if recovery.eligible(digest) {
                                 match service.snapshot() {
                                     Ok(selection) if selection.ours => {
-                                        let previous = recovery.displaced.as_ref().unwrap().clone();
+                                        let previous =
+                                            recovery.displaced.as_ref().unwrap().clone();
+                                        // Recovery retains the original
+                                        // authorization; it never mints a
+                                        // fresh one.
                                         let result = service.write_text_at_generation(
                                             previous,
                                             selection.generation,
+                                            &grant,
                                         );
                                         if result.is_ok() {
                                             recovery = RecoveryTracker::default();
@@ -1481,10 +1584,10 @@ where
                         SupervisorRequest::ReadText(reply) => {
                             let _ = reply.send(Err("clipboard owner disconnected".into()));
                         }
-                        SupervisorRequest::WriteText(_, reply) => {
+                        SupervisorRequest::WriteText(_, _, reply) => {
                             let _ = reply.send(Err("clipboard owner disconnected".into()));
                         }
-                        SupervisorRequest::Restore(_, reply) => {
+                        SupervisorRequest::Restore(_, _, reply) => {
                             let _ = reply.send(Err("clipboard owner disconnected".into()));
                         }
                         SupervisorRequest::Wake => {}
@@ -1505,10 +1608,10 @@ where
                 Ok(SupervisorRequest::ReadText(reply)) => {
                     let _ = reply.send(Err("clipboard owner is unavailable".into()));
                 }
-                Ok(SupervisorRequest::WriteText(_, reply)) => {
+                Ok(SupervisorRequest::WriteText(_, _, reply)) => {
                     let _ = reply.send(Err("clipboard owner is unavailable".into()));
                 }
-                Ok(SupervisorRequest::Restore(_, reply)) => {
+                Ok(SupervisorRequest::Restore(_, _, reply)) => {
                     let _ = reply.send(Err("clipboard owner is unavailable".into()));
                 }
                 // A newly supplied endpoint: stop waiting and retry now.
@@ -1674,6 +1777,18 @@ mod tests {
     struct FakeClipboard {
         finished: bool,
         shutdowns: Arc<AtomicUsize>,
+        /// Grants observed at the publication boundary.
+        grants: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl FakeClipboard {
+        fn new(finished: bool, shutdowns: Arc<AtomicUsize>) -> Self {
+            Self {
+                finished,
+                shutdowns,
+                grants: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
     }
 
     impl ManagedClipboard for FakeClipboard {
@@ -1694,7 +1809,16 @@ mod tests {
             Ok(None)
         }
 
-        fn write_text(&self, _bytes: Vec<u8>) -> Result<(), String> {
+        fn write_text_at_generation(
+            &self,
+            _bytes: Vec<u8>,
+            _expected: u64,
+            grant: &PublicationGrant,
+        ) -> Result<(), String> {
+            self.grants
+                .lock()
+                .unwrap()
+                .push(grant.remains_authorized());
             Ok(())
         }
     }
@@ -1717,18 +1841,12 @@ mod tests {
             move || {
                 let attempt = start_attempts.fetch_add(1, Ordering::AcqRel);
                 if attempt == 0 {
-                    Ok(FakeClipboard {
-                        finished: true,
-                        shutdowns: Arc::clone(&service_shutdowns),
-                    })
+                    Ok(FakeClipboard::new(true, Arc::clone(&service_shutdowns)))
                 } else {
                     // Model a successful reconnect, then request supervisor
                     // shutdown while the replacement owner is healthy.
                     start_shutdown.store(true, Ordering::Release);
-                    Ok(FakeClipboard {
-                        finished: false,
-                        shutdowns: Arc::clone(&service_shutdowns),
-                    })
+                    Ok(FakeClipboard::new(false, Arc::clone(&service_shutdowns)))
                 }
             },
             Duration::from_millis(1),
@@ -1828,10 +1946,7 @@ mod tests {
                     Err("no Wayland endpoint".to_string())
                 } else {
                     start_shutdown.store(true, Ordering::Release);
-                    Ok(FakeClipboard {
-                        finished: false,
-                        shutdowns: Arc::clone(&service_shutdowns),
-                    })
+                    Ok(FakeClipboard::new(false, Arc::clone(&service_shutdowns)))
                 }
             },
             Duration::from_secs(60),
@@ -1958,10 +2073,7 @@ mod tests {
                 move || {
                     // A slow but successful compositor connection.
                     thread::sleep(Duration::from_millis(150));
-                    Ok(FakeClipboard {
-                        finished: false,
-                        shutdowns: Arc::clone(&start_shutdowns),
-                    })
+                    Ok(FakeClipboard::new(false, Arc::clone(&start_shutdowns)))
                 },
                 Duration::from_millis(1),
                 Duration::from_millis(2),

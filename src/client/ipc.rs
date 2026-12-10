@@ -215,6 +215,11 @@ fn clipboard_status_error(status: u16) -> String {
         clipboard_ipc::STATUS_TOO_LARGE => "CVB clipboard transfer exceeds the size limit".into(),
         clipboard_ipc::STATUS_CANCELLED => "CVB clipboard transfer was cancelled".into(),
         clipboard_ipc::STATUS_TIMED_OUT => "CVB clipboard transfer timed out".into(),
+        clipboard_ipc::STATUS_UNAUTHORIZED => {
+            "CVB master denied clipboard publication: focus authorization was missing, revoked \
+             or no longer current"
+                .into()
+        }
         other => format!("CVB master returned unknown clipboard status {other}"),
     }
 }

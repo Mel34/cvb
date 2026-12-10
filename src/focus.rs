@@ -25,6 +25,8 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Asks the terminal to report focus changes.
@@ -227,8 +229,22 @@ fn parse_entry(text: &str) -> Option<(Entry, u64)> {
     ))
 }
 
+/// The shared focus registry directory, or `None` when no runtime
+/// directory is available.
+///
+/// The publication primitives below are owned by the authenticated service
+/// and the native engine; the terminal proxy interacts with them only
+/// through the service, so a binary that compiles this module without the
+/// service does not call them directly.
+#[allow(dead_code)]
+pub fn registry_dir() -> Option<PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty())?;
+    Some(Path::new(&runtime).join("cvb").join("focus"))
+}
+
 /// Snapshot of positive focus evidence for a registered process.
 /// A new focus-in changes the epoch even if the process remains the same.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublicationEpoch {
     pid: u32,
@@ -236,6 +252,7 @@ pub struct PublicationEpoch {
     last_in: u64,
 }
 
+#[allow(dead_code)]
 impl PublicationEpoch {
     pub fn observe(dir: &Path, pid: u32) -> Option<Self> {
         let start_time = process_start_time(pid)?;
@@ -261,12 +278,83 @@ impl PublicationEpoch {
     }
 
     pub fn current(pid: u32) -> Option<Self> {
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty())?;
-        Self::observe(&Path::new(&runtime).join("cvb").join("focus"), pid)
+        Self::observe(&registry_dir()?, pid)
     }
 
     pub fn remains_current(self) -> bool {
-        Self::current(self.pid) == Some(self)
+        registry_dir().is_some_and(|dir| self.remains_current_at(&dir))
+    }
+
+    /// Revalidates against an explicitly named registry, so a grant stays
+    /// bound to the directory its evidence was observed from.
+    pub fn remains_current_at(self, dir: &Path) -> bool {
+        Self::observe(dir, self.pid) == Some(self)
+    }
+}
+
+/// Service-owned authorization for one clipboard publication.
+///
+/// Terminal sessions only publish focus *evidence*: asynchronous reports in
+/// the shared registry. Authorization is a separate, service-owned grant,
+/// minted only after the requesting session is authenticated, and bound to
+/// that registered session and to one focus generation. The grant travels
+/// with a request through every asynchronous queue and is revalidated at the
+/// native selection boundary. It is never refreshed: once focus is lost —
+/// or lost and regained — the bound generation is gone, and the publication
+/// must be rejected rather than re-authorized from newer evidence.
+///
+/// Because terminal focus reports are asynchronous, revalidation proves the
+/// evidence at the moment of the check; it cannot prove the compositor's
+/// focus at every instant between checks.
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct PublicationGrant {
+    session_id: u64,
+    /// Set when the registered session retires, so a queued publication can
+    /// never outlive its session.
+    retired: Arc<AtomicBool>,
+    epoch: PublicationEpoch,
+    /// The registry the epoch was observed from.
+    dir: PathBuf,
+}
+
+#[allow(dead_code)]
+impl PublicationGrant {
+    /// Mints an authorization bound to a registered session and a focus
+    /// generation. Callers must first hold independently observed focus
+    /// evidence; the service is the only production minter.
+    pub fn new(
+        session_id: u64,
+        retired: Arc<AtomicBool>,
+        epoch: PublicationEpoch,
+        dir: PathBuf,
+    ) -> Self {
+        Self {
+            session_id,
+            retired,
+            epoch,
+            dir,
+        }
+    }
+
+    /// Whether both binding conditions still hold: the registered session is
+    /// still alive, and the focus generation that authorized publication is
+    /// still current. Missing, malformed, stale or conflicting evidence
+    /// denies publication.
+    pub fn remains_authorized(&self) -> bool {
+        if self.retired.load(Ordering::Acquire) {
+            return false;
+        }
+        self.epoch.remains_current_at(&self.dir)
+    }
+
+    pub fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    /// The registered session's process; for diagnostics only.
+    pub fn pid(&self) -> u32 {
+        self.epoch.pid
     }
 }
 
@@ -709,6 +797,85 @@ mod tests {
         assert!(!registry.may_publish());
         registry.handle(FocusEvent::In);
         assert!(registry.may_publish());
+        drop(registry);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn observed_epoch(dir: &Path) -> PublicationEpoch {
+        PublicationEpoch::observe(dir, std::process::id())
+            .expect("the focused registry entry must yield an epoch")
+    }
+
+    #[test]
+    fn a_grant_is_revoked_when_its_session_retires() {
+        let dir = temp_dir("grant-retirement");
+        let mut registry = FocusRegistry::with_dir(dir.clone(), std::process::id()).unwrap();
+        registry.handle(FocusEvent::In);
+        let epoch = observed_epoch(&dir);
+        let retired = Arc::new(AtomicBool::new(false));
+        let grant = PublicationGrant::new(7, Arc::clone(&retired), epoch, dir.clone());
+        assert!(grant.remains_authorized());
+
+        retired.store(true, Ordering::Release);
+        assert!(
+            !grant.remains_authorized(),
+            "a retired session must not authorize a queued publication"
+        );
+
+        drop(registry);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_grant_does_not_survive_focus_loss_or_a_reacquired_generation() {
+        let dir = temp_dir("grant-generation");
+        let mut registry = FocusRegistry::with_dir(dir.clone(), std::process::id()).unwrap();
+        registry.handle(FocusEvent::In);
+        let grant = PublicationGrant::new(
+            1,
+            Arc::new(AtomicBool::new(false)),
+            observed_epoch(&dir),
+            dir.clone(),
+        );
+        assert!(grant.remains_authorized());
+
+        registry.handle(FocusEvent::Out);
+        assert!(
+            !grant.remains_authorized(),
+            "focus loss revokes the bound generation"
+        );
+
+        registry.handle(FocusEvent::In);
+        assert!(
+            !grant.remains_authorized(),
+            "reacquired focus is a new generation, never a replacement authorization"
+        );
+
+        // The registry itself is focused again; only a newly minted grant
+        // may use that evidence, and the stale one stays stale.
+        assert!(observed_epoch(&dir).remains_current_at(&dir));
+        assert!(!grant.remains_authorized());
+
+        drop(registry);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_grant_is_denied_without_usable_registry_evidence() {
+        let dir = temp_dir("grant-unusable");
+
+        // No registry entry at all.
+        let none = PublicationEpoch::observe(&dir, std::process::id());
+        assert_eq!(none, None);
+
+        // An unfocused entry is not evidence for publication.
+        let registry = FocusRegistry::with_dir(dir.clone(), std::process::id()).unwrap();
+        assert_eq!(PublicationEpoch::observe(&dir, std::process::id()), None);
+
+        // A malformed entry denies rather than fails open.
+        fs::write(dir.join(std::process::id().to_string()), "not an entry\n").unwrap();
+        assert_eq!(PublicationEpoch::observe(&dir, std::process::id()), None);
+
         drop(registry);
         let _ = fs::remove_dir_all(&dir);
     }
