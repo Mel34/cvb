@@ -471,7 +471,25 @@ fn push_source(report: &mut String, index: usize, total: usize, source: &[String
     }
 }
 
-fn render_command_block_report(block: &CommandBlockCapture) -> Vec<u8> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CommandBlockSummary {
+    passed: usize,
+    failed: usize,
+    incomplete: usize,
+    not_started: usize,
+}
+
+impl CommandBlockSummary {
+    fn plain(self) -> String {
+        let mut text = format!("{} passed, {} failed, {} incomplete", self.passed, self.failed, self.incomplete);
+        if self.not_started != 0 {
+            text.push_str(&format!(", {} not started", self.not_started));
+        }
+        text
+    }
+}
+
+fn command_block_report_parts(block: &CommandBlockCapture) -> (CommandBlockSummary, Vec<String>, Vec<&String>) {
     // Whatever the shell had not finished when the report was made: the
     // command it was reading or running, then lines it never reached.
     let mut running = block.open.clone();
@@ -492,10 +510,20 @@ fn render_command_block_report(block: &CommandBlockCapture) -> Vec<u8> {
         .filter(|line| is_command_line(line))
         .collect();
 
+    let passed = block.results.iter().filter(|result| result.status == 0).count();
+    let summary = CommandBlockSummary {
+        passed,
+        failed: block.results.len() - passed,
+        incomplete: usize::from(!running.is_empty()),
+        not_started: not_started.len(),
+    };
+    (summary, running, not_started)
+}
+
+fn render_command_block_report(block: &CommandBlockCapture) -> Vec<u8> {
+    let (summary, running, not_started) = command_block_report_parts(block);
     let total = block.results.len() + usize::from(!running.is_empty());
     let mut report = String::from("Command block results:\n\n");
-    let mut passed = 0usize;
-    let mut failed = 0usize;
 
     for (index, result) in block.results.iter().enumerate() {
         push_source(&mut report, index + 1, total, &result.source);
@@ -505,16 +533,13 @@ fn render_command_block_report(block: &CommandBlockCapture) -> Vec<u8> {
         }
 
         if result.status == 0 {
-            passed += 1;
             report.push_str("Exit status: 0 (PASS)\n\n");
         } else {
-            failed += 1;
             report.push_str(&format!("Exit status: {} (FAIL)\n\n", result.status));
         }
     }
 
-    let incomplete = usize::from(!running.is_empty());
-    if incomplete == 1 {
+    if summary.incomplete == 1 {
         push_source(&mut report, total, total, &running);
         if block.cancelled {
             report.push_str("Exit status: INCOMPLETE (cancelled with Ctrl+C)\n\n");
@@ -538,12 +563,8 @@ fn render_command_block_report(block: &CommandBlockCapture) -> Vec<u8> {
         report.push('\n');
     }
 
-    report.push_str(&format!(
-        "Command block: {passed} passed, {failed} failed, {incomplete} incomplete"
-    ));
-    if !not_started.is_empty() {
-        report.push_str(&format!(", {} not started", not_started.len()));
-    }
+    report.push_str("Command block: ");
+    report.push_str(&summary.plain());
     report.push_str(".\n");
 
     report.into_bytes()
