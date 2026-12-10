@@ -2605,15 +2605,13 @@ fn handle_chunk_pager_action(
     Ok(())
 }
 
-fn show_chunk_pager_status(pager: &crate::clipboard::ChunkPager, cols: u16) -> Result<(), String> {
-    let full = pager.status_line();
+fn format_pager_status(summary: Option<CommandBlockSummary>, full: String, compact: String, cols: u16) -> String {
     let width = usize::from(cols.saturating_sub(1));
-    let status = if let Some(summary) = pager.execution_summary() {
+    if let Some(summary) = summary {
         let plain = summary.plain();
         if plain.len() + 3 + full.chars().count() <= width {
             format!("{} | {full}", summary.colored())
         } else {
-            let compact = pager.compact_status_line();
             let counts = format!("{}P {}F {}I {}N", summary.passed, summary.failed, summary.incomplete, summary.not_started);
             if plain.len() + 3 + compact.len() <= width {
                 format!("{} | {compact}", summary.colored())
@@ -2624,12 +2622,45 @@ fn show_chunk_pager_status(pager: &crate::clipboard::ChunkPager, cols: u16) -> R
     } else if full.chars().count() <= width {
         full
     } else {
-        pager.compact_status_line().chars().take(width).collect()
-    };
+        compact.chars().take(width).collect()
+    }
+}
+
+fn show_chunk_pager_status(pager: &crate::clipboard::ChunkPager, cols: u16) -> Result<(), String> {
+    let status = format_pager_status(pager.execution_summary(), pager.status_line(), pager.compact_status_line(), cols);
     eprint!("\r\x1b[2K{status}");
     std::io::stderr()
         .flush()
         .map_err(|error| format!("CVB: unable to update chunk status: {error}"))
+}
+
+#[cfg(test)]
+mod execution_summary_tests {
+    use super::*;
+
+    #[test]
+    fn summary_matches_report_and_keeps_report_plain() {
+        let mut block = CommandBlockCapture::new(b"fi\n");
+        block.line_completes(None, 2);
+        let summary = command_block_report_parts(&block).0;
+        assert_eq!(summary.plain(), "0 passed, 1 failed, 0 incomplete");
+        let report = String::from_utf8(render_command_block_report(&block)).unwrap();
+        assert!(report.ends_with(&format!("Command block: {}.\n", summary.plain())));
+        assert!(!report.contains('\x1b'));
+        assert!(summary.colored().contains("\x1b[31m1 failed\x1b[0m"));
+    }
+
+    #[test]
+    fn pager_status_prioritizes_execution_and_fits_narrow_width() {
+        let summary = CommandBlockSummary { passed: 2, failed: 1, incomplete: 0, not_started: 0 };
+        let wide = format_pager_status(Some(summary), "2/4 navigate".into(), "2/4 Space/q".into(), 100);
+        assert!(wide.starts_with(&summary.colored()));
+        assert!(wide.ends_with("2/4 navigate"));
+        let narrow = format_pager_status(Some(summary), "2/4 navigate".into(), "2/4 Space/q".into(), 30);
+        assert!(narrow.starts_with("2P 1F 0I 0N"));
+        assert!(narrow.chars().count() < 30);
+        assert_eq!(format_pager_status(None, "2/4 navigate".into(), "2/4 Space/q".into(), 100), "2/4 navigate");
+    }
 }
 
 fn fail_chunk_pager(
@@ -3031,7 +3062,17 @@ fn proxy(
 
             if summary_pending && shell_reading && chunk_pager.is_none() {
                 if let Some(summary) = execution_summary {
-                    show_note(&summary.colored(), master, &stdout, &mut screen_terminal)?;
+                    // Only locally generated counts and SGR codes enter this path.
+                    // show_note escapes control characters from untrusted text.
+                    let screen = format!("\r\n{}\r\n", summary.colored());
+                    screen_terminal.process(screen.as_bytes());
+                    {
+                        let mut out = stdout.lock();
+                        out.write_all(screen.as_bytes())
+                            .and_then(|()| out.flush())
+                            .map_err(|error| format!("CVB: stdout write failed: {error}"))?;
+                    }
+                    write_to_master(master, crate::patch::deliver::REDRAW_SEQUENCE)?;
                 }
                 summary_pending = false;
             }
