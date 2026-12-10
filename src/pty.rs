@@ -2641,6 +2641,7 @@ mod execution_summary_tests {
     #[test]
     fn summary_matches_report_and_keeps_report_plain() {
         let mut block = CommandBlockCapture::new(b"fi\n");
+        assert!(block.next_line().is_some());
         block.line_completes(None, 2);
         let summary = command_block_report_parts(&block).0;
         assert_eq!(summary.plain(), "0 passed, 1 failed, 0 incomplete");
