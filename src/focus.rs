@@ -284,6 +284,14 @@ impl FocusRegistry {
         }
     }
 
+    /// A terminal mode interruption invalidates previous focus evidence.
+    /// Re-enabling reports does not establish focus; wait for a new report.
+    pub fn invalidate(&mut self) {
+        self.evidence_valid = false;
+        self.me.focused = false;
+        let _ = self.publish();
+    }
+
     /// Whether this terminal window currently has keyboard focus.
     pub fn is_focused(&self) -> bool {
         self.evidence_valid && self.me.focused
@@ -643,6 +651,22 @@ mod tests {
             !dir.join(me.to_string()).exists(),
             "own file removed on exit"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interruption_requires_fresh_focus_evidence() {
+        let dir = temp_dir("interruption");
+        let mut registry = FocusRegistry::with_dir(dir.clone(), std::process::id()).unwrap();
+        registry.handle(FocusEvent::In);
+        assert!(registry.may_publish());
+        registry.invalidate();
+        assert!(!registry.may_publish());
+        registry.handle(FocusEvent::Out);
+        assert!(!registry.may_publish());
+        registry.handle(FocusEvent::In);
+        assert!(registry.may_publish());
+        drop(registry);
         let _ = fs::remove_dir_all(&dir);
     }
 
