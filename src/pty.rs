@@ -3707,7 +3707,10 @@ fn proxy(
                     .map_err(|error| format!("CVB: stdout write failed: {error}"))?;
 
                 // A program that leaves the screen may switch focus reports off.
-                if focus.is_some() && focus_mode.mentions_mode(output) {
+                if let Some(focus) = focus.as_mut()
+                    && focus_mode.mentions_mode(output)
+                {
+                    focus.invalidate();
                     stdout
                         .write_all(crate::focus::ENABLE)
                         .map_err(|error| format!("CVB: stdout write failed: {error}"))?;
