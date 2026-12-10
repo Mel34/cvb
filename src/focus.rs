@@ -948,6 +948,42 @@ mod tests {
     }
 
     #[test]
+    fn conflicting_focus_claims_deny_a_grant() {
+        let dir = temp_dir("grant-conflict");
+        let pid = std::process::id();
+        let parent = std::os::unix::process::parent_id();
+        let parent_start = process_start_time(parent).unwrap();
+
+        let mut mine = FocusRegistry::with_dir(dir.clone(), pid).unwrap();
+        mine.handle(FocusEvent::In);
+        assert!(PublicationEpoch::observe(&dir, pid).is_some());
+
+        // A second live session claiming focus at the same time is
+        // conflicting evidence: no grant may be minted from it.
+        fs::write(
+            dir.join(parent.to_string()),
+            format!("{parent} 1 {} {parent_start}\n", monotonic_ns()),
+        )
+        .unwrap();
+        assert_eq!(
+            PublicationEpoch::observe(&dir, pid),
+            None,
+            "contested focus evidence must deny publication"
+        );
+
+        // The claim withdrawn, the uncontested evidence grants again.
+        fs::write(
+            dir.join(parent.to_string()),
+            format!("{parent} 0 1 {parent_start}\n"),
+        )
+        .unwrap();
+        assert!(PublicationEpoch::observe(&dir, pid).is_some());
+
+        drop(mine);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn an_unreadable_registry_lets_the_session_answer() {
         let dir = temp_dir("unreadable");
         let registry = FocusRegistry::with_dir(dir.clone(), std::process::id()).unwrap();

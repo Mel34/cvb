@@ -1778,6 +1778,105 @@ mod tests {
         assert_eq!(retry.next_delay(), Duration::from_secs(1));
     }
 
+    #[test]
+    fn supervisor_revalidates_grants_at_the_boundary_after_the_queue() {
+        let dir = std::env::temp_dir().join(format!(
+            "cvb-supervisor-grant-{}-{:?}",
+            std::process::id(),
+            std::time::Instant::now()
+        ));
+        let mut registry = crate::focus::FocusRegistry::with_dir(
+            dir.clone(),
+            std::process::id(),
+        )
+        .unwrap();
+        registry.handle(crate::focus::FocusEvent::In);
+        let epoch = crate::focus::PublicationEpoch::observe(&dir, std::process::id()).unwrap();
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let ready = Arc::new(Readiness::new());
+        let boundary = Arc::new(Mutex::new(Vec::new()));
+
+        let supervisor_shutdown = Arc::clone(&shutdown);
+        let supervisor_ready = Arc::clone(&ready);
+        let supervisor_boundary = Arc::clone(&boundary);
+        let supervisor = thread::spawn(move || {
+            let shutdowns = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&supervisor_boundary);
+            run_managed_with(
+                supervisor_shutdown,
+                receiver,
+                supervisor_ready,
+                move || {
+                    Ok(FakeClipboard {
+                        finished: false,
+                        shutdowns: Arc::clone(&shutdowns),
+                        grants: Arc::clone(&observed),
+                    })
+                },
+                Duration::from_millis(1),
+                Duration::from_millis(2),
+                Duration::from_millis(1),
+            )
+        });
+
+        let state = ready
+            .wait_for_pending_attempt(Duration::from_secs(5))
+            .unwrap();
+        assert!(state.ready, "the managed owner must be connected first");
+        drop(state);
+
+        // A deliberate action publishes through the queue: its grant is
+        // bound to the session and stays valid without focus evidence.
+        let explicit = PublicationGrant::new_explicit(7, Arc::new(AtomicBool::new(false)));
+        let (reply, response) = mpsc::sync_channel(1);
+        sender
+            .send(SupervisorRequest::WriteText(
+                b"deliberate".to_vec(),
+                explicit,
+                reply,
+            ))
+            .unwrap();
+        let result = response.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(*boundary.lock().unwrap(), vec![true]);
+
+        // An automatic publication whose focus generation ended while it
+        // waited in the queue: the boundary rejects the stale grant, and
+        // nothing refreshed it on the way through.
+        let stale = PublicationGrant::new(
+            7,
+            Arc::new(AtomicBool::new(false)),
+            epoch,
+            dir.clone(),
+        );
+        registry.handle(crate::focus::FocusEvent::Out);
+        assert!(!stale.remains_authorized());
+
+        let (reply, response) = mpsc::sync_channel(1);
+        sender
+            .send(SupervisorRequest::WriteText(
+                b"stale automatic".to_vec(),
+                stale,
+                reply,
+            ))
+            .unwrap();
+        let result = response.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            result.is_err(),
+            "a stale focus-generation grant must be rejected at the boundary"
+        );
+        assert_eq!(*boundary.lock().unwrap(), vec![true, false]);
+
+        shutdown.store(true, Ordering::Release);
+        supervisor.join().unwrap().unwrap();
+        drop(sender);
+
+        drop(registry);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     struct FakeClipboard {
         finished: bool,
         shutdowns: Arc<AtomicUsize>,
@@ -1813,17 +1912,33 @@ mod tests {
             Ok(None)
         }
 
+        fn snapshot(&self) -> Result<SelectionSnapshot, String> {
+            Ok(SelectionSnapshot {
+                bytes: None,
+                generation: 1,
+                ours: false,
+            })
+        }
+
         fn write_text_at_generation(
             &self,
             _bytes: Vec<u8>,
             _expected: u64,
             grant: &PublicationGrant,
         ) -> Result<(), String> {
-            self.grants
-                .lock()
-                .unwrap()
-                .push(grant.remains_authorized());
-            Ok(())
+            // Faithful to the engine contract: the grant is revalidated at
+            // the selection boundary, and an owner that cannot validate it
+            // rejects the publication.
+            let authorized = grant.remains_authorized();
+            self.grants.lock().unwrap().push(authorized);
+            if authorized {
+                Ok(())
+            } else {
+                Err(
+                    "clipboard publication authorization was revoked or is no longer current"
+                        .into(),
+                )
+            }
         }
     }
 

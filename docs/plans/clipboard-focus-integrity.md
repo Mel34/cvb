@@ -1,6 +1,6 @@
 # Clipboard focus integrity
 
-Status: batches 1–3 implemented; native qualification (batch 4) pending.
+Status: batches 1–4 complete; native qualification passed. Awaiting owner review; not merged.
 Date: 2026-12-10
 
 ## Problem
@@ -38,7 +38,7 @@ Resolved owner decision (2026-12-10, superseding the earlier deferred-output res
 1. Complete audit and establish focus evidence and shared ownership. Remove fail-open defaults and distinguish unknown from confirmed focus. Determine how initial focus can be established without assuming it. — Done: the proxy starts without confirmed focus, rejects conflicting claims and invalidates evidence when reporting is interrupted or the mode changes.
 2. Add service-owned authorization and revocation. Bind requests to session identity, intent and focus generation. Revalidate at the native selection boundary, including queued operations. Define definite rejection versus uncertain outcome. — Done: every production write and restore is bound to a `PublicationGrant` (registered session + focus generation, or explicit intent), revalidated after assembly and at the selection boundary; a definite `STATUS_UNAUTHORIZED` rejection tells the proxy a publication never happened.
 3. Migrate all publication paths to the shared authority. Remove independent automatic publication bypasses. Preserve local capture, explicit operations and pager behaviour. — Done: command captures, command blocks, ordered reports, pager parts and shutdown finalization publish as automatic intent, waiting for confirmed focus and admitted afresh on each attempt; repaste (control and Ctrl+C), the manual request, the screen-capture hotkey and standalone CLI copies publish as explicit intent; pending output publishes automatically when focus is acquired, and the pager resumes then too.
-4. Add regression coverage and run complete native qualification. Keep the changes in one PR; do not merge without owner approval. — Pending.
+4. Add regression coverage and run complete native qualification. Keep the changes in one PR; do not merge without owner approval. — Done: coverage includes unknown initial focus, focus loss during assembly, staleness after the supervisor queue, focus loss and reacquisition, session retirement, conflicting focus claims, selection generations, recovery admission, focused success and both data-control protocols. Native qualification (`scripts/test-native-qualification.py`) ran against the live compositor with an isolated service: the primary two-terminal scenario passed (an unfocused finishing command does not replace a sentinel copied elsewhere), pending output published automatically on confirmed refocus, explicit repaste still worked, and both ext-data-control and wlr-data-control passed lifecycle and cross-visibility checks. Not merged.
 
 ## Acceptance
 
