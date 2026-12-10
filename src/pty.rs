@@ -2483,6 +2483,10 @@ fn present_patch_report(
     write_to_master(master, crate::patch::deliver::REDRAW_SEQUENCE)
 }
 
+/// Route a completed automatic capture into the publication queue. The
+/// capture waits while the terminal is unfocused and is published when
+/// confirmed focus arrives; the service admits each publication attempt
+/// with fresh authorization.
 fn retain_or_dispatch_capture(
     buffer: crate::clipboard::ClipboardBuffer,
     focused: bool,
@@ -2494,9 +2498,27 @@ fn retain_or_dispatch_capture(
     if focused {
         debug_log("clipboard_dispatch_queued", &format!("bytes={bytes}"));
     } else {
-        debug_log("clipboard_dispatch_deferred", &format!("bytes={bytes}"));
+        debug_log(
+            "clipboard_dispatch_deferred",
+            &format!("bytes={bytes} focused=false"),
+        );
     }
 
+    Ok(())
+}
+
+/// Queue a deliberate user publication — a repaste, the manual request, or
+/// restored content the user explicitly asked for. Declaring explicit
+/// intent is the statement that the user asked for this publication; the
+/// service admits it under the explicit-intent policy of the authenticated
+/// session, without focus evidence.
+fn publish_explicit_capture(
+    buffer: crate::clipboard::ClipboardBuffer,
+    dispatch: &mut ClipboardDispatch,
+) -> Result<(), String> {
+    let bytes = buffer.len();
+    dispatch.queue_explicit(buffer);
+    debug_log("clipboard_explicit_queued", &format!("bytes={bytes}"));
     Ok(())
 }
 
@@ -2505,6 +2527,7 @@ fn start_pending_clipboard_write(
     dispatch: &mut ClipboardDispatch,
     focused: bool,
     pager: &mut Option<crate::clipboard::ChunkPager>,
+    pager_intent: &mut crate::clipboard_ipc::PublicationIntent,
     stdin_fd: std::os::fd::BorrowedFd<'_>,
 ) -> Result<bool, String> {
     let Some(client) = client else {
@@ -2516,8 +2539,11 @@ fn start_pending_clipboard_write(
     if client.has_clipboard_transfer() {
         return Ok(false);
     }
-    if pager.is_none() && focused && registered {
-        if let Some(buffer) = dispatch.take_chunked_pending() {
+    // An oversized deliberate action must reach the interactive pager even
+    // without focus evidence; an automatic capture needs eligibility.
+    let chunk_eligible = focused || dispatch.has_chunked_explicit_pending();
+    if pager.is_none() && chunk_eligible && registered {
+        if let Some((buffer, intent)) = dispatch.take_chunked_pending() {
             match crate::clipboard::ChunkPager::new(
                 buffer,
                 crate::clipboard::configured_copy_limit()
@@ -2530,11 +2556,12 @@ fn start_pending_clipboard_write(
                         "clipboard_chunk_pager_started",
                         &format!("parts_pending=true bytes={}", first.len()),
                     );
-                    dispatch.queue_pager_chunk(first);
+                    dispatch.queue_pager_chunk(first, intent);
+                    *pager_intent = intent;
                     *pager = Some(new_pager);
                 }
                 Err((buffer, error)) => {
-                    dispatch.queue(buffer);
+                    dispatch.queue_with_intent(buffer, intent);
                     dispatch.block_chunked_retry();
                     debug_log("clipboard_chunk_pager_failed", &error);
                     return Ok(false);
@@ -2549,11 +2576,11 @@ fn start_pending_clipboard_write(
         return Ok(false);
     }
 
-    let Some(bytes) = dispatch.begin(focused, registered) else {
+    let Some((bytes, intent)) = dispatch.begin(focused, registered) else {
         return Ok(false);
     };
 
-    if let Err(error) = client.start_clipboard_write(bytes) {
+    if let Err(error) = client.start_clipboard_write(bytes, intent) {
         dispatch.transfer_failed();
         return Err(error);
     }
@@ -2587,13 +2614,16 @@ fn handle_chunk_pager_action(
     master: &OwnedFd,
     action: crate::clipboard::ChunkPagerAction,
     pager: &mut Option<crate::clipboard::ChunkPager>,
+    pager_intent: crate::clipboard_ipc::PublicationIntent,
     dispatch: &mut ClipboardDispatch,
     shell_idle: bool,
 ) -> Result<(), String> {
     match action {
         crate::clipboard::ChunkPagerAction::None => {}
         crate::clipboard::ChunkPagerAction::Publish(buffer) => {
-            dispatch.queue_pager_chunk(buffer);
+            // Later parts keep the intent of the capture the pager is
+            // publishing: a deliberate action stays explicit.
+            dispatch.queue_pager_chunk(buffer, pager_intent);
         }
         crate::clipboard::ChunkPagerAction::Completed => {
             finish_chunk_pager(master, pager, true, shell_idle)?;
@@ -2667,6 +2697,7 @@ mod execution_summary_tests {
 fn fail_chunk_pager(
     master: &OwnedFd,
     pager: &mut Option<crate::clipboard::ChunkPager>,
+    pager_intent: crate::clipboard_ipc::PublicationIntent,
     dispatch: &mut ClipboardDispatch,
     error: &str,
     shell_idle: bool,
@@ -2678,7 +2709,7 @@ fn fail_chunk_pager(
     if let Some(mut pager) = pager.take()
         && let Some(original) = pager.take_original()
     {
-        dispatch.retain_failed_pager(original);
+        dispatch.retain_failed_pager(original, pager_intent);
     }
     debug_log("clipboard_chunk_pager_failed", error);
     Ok(())
@@ -2861,6 +2892,9 @@ fn proxy(
     let mut clipboard_dispatch = ClipboardDispatch::default();
     let mut restore_in_flight = false;
     let mut chunk_pager: Option<crate::clipboard::ChunkPager> = None;
+    // The intent of the capture the pager is publishing; parts of a
+    // deliberate action stay explicit.
+    let mut chunk_pager_intent = crate::clipboard_ipc::PublicationIntent::Automatic;
     let mut commands = Vec::new();
     // Set by the SKIP marker: the finished command line consisted only of
     // commands from the skip list. Consumed by the next END marker.
@@ -2966,7 +3000,7 @@ fn proxy(
                     summary_pending = true;
                     publish_command_block_report(
                         block,
-                        focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                        focus.as_ref().is_some_and(|focus| focus.may_publish()),
                         &mut clipboard_dispatch,
                     )?;
                     command_block = None;
@@ -3078,12 +3112,14 @@ fn proxy(
                 summary_pending = false;
             }
 
-            let focused = focus.as_ref().is_none_or(|focus| focus.is_focused());
+            let focused = focus_reports.poll_timeout_ms(Instant::now()).is_none()
+                && focus.as_ref().is_some_and(|focus| focus.may_publish());
             if let Err(error) = start_pending_clipboard_write(
                 master_client.as_mut(),
                 &mut clipboard_dispatch,
                 focused,
                 &mut chunk_pager,
+                &mut chunk_pager_intent,
                 stdin.as_fd(),
             ) {
                 schedule_master_reconnect(
@@ -3218,149 +3254,6 @@ fn proxy(
             } else {
                 nix::poll::PollFlags::empty()
             };
-
-            let mut ipc_failure = None;
-            if let Some(client) = master_client.as_mut() {
-                let was_registered = client.state() == ConnectionState::Registered;
-                let mut failure = None;
-
-                if ipc_events.contains(nix::poll::PollFlags::POLLNVAL) {
-                    failure = Some("master IPC descriptor became invalid (POLLNVAL)".to_string());
-                } else {
-                    if ipc_events.intersects(
-                        nix::poll::PollFlags::POLLOUT
-                            | nix::poll::PollFlags::POLLERR
-                            | nix::poll::PollFlags::POLLHUP,
-                    ) && (client.wants_write() || client.state() == ConnectionState::Connecting)
-                    {
-                        if let Err(error) = client.on_writable(Instant::now()) {
-                            failure = Some(error);
-                        }
-                    }
-
-                    if failure.is_none() && ipc_events.contains(nix::poll::PollFlags::POLLIN) {
-                        if let Err(error) = client.on_readable(Instant::now()) {
-                            failure = Some(error);
-                        } else if let Some(result) = client.take_clipboard_result() {
-                            if restore_in_flight {
-                                restore_in_flight = false;
-                                match result {
-                                    Ok(ClipboardResult::Restore) => {
-                                        debug_log(
-                                            "clipboard_report_recovered",
-                                            "conditional recovery completed",
-                                        );
-                                    }
-                                    Ok(_) => debug_log(
-                                        "clipboard_restore_unexpected",
-                                        "unexpected clipboard response",
-                                    ),
-                                    Err(error) => debug_log("clipboard_restore_failed", &error),
-                                }
-                            } else {
-                                let pager_write = clipboard_dispatch.in_flight_is_pager();
-                                let ordered_write = clipboard_dispatch.in_flight_is_ordered();
-                                match clipboard_dispatch.complete(result) {
-                                    Ok(()) => {
-                                        clipboard_outage.recovered();
-                                        debug_log(
-                                            "clipboard_dispatch_acknowledged",
-                                            "native clipboard write completed",
-                                        );
-                                        if ordered_write
-                                            && !clipboard_dispatch.has_ordered_pending()
-                                        {
-                                            show_note(
-                                                "CVB: all candidate comparisons copied",
-                                                master,
-                                                &stdout,
-                                                &mut screen_terminal,
-                                            )?;
-                                        }
-                                        if pager_write && let Some(pager) = chunk_pager.as_mut() {
-                                            pager.mark_published();
-                                            show_chunk_pager_status(pager, cols)?;
-                                            let action = pager.process_buffered(Instant::now());
-                                            handle_chunk_pager_action(
-                                                master,
-                                                action,
-                                                &mut chunk_pager,
-                                                &mut clipboard_dispatch,
-                                                !capture.capturing,
-                                            )?;
-                                        }
-                                    }
-                                    Err(error) => {
-                                        // A valid clipboard response such as
-                                        // STATUS_UNAVAILABLE is an operation-level
-                                        // failure, not a broken session transport.
-                                        // Keep the authenticated session alive.
-                                        debug_log(
-                                            "clipboard_dispatch_failed",
-                                            &format!("clipboard write rejected: {error}"),
-                                        );
-                                        if !pager_write {
-                                            clipboard_outage.write_rejected(&error);
-                                        }
-                                        if pager_write {
-                                            fail_chunk_pager(
-                                                master,
-                                                &mut chunk_pager,
-                                                &mut clipboard_dispatch,
-                                                &error,
-                                                !capture.capturing,
-                                            )?;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if failure.is_none()
-                        && ipc_events.intersects(
-                            nix::poll::PollFlags::POLLERR | nix::poll::PollFlags::POLLHUP,
-                        )
-                    {
-                        failure = Some(format!("master IPC socket closed: {ipc_events:?}"));
-                    }
-
-                    if failure.is_none()
-                        && let Err(error) = client.check_deadline(Instant::now())
-                    {
-                        failure = Some(error);
-                    }
-                }
-
-                if failure.is_none()
-                    && !was_registered
-                    && client.state() == ConnectionState::Registered
-                {
-                    master_backoff.reset();
-                    debug_log(
-                        "master_ipc_registered",
-                        &format!("session_id={:?}", client.session_id()),
-                    );
-                }
-
-                if let Some(error) = failure {
-                    ipc_failure = Some(error);
-                }
-            }
-
-            if let Some(error) = ipc_failure {
-                let pager_was_active = chunk_pager.is_some();
-                clipboard_dispatch.disconnected();
-                if pager_was_active {
-                    abort_chunk_pager_uncertain(master, &mut chunk_pager, !capture.capturing)?;
-                }
-                schedule_master_reconnect(
-                    &mut master_client,
-                    &mut master_backoff,
-                    &mut master_retry_at,
-                    &error,
-                );
-            }
 
             for (name, events) in [
                 ("stdin", stdin_events),
@@ -3513,6 +3406,8 @@ fn proxy(
                             focus.handle(report);
 
                             if report == crate::focus::FocusEvent::In {
+                                // Confirmed focus: pending automatic output
+                                // and the interactive pager may resume.
                                 clipboard_dispatch.retry_chunked();
                             }
                         }
@@ -3545,6 +3440,7 @@ fn proxy(
                         master,
                         action,
                         &mut chunk_pager,
+                        chunk_pager_intent,
                         &mut clipboard_dispatch,
                         !capture.capturing,
                     )?;
@@ -3602,6 +3498,7 @@ fn proxy(
                         master,
                         action,
                         &mut chunk_pager,
+                        chunk_pager_intent,
                         &mut clipboard_dispatch,
                         !capture.capturing,
                     )?;
@@ -3618,6 +3515,152 @@ fn proxy(
                         &mut clipboard_dispatch,
                     )?;
                 }
+            }
+
+            // Observe readable terminal focus reports before advancing IPC.
+            let mut ipc_failure = None;
+            if let Some(client) = master_client.as_mut() {
+                let was_registered = client.state() == ConnectionState::Registered;
+                let mut failure = None;
+
+                if ipc_events.contains(nix::poll::PollFlags::POLLNVAL) {
+                    failure = Some("master IPC descriptor became invalid (POLLNVAL)".to_string());
+                } else {
+                    if ipc_events.intersects(
+                        nix::poll::PollFlags::POLLOUT
+                            | nix::poll::PollFlags::POLLERR
+                            | nix::poll::PollFlags::POLLHUP,
+                    ) && (client.wants_write() || client.state() == ConnectionState::Connecting)
+                    {
+                        if let Err(error) = client.on_writable(Instant::now()) {
+                            failure = Some(error);
+                        }
+                    }
+
+                    if failure.is_none() && ipc_events.contains(nix::poll::PollFlags::POLLIN) {
+                        if let Err(error) = client.on_readable(Instant::now()) {
+                            failure = Some(error);
+                        } else if let Some(result) = client.take_clipboard_result() {
+                            if restore_in_flight {
+                                restore_in_flight = false;
+                                match result {
+                                    Ok(ClipboardResult::Restore) => {
+                                        debug_log(
+                                            "clipboard_report_recovered",
+                                            "conditional recovery completed",
+                                        );
+                                    }
+                                    Ok(_) => debug_log(
+                                        "clipboard_restore_unexpected",
+                                        "unexpected clipboard response",
+                                    ),
+                                    Err(error) => debug_log("clipboard_restore_failed", &error),
+                                }
+                            } else {
+                                let pager_write = clipboard_dispatch.in_flight_is_pager();
+                                let ordered_write = clipboard_dispatch.in_flight_is_ordered();
+                                match clipboard_dispatch.complete(result) {
+                                    Ok(()) => {
+                                        clipboard_outage.recovered();
+                                        debug_log(
+                                            "clipboard_dispatch_acknowledged",
+                                            "native clipboard write completed",
+                                        );
+                                        if ordered_write
+                                            && !clipboard_dispatch.has_ordered_pending()
+                                        {
+                                            show_note(
+                                                "CVB: all candidate comparisons copied",
+                                                master,
+                                                &stdout,
+                                                &mut screen_terminal,
+                                            )?;
+                                        }
+                                        if pager_write && let Some(pager) = chunk_pager.as_mut() {
+                                            pager.mark_published();
+                                            show_chunk_pager_status(pager, cols)?;
+                                            let action = pager.process_buffered(Instant::now());
+                                            handle_chunk_pager_action(
+                                                master,
+                                                action,
+                                                &mut chunk_pager,
+                                                chunk_pager_intent,
+                                                &mut clipboard_dispatch,
+                                                !capture.capturing,
+                                            )?;
+                                        }
+                                    }
+                                    Err(error) => {
+                                        // A valid clipboard response such as
+                                        // STATUS_UNAVAILABLE is an operation-level
+                                        // failure, not a broken session transport.
+                                        // Keep the authenticated session alive.
+                                        debug_log(
+                                            "clipboard_dispatch_failed",
+                                            &format!("clipboard write rejected: {error}"),
+                                        );
+                                        if !pager_write {
+                                            clipboard_outage.write_rejected(&error);
+                                        }
+                                        if pager_write {
+                                            fail_chunk_pager(
+                                                master,
+                                                &mut chunk_pager,
+                                                chunk_pager_intent,
+                                                &mut clipboard_dispatch,
+                                                &error,
+                                                !capture.capturing,
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if failure.is_none()
+                        && ipc_events.intersects(
+                            nix::poll::PollFlags::POLLERR | nix::poll::PollFlags::POLLHUP,
+                        )
+                    {
+                        failure = Some(format!("master IPC socket closed: {ipc_events:?}"));
+                    }
+
+                    if failure.is_none()
+                        && let Err(error) = client.check_deadline(Instant::now())
+                    {
+                        failure = Some(error);
+                    }
+                }
+
+                if failure.is_none()
+                    && !was_registered
+                    && client.state() == ConnectionState::Registered
+                {
+                    master_backoff.reset();
+                    debug_log(
+                        "master_ipc_registered",
+                        &format!("session_id={:?}", client.session_id()),
+                    );
+                }
+
+                if let Some(error) = failure {
+                    ipc_failure = Some(error);
+                }
+            }
+
+            if let Some(error) = ipc_failure {
+                let pager_was_active = chunk_pager.is_some();
+                clipboard_dispatch.disconnected();
+                if pager_was_active {
+                    abort_chunk_pager_uncertain(master, &mut chunk_pager, !capture.capturing)?;
+                }
+                schedule_master_reconnect(
+                    &mut master_client,
+                    &mut master_backoff,
+                    &mut master_retry_at,
+                    &error,
+                );
             }
 
             // Consume bytes reported readable by poll() before expiring a paste.
@@ -3669,6 +3712,7 @@ fn proxy(
                     master,
                     action,
                     &mut chunk_pager,
+                    chunk_pager_intent,
                     &mut clipboard_dispatch,
                     !capture.capturing,
                 )?;
@@ -3705,7 +3749,10 @@ fn proxy(
                     .map_err(|error| format!("CVB: stdout write failed: {error}"))?;
 
                 // A program that leaves the screen may switch focus reports off.
-                if focus.is_some() && focus_mode.mentions_mode(output) {
+                if let Some(focus) = focus.as_mut()
+                    && focus_mode.mentions_mode(output)
+                {
+                    focus.invalidate();
                     stdout
                         .write_all(crate::focus::ENABLE)
                         .map_err(|error| format!("CVB: stdout write failed: {error}"))?;
@@ -3755,11 +3802,9 @@ fn proxy(
                             match crate::clipboard::last_copy() {
                                 Some(last) if empty => {
                                     debug_log("ctrl_c_repaste", &format!("bytes={}", last.len()));
-                                    retain_or_dispatch_capture(
-                                        last,
-                                        focus.as_ref().is_none_or(|focus| focus.is_focused()),
-                                        &mut clipboard_dispatch,
-                                    )?;
+                                    // A deliberate repaste: explicit intent, no
+                                    // focus evidence required.
+                                    publish_explicit_capture(last, &mut clipboard_dispatch)?;
                                     ctrl_c_repaste_note = true;
                                 }
                                 _ => {
@@ -3789,7 +3834,7 @@ fn proxy(
                                     let buffer = crate::clipboard::ClipboardBuffer::new(rendered).with_execution_summary(command_block_report_parts(block).0);
                                     retain_or_dispatch_capture(
                                         buffer,
-                                        focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                        focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                         &mut clipboard_dispatch,
                                     )?;
                                     command_block = None;
@@ -3883,7 +3928,7 @@ fn proxy(
                                                 buffer,
                                                 focus
                                                     .as_ref()
-                                                    .is_none_or(|focus| focus.is_focused()),
+                                                    .is_some_and(|focus| focus.may_publish()),
                                                 &mut clipboard_dispatch,
                                             )?;
                                         }
@@ -3896,9 +3941,11 @@ fn proxy(
                                             if repaste { "repaste" } else { "manual_publish" },
                                             &format!("bytes={bytes}"),
                                         );
-                                        retain_or_dispatch_capture(
+                                        // A deliberate request from the session
+                                        // user: explicit intent, no focus
+                                        // evidence required.
+                                        publish_explicit_capture(
                                             buffer,
-                                            focus.as_ref().is_none_or(|focus| focus.is_focused()),
                                             &mut clipboard_dispatch,
                                         )?;
                                     }
@@ -3932,7 +3979,7 @@ fn proxy(
                                             crate::clipboard::ClipboardBuffer::new(rendered).with_execution_summary(command_block_report_parts(block).0);
                                         retain_or_dispatch_capture(
                                             buffer,
-                                            focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                            focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                             &mut clipboard_dispatch,
                                         )?;
                                         command_block = None;
@@ -3978,7 +4025,7 @@ fn proxy(
                                             crate::clipboard::ClipboardBuffer::new(rendered).with_execution_summary(command_block_report_parts(block).0);
                                         retain_or_dispatch_capture(
                                             buffer,
-                                            focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                            focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                             &mut clipboard_dispatch,
                                         )?;
                                     }
@@ -3991,9 +4038,11 @@ fn proxy(
                                         if repaste { "repaste" } else { "manual_publish" },
                                         &format!("bytes={bytes}"),
                                     );
-                                    retain_or_dispatch_capture(
+                                    // A deliberate request from the session
+                                    // user: explicit intent, no focus
+                                    // evidence required.
+                                    publish_explicit_capture(
                                         buffer,
-                                        focus.as_ref().is_none_or(|focus| focus.is_focused()),
                                         &mut clipboard_dispatch,
                                     )?;
                                 }
@@ -4037,7 +4086,7 @@ fn proxy(
                                     );
                                     retain_or_dispatch_capture(
                                         buffer,
-                                        focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                        focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                         &mut clipboard_dispatch,
                                     )?;
                                     command_block = None;
@@ -4073,7 +4122,7 @@ fn proxy(
 
                             retain_or_dispatch_capture(
                                 buffer,
-                                focus.as_ref().is_none_or(|focus| focus.is_focused()),
+                                focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                 &mut clipboard_dispatch,
                             )?;
                             debug_log(
@@ -4137,11 +4186,16 @@ fn proxy(
                 block.results.len()
             ),
         );
-        if focus.as_ref().is_none_or(|focus| focus.is_focused()) {
+        if focus.as_ref().is_some_and(|focus| focus.may_publish()) {
             // The proxy event loop has ended, so retain the existing bounded
             // finalization path until shutdown publication is moved onto the
-            // same asynchronous drain in a follow-up batch.
-            crate::clipboard::process_with_service(&buffer)
+            // same asynchronous drain in a follow-up batch. An automatic
+            // capture: the service grants it only against current focus
+            // evidence, and it is retained locally otherwise.
+            crate::clipboard::process_with_service(
+                &buffer,
+                crate::clipboard_ipc::PublicationIntent::Automatic,
+            )
         } else {
             crate::clipboard::remember(&buffer);
             Ok(())
@@ -4391,7 +4445,10 @@ fn terminate_and_reap_child(child: Pid) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{screen_to_text, screen_viewport_to_text, take_repaste_request};
+    use super::{
+        screen_to_text, screen_viewport_to_text, publish_explicit_capture,
+        retain_or_dispatch_capture, take_repaste_request, ClipboardDispatch,
+    };
 
     #[test]
     fn repaste_requires_both_command_marker_and_control_request() {
@@ -4514,5 +4571,78 @@ mod tests {
 
         assert!(capture.end().is_empty());
         assert!(transcript.segments.is_empty());
+    }
+
+    #[test]
+    fn unfocused_output_waits_in_the_queue_and_publishes_when_focus_arrives() {
+        // Bytes no other test produces, so a parallel test cannot fake a
+        // pass or a failure through the shared saved buffer.
+        let output = format!(
+            "unfocused-output-{}-{:?}",
+            std::process::id(),
+            std::time::Instant::now()
+        )
+        .into_bytes();
+        let buffer = crate::clipboard::ClipboardBuffer::new(output.clone());
+        let mut dispatch = ClipboardDispatch::default();
+
+        retain_or_dispatch_capture(buffer, false, &mut dispatch).unwrap();
+
+        // Retained in the publication queue, remembered for repaste, and
+        // published once confirmed focus arrives.
+        assert_eq!(
+            crate::clipboard::last_copy().map(|last| last.as_bytes().to_vec()),
+            Some(output.clone())
+        );
+        assert!(dispatch.has_pending());
+        assert!(dispatch.begin(false, true).is_none());
+        assert_eq!(
+            dispatch.begin(true, true),
+            Some((output, crate::clipboard_ipc::PublicationIntent::Automatic))
+        );
+    }
+
+    #[test]
+    fn focused_output_is_queued_for_publication() {
+        let output = format!(
+            "focused-output-{}-{:?}",
+            std::process::id(),
+            std::time::Instant::now()
+        )
+        .into_bytes();
+        let buffer = crate::clipboard::ClipboardBuffer::new(output.clone());
+        let mut dispatch = ClipboardDispatch::default();
+
+        retain_or_dispatch_capture(buffer, true, &mut dispatch).unwrap();
+
+        assert_eq!(
+            dispatch.begin(true, true).map(|(bytes, _)| bytes),
+            Some(output)
+        );
+    }
+
+    #[test]
+    fn deliberate_publications_are_queued_with_explicit_intent() {
+        let requested = format!(
+            "repaste-target-{}-{:?}",
+            std::process::id(),
+            std::time::Instant::now()
+        )
+        .into_bytes();
+        let buffer = crate::clipboard::ClipboardBuffer::new(requested.clone());
+        let mut dispatch = ClipboardDispatch::default();
+
+        publish_explicit_capture(buffer, &mut dispatch).unwrap();
+
+        // A deliberate action publishes without focus evidence and stays
+        // available for repaste.
+        assert_eq!(
+            crate::clipboard::last_copy().map(|last| last.as_bytes().to_vec()),
+            Some(requested.clone())
+        );
+        assert_eq!(
+            dispatch.begin(false, true),
+            Some((requested, crate::clipboard_ipc::PublicationIntent::Explicit))
+        );
     }
 }

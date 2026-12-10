@@ -21,3 +21,6 @@
 
 # Local-only working documents
 #/docs/
+
+# Python harness bytecode caches
+__pycache__/

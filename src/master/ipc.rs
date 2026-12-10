@@ -13,6 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::clipboard_ipc as clipboard_protocol;
+use crate::focus::PublicationGrant;
 
 const MAGIC: &[u8; 4] = b"CVBI";
 const VERSION: u16 = 1;
@@ -48,6 +49,10 @@ struct Session {
     token: [u8; TOKEN_SIZE],
     peer_uid: u32,
     peer_pid: i32,
+    /// Set when the session retires (disconnect, unregister or panic
+    /// unwinding). Publication grants reference it so a queued clipboard
+    /// write can never outlive its session.
+    retired: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -69,12 +74,69 @@ enum Authentication {
 
 pub(super) trait ClipboardOperations: Send + Sync {
     fn read_text(&self) -> Result<Option<Vec<u8>>, String>;
-    fn write_text(&self, bytes: Vec<u8>) -> Result<(), String>;
-    fn restore_displaced(&self, _digest: [u8; 32]) -> Result<(), String> {
+    /// Authorized publication. The grant bound at IPC admission is
+    /// mandatory: there is no production path without authorization.
+    fn write_text(&self, bytes: Vec<u8>, grant: PublicationGrant) -> Result<(), String>;
+    fn restore_displaced(
+        &self,
+        _digest: [u8; 32],
+        _grant: PublicationGrant,
+    ) -> Result<(), String> {
         Err("clipboard recovery unsupported".into())
     }
     /// A registered session runs under this compositor socket.
     fn supply_endpoint(&self, _path: PathBuf) {}
+}
+
+/// Mints publication authorizations from the shared focus registry and the
+/// registered session identity. Fail closed: without a usable registry, or
+/// without current, uncontested focus evidence for the authenticated
+/// session's process, no automatic publication is ever admitted.
+struct PublicationAuthority {
+    dir: Option<PathBuf>,
+}
+
+impl PublicationAuthority {
+    /// Production: the registry resolved from the service environment.
+    fn discover() -> Self {
+        Self {
+            dir: crate::focus::registry_dir(),
+        }
+    }
+
+    /// Binds publication to a registered session and to the focus
+    /// generation currently in evidence for that session's process.
+    /// `None` denies publication.
+    fn authorize(
+        &self,
+        session_id: u64,
+        retired: Arc<AtomicBool>,
+        pid: i32,
+    ) -> Option<PublicationGrant> {
+        let dir = self.dir.as_ref()?;
+        if pid <= 0 {
+            return None;
+        }
+        let epoch = crate::focus::PublicationEpoch::observe(dir, pid as u32)?;
+        Some(PublicationGrant::new(
+            session_id,
+            retired,
+            epoch,
+            dir.clone(),
+        ))
+    }
+
+    /// Fails closed: no registry, no publication authorization.
+    #[cfg(test)]
+    fn nowhere() -> Self {
+        Self { dir: None }
+    }
+
+    /// A registry pinned explicitly; for tests.
+    #[cfg(test)]
+    fn at(dir: PathBuf) -> Self {
+        Self { dir: Some(dir) }
+    }
 }
 
 /// Largest `/proc/<pid>/environ` read when looking for a session's
@@ -144,7 +206,7 @@ impl ClipboardOperations for UnavailableClipboard {
         Err("clipboard owner is unavailable".into())
     }
 
-    fn write_text(&self, _bytes: Vec<u8>) -> Result<(), String> {
+    fn write_text(&self, _bytes: Vec<u8>, _grant: PublicationGrant) -> Result<(), String> {
         Err("clipboard owner is unavailable".into())
     }
 }
@@ -178,11 +240,35 @@ impl SessionRegistry {
                 token,
                 peer_uid,
                 peer_pid,
+                retired: Arc::new(AtomicBool::new(false)),
             },
         );
         state.connections.insert(connection_id, id);
 
         Ok((id, token))
+    }
+
+    /// The identity of the session on a connection: its registered id and
+    /// the retirement flag that revokes outstanding publication grants.
+    fn session_identity(
+        &self,
+        connection_id: u64,
+    ) -> Result<(u64, Arc<AtomicBool>), String> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "session registry lock poisoned".to_string())?;
+
+        let Some(id) = state.connections.get(&connection_id) else {
+            return Err("connection is not registered".into());
+        };
+
+        let session = state
+            .sessions
+            .get(id)
+            .ok_or_else(|| "session registry indexes are inconsistent".to_string())?;
+
+        Ok((session.id, Arc::clone(&session.retired)))
     }
 
     fn authenticate(
@@ -238,6 +324,9 @@ impl SessionRegistry {
             .sessions
             .remove(&id)
             .ok_or_else(|| "session registry indexes are inconsistent".to_string())?;
+
+        // Retire the session's outstanding publication grants.
+        session.retired.store(true, Ordering::Release);
 
         Ok(Some(session.id))
     }
@@ -573,7 +662,14 @@ impl Server {
 
         let thread = match thread::Builder::new()
             .name("cvb-ipc-listener".into())
-            .spawn(move || run_listener(listener, thread_shutdown, clipboard))
+            .spawn(move || {
+                run_listener(
+                    listener,
+                    thread_shutdown,
+                    clipboard,
+                    Arc::new(PublicationAuthority::discover()),
+                )
+            })
         {
             Ok(thread) => thread,
             Err(error) => {
@@ -644,12 +740,14 @@ fn run_listener(
     listener: UnixListener,
     shutdown: Arc<AtomicBool>,
     clipboard: Arc<dyn ClipboardOperations>,
+    authority: Arc<PublicationAuthority>,
 ) -> Result<(), String> {
     run_listener_with_services(
         listener,
         shutdown,
         Arc::new(SessionRegistry::default()),
         clipboard,
+        authority,
     )
 }
 
@@ -658,6 +756,7 @@ fn run_listener_with_services(
     shutdown: Arc<AtomicBool>,
     registry: Arc<SessionRegistry>,
     clipboard: Arc<dyn ClipboardOperations>,
+    authority: Arc<PublicationAuthority>,
 ) -> Result<(), String> {
     let active = Arc::new(AtomicUsize::new(0));
     let active_transfers = Arc::new(AtomicUsize::new(0));
@@ -688,6 +787,7 @@ fn run_listener_with_services(
                 let worker_registry = Arc::clone(&registry);
                 let worker_clipboard = Arc::clone(&clipboard);
                 let worker_transfers = Arc::clone(&active_transfers);
+                let worker_authority = Arc::clone(&authority);
                 let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
 
                 match thread::Builder::new()
@@ -701,6 +801,7 @@ fn run_listener_with_services(
                             connection_id,
                             worker_clipboard,
                             worker_transfers,
+                            worker_authority,
                         ) {
                             super::logging::event("ipc_client_closed", &error);
                         }
@@ -1139,6 +1240,38 @@ fn authenticate_clipboard_request(
     }
 }
 
+/// Publication authorization for an authenticated session. An automatic
+/// capture is bound to the registered session identity and to the focus
+/// generation currently in evidence for that session's process; it fails
+/// closed when the focus registry is missing, unreadable, stale or
+/// contested. A deliberate user action declared by the session is bound
+/// through the explicit-intent policy instead, which requires no focus
+/// evidence.
+fn authorize_publication(
+    registry: &SessionRegistry,
+    authority: &PublicationAuthority,
+    connection_id: u64,
+    pid: i32,
+    intent: clipboard_protocol::PublicationIntent,
+) -> Result<PublicationGrant, u16> {
+    let (session_id, retired) = registry
+        .session_identity(connection_id)
+        .map_err(|_| STATUS_INVALID_TOKEN)?;
+    match intent {
+        clipboard_protocol::PublicationIntent::Explicit => {
+            let grant = PublicationGrant::new_explicit(session_id, retired);
+            super::logging::event(
+                "publication_admitted",
+                &format!("session_id={session_id} peer_pid={pid} intent=explicit"),
+            );
+            Ok(grant)
+        }
+        clipboard_protocol::PublicationIntent::Automatic => authority
+            .authorize(session_id, retired, pid)
+            .ok_or(clipboard_protocol::STATUS_UNAUTHORIZED),
+    }
+}
+
 fn handle_clipboard_read(
     stream: &mut UnixStream,
     request_id: u64,
@@ -1235,6 +1368,10 @@ fn handle_clipboard_write(
     connection_id: u64,
     uid: u32,
     pid: i32,
+    // Authorization bound at admission, before transfer assembly. The
+    // same grant is revalidated after assembly and carried to the native
+    // publication boundary; it is never refreshed.
+    grant: PublicationGrant,
 ) -> Result<(), String> {
     if declared_length > clipboard_protocol::MAX_TRANSFER_SIZE {
         return send_status(
@@ -1330,7 +1467,23 @@ fn handle_clipboard_write(
         );
     }
     let bytes = assembler.finish()?;
-    let status = match clipboard.write_text(bytes) {
+    // The authorization bound before assembly must still be valid now.
+    // A focus loss — or a loss followed by reacquisition — changed the
+    // focus generation, and a reacquired focus is a different generation,
+    // never a replacement authorization for this request.
+    if !grant.remains_authorized() {
+        super::logging::event(
+            "publication_denied",
+            &format!("session_id={} peer_pid={pid} phase=after_assembly", grant.session_id()),
+        );
+        return send_status(
+            stream,
+            clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
+            request_id,
+            clipboard_protocol::STATUS_UNAUTHORIZED,
+        );
+    }
+    let status = match clipboard.write_text(bytes, grant) {
         Ok(()) => clipboard_protocol::STATUS_OK,
         Err(_) => clipboard_protocol::STATUS_UNAVAILABLE,
     };
@@ -1349,6 +1502,7 @@ fn handle_client(
     connection_id: u64,
     clipboard: Arc<dyn ClipboardOperations>,
     active_transfers: Arc<AtomicUsize>,
+    authority: Arc<PublicationAuthority>,
 ) -> Result<(), String> {
     stream
         .set_read_timeout(Some(READ_POLL_INTERVAL))
@@ -1516,8 +1670,28 @@ fn handle_client(
                         send_status(&mut stream, operation, frame.request_id, STATUS_BAD_REQUEST)?;
                         continue;
                     }
+                    // Recovery follows the same admission policy as a fresh
+                    // automatic publication: bound to the registered session
+                    // and to the current focus generation.
+                    let grant = match authorize_publication(
+                        &registry,
+                        &authority,
+                        connection_id,
+                        pid,
+                        clipboard_protocol::PublicationIntent::Automatic,
+                    ) {
+                        Ok(grant) => grant,
+                        Err(status) => {
+                            super::logging::event(
+                                "publication_denied",
+                                &format!("peer_pid={pid} operation=restore status={status}"),
+                            );
+                            send_status(&mut stream, operation, frame.request_id, status)?;
+                            continue;
+                        }
+                    };
                     let digest: [u8; 32] = frame.payload[TOKEN_SIZE..].try_into().unwrap();
-                    let status = match clipboard.restore_displaced(digest) {
+                    let status = match clipboard.restore_displaced(digest, grant) {
                         Ok(()) => clipboard_protocol::STATUS_OK,
                         Err(_) => clipboard_protocol::STATUS_UNAVAILABLE,
                     };
@@ -1538,13 +1712,47 @@ fn handle_client(
                         send_status(&mut stream, operation, frame.request_id, status)?;
                         continue;
                     }
-                    if frame.payload.len() != TOKEN_SIZE + 4 {
+                    if frame.payload.len() != TOKEN_SIZE + 5 {
                         send_status(&mut stream, operation, frame.request_id, STATUS_BAD_REQUEST)?;
                         continue;
                     }
-                    let declared_length =
-                        u32::from_be_bytes(frame.payload[TOKEN_SIZE..].try_into().unwrap())
-                            as usize;
+                    // Bind publication authorization before transfer
+                    // assembly, from the authenticated session identity and
+                    // the declared intent.
+                    let intent =
+                        match clipboard_protocol::PublicationIntent::from_wire(
+                            frame.payload[TOKEN_SIZE + 4],
+                        ) {
+                            Some(intent) => intent,
+                            None => {
+                                send_status(
+                                    &mut stream,
+                                    operation,
+                                    frame.request_id,
+                                    STATUS_BAD_REQUEST,
+                                )?;
+                                continue;
+                            }
+                        };
+                    let grant =
+                        match authorize_publication(&registry, &authority, connection_id, pid, intent)
+                        {
+                            Ok(grant) => grant,
+                            Err(status) => {
+                                super::logging::event(
+                                    "publication_denied",
+                                    &format!(
+                                        "peer_pid={pid} operation=write intent={} status={status}",
+                                        intent.wire()
+                                    ),
+                                );
+                                send_status(&mut stream, operation, frame.request_id, status)?;
+                                continue;
+                            }
+                        };
+                    let declared_length = u32::from_be_bytes(
+                        frame.payload[TOKEN_SIZE..TOKEN_SIZE + 4].try_into().unwrap(),
+                    ) as usize;
                     handle_clipboard_write(
                         &mut stream,
                         frame.request_id,
@@ -1557,6 +1765,7 @@ fn handle_client(
                         connection_id,
                         uid,
                         pid,
+                        grant,
                     )?;
                 }
                 operation
@@ -1604,6 +1813,12 @@ mod tests {
         shutdown: Arc<AtomicBool>,
         registry: Arc<SessionRegistry>,
         thread: Option<JoinHandle<Result<(), String>>>,
+        /// Live focus evidence for this test process's session, published in
+        /// the registry the server's publication authority observes. Held
+        /// for the server's lifetime; its `Drop` removes the entry.
+        #[allow(dead_code)]
+        focus: crate::focus::FocusRegistry,
+        focus_dir: PathBuf,
     }
 
     impl TestServer {
@@ -1612,22 +1827,49 @@ mod tests {
         }
 
         fn start_with_clipboard(clipboard: Arc<dyn ClipboardOperations>) -> Self {
+            Self::start_with_focus(clipboard, true)
+        }
+
+        /// `focused: false` leaves the session without confirmed focus
+        /// evidence, so publication admission must deny it.
+        fn start_with_focus(clipboard: Arc<dyn ClipboardOperations>, focused: bool) -> Self {
             let path = std::env::temp_dir().join(format!(
                 "cvb-ipc-test-{}-{}.sock",
                 std::process::id(),
                 NEXT_TEST_SOCKET.fetch_add(1, Ordering::Relaxed),
             ));
 
+            let focus_dir = std::env::temp_dir().join(format!(
+                "cvb-ipc-focus-{}-{}.d",
+                std::process::id(),
+                NEXT_TEST_SOCKET.fetch_add(1, Ordering::Relaxed),
+            ));
+            let mut focus = crate::focus::FocusRegistry::with_dir(
+                focus_dir.clone(),
+                std::process::id(),
+            )
+            .unwrap();
+            if focused {
+                focus.handle(crate::focus::FocusEvent::In);
+            }
+
             let listener = UnixListener::bind(&path).unwrap();
             listener.set_nonblocking(true).unwrap();
 
+            let authority = Arc::new(PublicationAuthority::at(focus_dir.clone()));
             let shutdown = Arc::new(AtomicBool::new(false));
             let registry = Arc::new(SessionRegistry::default());
             let thread_shutdown = Arc::clone(&shutdown);
             let thread_registry = Arc::clone(&registry);
 
             let thread = thread::spawn(move || {
-                run_listener_with_services(listener, thread_shutdown, thread_registry, clipboard)
+                run_listener_with_services(
+                    listener,
+                    thread_shutdown,
+                    thread_registry,
+                    clipboard,
+                    authority,
+                )
             });
 
             Self {
@@ -1635,6 +1877,8 @@ mod tests {
                 shutdown,
                 registry,
                 thread: Some(thread),
+                focus,
+                focus_dir,
             }
         }
 
@@ -1658,6 +1902,7 @@ mod tests {
             if let Err(error) = self.stop() {
                 eprintln!("test IPC server cleanup failed: {error}");
             }
+            let _ = fs::remove_dir_all(&self.focus_dir);
         }
     }
 
@@ -1711,12 +1956,16 @@ mod tests {
 
     struct TestClipboard {
         bytes: Mutex<Option<Vec<u8>>>,
+        /// Whether each publication reached the clipboard with a grant that
+        /// was still authorized at the engine boundary.
+        authorized: Mutex<Vec<bool>>,
     }
 
     impl TestClipboard {
         fn new(bytes: Option<Vec<u8>>) -> Self {
             Self {
                 bytes: Mutex::new(bytes),
+                authorized: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1726,7 +1975,11 @@ mod tests {
             Ok(self.bytes.lock().unwrap().clone())
         }
 
-        fn write_text(&self, bytes: Vec<u8>) -> Result<(), String> {
+        fn write_text(&self, bytes: Vec<u8>, grant: PublicationGrant) -> Result<(), String> {
+            self.authorized
+                .lock()
+                .unwrap()
+                .push(grant.remains_authorized());
             *self.bytes.lock().unwrap() = Some(bytes);
             Ok(())
         }
@@ -1740,6 +1993,18 @@ mod tests {
         read_frame(stream, &shutdown, None, None, FRAME_TIMEOUT)
             .unwrap()
             .unwrap()
+    }
+
+    /// A `CLIPBOARD_WRITE_BEGIN` payload: token, declared length, intent.
+    fn write_begin_payload(
+        token: &[u8],
+        length: u32,
+        intent: clipboard_protocol::PublicationIntent,
+    ) -> Vec<u8> {
+        let mut payload = token.to_vec();
+        payload.extend_from_slice(&length.to_be_bytes());
+        payload.push(intent.wire());
+        payload
     }
 
     #[test]
@@ -1844,8 +2109,11 @@ mod tests {
         let (_, token) = register_test_client(&mut stream);
         let expected = vec![0x3c; clipboard_protocol::MAX_CHUNK_SIZE + 31];
 
-        let mut begin = token.to_vec();
-        begin.extend_from_slice(&(expected.len() as u32).to_be_bytes());
+        let begin = write_begin_payload(
+            &token,
+            expected.len() as u32,
+            clipboard_protocol::PublicationIntent::Automatic,
+        );
         write_frame(
             &mut stream,
             clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
@@ -1879,6 +2147,11 @@ mod tests {
             clipboard_protocol::STATUS_OK
         );
         assert_eq!(*clipboard.bytes.lock().unwrap(), Some(expected));
+        assert_eq!(
+            *clipboard.authorized.lock().unwrap(),
+            vec![true],
+            "a focused publication must reach the boundary with a valid grant"
+        );
     }
 
     #[test]
@@ -1888,8 +2161,11 @@ mod tests {
         let mut stream = UnixStream::connect(&server.path).unwrap();
         let (_, token) = register_test_client(&mut stream);
 
-        let mut begin = token.to_vec();
-        begin.extend_from_slice(&((clipboard_protocol::MAX_CHUNK_SIZE + 1) as u32).to_be_bytes());
+        let begin = write_begin_payload(
+            &token,
+            (clipboard_protocol::MAX_CHUNK_SIZE + 1) as u32,
+            clipboard_protocol::PublicationIntent::Automatic,
+        );
         write_frame(
             &mut stream,
             clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
@@ -1933,9 +2209,11 @@ mod tests {
         let mut stream = UnixStream::connect(&server.path).unwrap();
         let (_, token) = register_test_client(&mut stream);
 
-        let mut oversized = token.to_vec();
-        oversized
-            .extend_from_slice(&((clipboard_protocol::MAX_TRANSFER_SIZE + 1) as u32).to_be_bytes());
+        let oversized = write_begin_payload(
+            &token,
+            (clipboard_protocol::MAX_TRANSFER_SIZE + 1) as u32,
+            clipboard_protocol::PublicationIntent::Automatic,
+        );
         write_frame(
             &mut stream,
             clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
@@ -1949,8 +2227,11 @@ mod tests {
             clipboard_protocol::STATUS_TOO_LARGE
         );
 
-        let mut begin = token.to_vec();
-        begin.extend_from_slice(&1u32.to_be_bytes());
+        let begin = write_begin_payload(
+            &token,
+            1,
+            clipboard_protocol::PublicationIntent::Automatic,
+        );
         write_frame(
             &mut stream,
             clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
@@ -1973,6 +2254,214 @@ mod tests {
             clipboard_protocol::STATUS_BAD_REQUEST
         );
         assert_eq!(*clipboard.bytes.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn publication_without_focus_evidence_is_denied() {
+        let clipboard = Arc::new(TestClipboard::new(Some(b"untouched".to_vec())));
+        let server = TestServer::start_with_focus(clipboard.clone(), false);
+        let mut stream = UnixStream::connect(&server.path).unwrap();
+        let (_, token) = register_test_client(&mut stream);
+
+        // A registered, token-authenticated session that has never received
+        // a focus report must not be authorized to publish.
+        let mut begin = token.to_vec();
+        begin.extend_from_slice(&64u32.to_be_bytes());
+        begin.push(clipboard_protocol::PublicationIntent::Automatic.wire());
+        write_frame(
+            &mut stream,
+            clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
+            80,
+            &begin,
+        )
+        .unwrap();
+        let response = read_test_frame(&mut stream);
+        assert_eq!(
+            u16::from_be_bytes(response.payload[..2].try_into().unwrap()),
+            clipboard_protocol::STATUS_UNAUTHORIZED
+        );
+        assert_eq!(
+            *clipboard.bytes.lock().unwrap(),
+            Some(b"untouched".to_vec()),
+            "a session without confirmed focus must not replace the clipboard"
+        );
+
+        // Recovery admission follows the same policy.
+        let mut restore = token.to_vec();
+        restore.extend_from_slice(&clipboard_protocol::report_digest(b"x"));
+        let response = test_request(
+            &mut stream,
+            clipboard_protocol::CLIPBOARD_RESTORE,
+            81,
+            &restore,
+        );
+        assert_eq!(
+            u16::from_be_bytes(response.payload[..2].try_into().unwrap()),
+            clipboard_protocol::STATUS_UNAUTHORIZED
+        );
+        assert!(clipboard.authorized.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn deliberate_actions_publish_under_explicit_intent_without_focus_evidence() {
+        let clipboard = Arc::new(TestClipboard::new(Some(b"external".to_vec())));
+        // The session has no confirmed focus evidence at all.
+        let server = TestServer::start_with_focus(clipboard.clone(), false);
+        let mut stream = UnixStream::connect(&server.path).unwrap();
+        let (_, token) = register_test_client(&mut stream);
+
+        let expected = b"deliberate copy".to_vec();
+        let begin = write_begin_payload(
+            &token,
+            expected.len() as u32,
+            clipboard_protocol::PublicationIntent::Explicit,
+        );
+        write_frame(
+            &mut stream,
+            clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
+            90,
+            &begin,
+        )
+        .unwrap();
+        let mut chunk = 0u32.to_be_bytes().to_vec();
+        chunk.extend_from_slice(&expected);
+        write_frame(
+            &mut stream,
+            clipboard_protocol::CLIPBOARD_WRITE_CHUNK,
+            90,
+            &chunk,
+        )
+        .unwrap();
+
+        let response = read_test_frame(&mut stream);
+        assert_eq!(
+            u16::from_be_bytes(response.payload[..2].try_into().unwrap()),
+            clipboard_protocol::STATUS_OK,
+            "an explicit user action must not require focus evidence"
+        );
+        assert_eq!(*clipboard.bytes.lock().unwrap(), Some(expected));
+        assert_eq!(*clipboard.authorized.lock().unwrap(), vec![true]);
+
+        // An unknown intent byte is a protocol error, not a silent
+        // authorization.
+        let mut bad = write_begin_payload(
+            &token,
+            4,
+            clipboard_protocol::PublicationIntent::Explicit,
+        );
+        bad[TOKEN_SIZE + 4] = 9;
+        let response = test_request(
+            &mut stream,
+            clipboard_protocol::CLIPBOARD_WRITE_BEGIN,
+            91,
+            &bad,
+        );
+        assert_eq!(
+            u16::from_be_bytes(response.payload.try_into().unwrap()),
+            STATUS_BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn focus_loss_during_assembly_denies_publication_and_reacquisition_does_not_refresh() {
+        let focus_dir = std::env::temp_dir().join(format!(
+            "cvb-ipc-focus-loss-{}-{}.d",
+            std::process::id(),
+            NEXT_TEST_SOCKET.fetch_add(1, Ordering::Relaxed),
+        ));
+        let mut focus = crate::focus::FocusRegistry::with_dir(
+            focus_dir.clone(),
+            std::process::id(),
+        )
+        .unwrap();
+        focus.handle(crate::focus::FocusEvent::In);
+
+        let registry = SessionRegistry::default();
+        let uid = unsafe { libc::geteuid() };
+        let pid = std::process::id() as i32;
+        registry.register(100, uid, pid).unwrap();
+        let (session_id, retired) = registry.session_identity(100).unwrap();
+        let authority = PublicationAuthority::at(focus_dir.clone());
+
+        // Admission mints the grant while the terminal is focused.
+        let grant = authority.authorize(session_id, retired, pid).unwrap();
+        assert!(grant.remains_authorized());
+
+        // A complete transfer waits in the stream.
+        let expected = vec![0x40u8; clipboard_protocol::MAX_CHUNK_SIZE + 7];
+        let (mut client, mut server_end) = UnixStream::pair().unwrap();
+        let mut cursor = clipboard_protocol::ChunkCursor::new(&expected).unwrap();
+        while let Some((index, chunk)) = cursor.next() {
+            let mut payload = Vec::with_capacity(4 + chunk.len());
+            payload.extend_from_slice(&index.to_be_bytes());
+            payload.extend_from_slice(chunk);
+            write_frame(
+                &mut client,
+                clipboard_protocol::CLIPBOARD_WRITE_CHUNK,
+                70,
+                &payload,
+            )
+            .unwrap();
+        }
+
+        // While the transfer is assembled, the terminal loses focus...
+        focus.handle(crate::focus::FocusEvent::Out);
+        assert!(!grant.remains_authorized());
+
+        // ...and regains it. The reacquired focus is a new generation,
+        // never a replacement authorization for the in-flight request.
+        focus.handle(crate::focus::FocusEvent::In);
+        assert!(
+            !grant.remains_authorized(),
+            "reacquired focus must not refresh the bound authorization"
+        );
+
+        let clipboard = TestClipboard::new(None);
+        let active = Arc::new(AtomicUsize::new(0));
+        let shutdown = AtomicBool::new(false);
+        // A silent connected socket stands in for the peer pidfd.
+        let (keepalive, _silent) = UnixStream::pair().unwrap();
+        let result = handle_clipboard_write(
+            &mut server_end,
+            70,
+            expected.len(),
+            &shutdown,
+            keepalive.as_raw_fd(),
+            &clipboard,
+            active,
+            &registry,
+            100,
+            uid,
+            pid,
+            grant,
+        );
+
+        assert!(result.is_ok(), "{result:?}");
+        let response = read_test_frame(&mut client);
+        assert_eq!(
+            response.operation,
+            clipboard_protocol::CLIPBOARD_WRITE_BEGIN | RESPONSE_BIT
+        );
+        assert_eq!(
+            u16::from_be_bytes(response.payload[..2].try_into().unwrap()),
+            clipboard_protocol::STATUS_UNAUTHORIZED
+        );
+        assert_eq!(*clipboard.bytes.lock().unwrap(), None);
+        assert!(clipboard.authorized.lock().unwrap().is_empty());
+
+        drop(keepalive);
+        drop(focus);
+        let _ = fs::remove_dir_all(&focus_dir);
+    }
+
+    #[test]
+    fn publication_authority_fails_closed_without_a_registry() {
+        let authority = PublicationAuthority::nowhere();
+        assert!(
+            authority
+                .authorize(1, Arc::new(AtomicBool::new(false)), std::process::id() as i32)
+                .is_none()
+        );
     }
 
     #[test]
@@ -2540,6 +3029,21 @@ mod tests {
         assert!(registry.revoke(10).unwrap().is_some());
         assert_eq!(registry.revoke(10).unwrap(), None);
         assert_eq!(registry.session_count(), 0);
+    }
+
+    #[test]
+    fn session_retirement_revokes_outstanding_publication_grants() {
+        let registry = SessionRegistry::default();
+        registry.register(10, 1000, 1234).unwrap();
+
+        let (_, retired) = registry.session_identity(10).unwrap();
+        assert!(!retired.load(Ordering::Acquire));
+
+        registry.revoke(10).unwrap();
+        assert!(
+            retired.load(Ordering::Acquire),
+            "retirement must invalidate the session's outstanding grants"
+        );
     }
 
     #[test]

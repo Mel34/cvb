@@ -160,12 +160,21 @@ class FakeClipboardService:
                                 )
                                 send_ipc_frame(stream, 0x8004, request_id, chunk)
                     elif operation == 5:
-                        if len(payload) != 36 or payload[:32] != token:
+                        if len(payload) != 37 or payload[:32] != token:
                             send_ipc_frame(
                                 stream, 0x8005, request_id, struct.pack(">H", 3)
                             )
                             continue
-                        declared = struct.unpack(">I", payload[32:])[0]
+                        declared = struct.unpack(">I", payload[32:36])[0]
+                        # Publication intent: 0 automatic, 1 explicit (a
+                        # deliberate user action). Unknown values are a
+                        # protocol error, matching the real service.
+                        intent = payload[36]
+                        if intent not in (0, 1):
+                            send_ipc_frame(
+                                stream, 0x8005, request_id, struct.pack(">H", 1)
+                            )
+                            continue
                         if declared > 16 * 1024 * 1024:
                             send_ipc_frame(
                                 stream, 0x8005, request_id, struct.pack(">H", 7)

@@ -158,7 +158,8 @@ def run_command(
     before = len(clipboard_files(clipboard_dir))
     os.write(master, command.encode("utf-8") + b"\n")
     # Wait for the shell command to finish before waiting for clipboard
-    # publication. Capture may be deferred while the terminal is unfocused.
+    # publication. These commands run while the terminal is focused; output
+    # completing unfocused is never published (see the deferred-output test).
     terminal_output = read_until_end_marker()
     if terminal_expected:
         # CVB may answer output seen in the same read as the END marker
@@ -293,28 +294,16 @@ def main():
             read_until_end_marker()
             check("interactive CVB session starts", True)
 
+            # Focus selection (src/focus.rs): a session never assumes focus
+            # at startup, so the session-start capture is not published; it
+            # is retained in the session for explicit repaste.
             launch_captures = clipboard_files(clipboard_dir)
-            launch_text = (
-                launch_captures[0].read_text(encoding="utf-8", errors="replace")
-                if launch_captures
-                else ""
-            )
             check(
-                "launch clipboard holds the manual",
-                bool(launch_text.strip()),
-                f"launch_text={launch_text[:80]!r}",
+                "session start publishes nothing without confirmed focus",
+                not launch_captures,
+                [path.name for path in launch_captures],
             )
 
-            run_command(
-                "captures ordinary command output",
-                "printf 'PTY_SINGLE_OK\\n'",
-                clipboard_dir,
-                (b"Terminal output:", b"PTY_SINGLE_OK"),
-            )
-
-            # Focus selection (src/focus.rs): the terminal's focus reports are
-            # CVB's, never the shell's, and they are published for the other
-            # sessions to compare.
             focus_file = runtime / "cvb" / "focus" / str(child_pid)
 
             def focus_state():
@@ -333,8 +322,24 @@ def main():
                     time.sleep(0.05)
                 return None
 
+            # The harness acts as the terminal: report the window as
+            # focused, the way a real terminal does once its window is
+            # mapped. Input written before the proxy enters raw mode is
+            # flushed by its own TCSAFLUSH, so the report is sent only now.
+            os.write(master, b"\x1b[I")
             started = wait_for_focus(1)
-            check("a new session publishes itself as focused", started is not None, started)
+            check(
+                "a focus-in report establishes the session's focus state",
+                started is not None,
+                started,
+            )
+
+            run_command(
+                "captures ordinary command output",
+                "printf 'PTY_SINGLE_OK\\n'",
+                clipboard_dir,
+                (b"Terminal output:", b"PTY_SINGLE_OK"),
+            )
 
             os.write(master, b"\x1b[O")
             lost = wait_for_focus(0)
@@ -348,21 +353,30 @@ def main():
                 (started, gained),
             )
 
-            # Reproduce deferred publication replacing a command copied while
-            # the terminal was unfocused. The report must be suppressed, the
-            # displaced command restored, and that command run only on a second
-            # explicit paste by the user.
+            # The semi-automatic policy: output completing while the terminal
+            # is unfocused stays pending and is published automatically when
+            # confirmed focus returns, with fresh authorization for the new
+            # attempt. The published report is then suppressed when pasted
+            # back, restoring the displaced command for a second explicit
+            # paste by the user.
             os.write(master, b"\x1b[O")
             if wait_for_focus(0) is None:
-                raise RuntimeError("recovery test focus-out failed")
+                raise RuntimeError("deferred-output test focus-out failed")
             os.write(master, b"printf 'DEFERRED_REPORT_MARKER\\n'\n")
             read_until_end_marker()
             displaced = b"printf 'RECOVERED_COMMAND_OK\\n'\n"
             publish_clipboard(clipboard_dir, displaced)
             report_before = len(clipboard_files(clipboard_dir))
             os.write(master, b"\x1b[I")
+            if wait_for_focus(1) is None:
+                raise RuntimeError("deferred-output test focus-in failed")
             report_payloads = wait_for_payload(clipboard_dir, report_before + 1)
             report = report_payloads[report_before]
+            check(
+                "deferred output is published when focus returns",
+                b"DEFERRED_REPORT_MARKER" in report,
+                report,
+            )
             wrapped_report = b"\x1b[200~" + report + b"\x1b[201~"
             restore_before = len(clipboard_files(clipboard_dir))
             os.write(master, wrapped_report)
@@ -435,6 +449,9 @@ def main():
                 (restored, bytes(buffer)[-300:]),
             )
 
+            # Focus reports typed inside a command line are stripped before
+            # the shell sees them. The trailing focus-out leaves the session
+            # unfocused, so the capture publishes when focus returns.
             run_command(
                 "focus reports typed into a command never reach the shell",
                 "printf 'PTY_FOCUS_%s\\n' \x1b[Oab\x1b[Ic\x1b[O",
@@ -443,13 +460,30 @@ def main():
                 focus_after=True,
             )
 
+            # A program that turns focus reports off does not silence the
+            # session: the proxy switches them back on. The mode change
+            # invalidated the focus evidence, so the capture stays pending
+            # until a fresh focus report arrives.
             del buffer[:]
-            run_command(
+            mode_before = len(clipboard_files(clipboard_dir))
+            os.write(master, b"printf '\\033[?1004l'\n")
+            mode_output = read_until_end_marker()
+            drain_terminal(0.3)
+            check(
                 "a program that turns focus reports off does not silence the session",
-                "printf '\\033[?1004l'",
-                clipboard_dir,
-                (b"completed successfully",),
-                terminal_expected=(b"\x1b[?1004h",),
+                b"\x1b[?1004h" in mode_output + bytes(buffer)
+                and len(clipboard_files(clipboard_dir)) == mode_before,
+                bytes(buffer)[-200:],
+            )
+
+            # A fresh focus report publishes the retained capture and
+            # resumes automatic publication.
+            os.write(master, b"\x1b[I")
+            pending_payloads = wait_for_payload(clipboard_dir, mode_before + 1)
+            check(
+                "a fresh focus report publishes output retained across a mode change",
+                b"completed successfully" in pending_payloads[mode_before],
+                pending_payloads[mode_before],
             )
 
             run_command(
@@ -1683,6 +1717,11 @@ fi""",
             fcntl.ioctl(master, 0x5414, struct.pack("HHHH", 24, 80, 0, 0))
             buffer.clear()
             read_until_end_marker()
+            # The acting terminal reports focus for this session too: an
+            # unfocused session retains the report below instead of
+            # publishing it.
+            os.write(master, b"\x1b[I")
+            time.sleep(0.1)
 
             # The DEBUG trap publishes metadata before exec replaces Bash.
             incomplete_before = len(clipboard_files(clipboard_dir))
