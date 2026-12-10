@@ -232,6 +232,7 @@ pub struct FocusRegistry {
     dir: PathBuf,
     me: Entry,
     start_time: u64,
+    evidence_valid: bool,
 }
 
 impl FocusRegistry {
@@ -250,8 +251,7 @@ impl FocusRegistry {
         Self::with_dir(dir, std::process::id())
     }
 
-    /// Opens the registry in `dir` for the session `pid`. A new session starts
-    /// out focused: it was started from the terminal the user is looking at.
+    /// Opens the registry without assuming that the terminal has focus.
     pub fn with_dir(dir: PathBuf, pid: u32) -> Option<Self> {
         fs::create_dir_all(&dir).ok()?;
         let start_time = process_start_time(pid)?;
@@ -259,10 +259,11 @@ impl FocusRegistry {
             dir,
             me: Entry {
                 pid,
-                focused: true,
+                focused: false,
                 last_in: monotonic_ns(),
             },
             start_time,
+            evidence_valid: false,
         };
         registry.remove_stale();
         registry.publish().ok()?;
@@ -277,14 +278,39 @@ impl FocusRegistry {
             }
             FocusEvent::Out => self.me.focused = false,
         }
-        // A registry that cannot be written leaves the old state in place;
-        // other sessions then see a stale entry, which is the safe direction.
-        let _ = self.publish();
+        self.evidence_valid = self.publish().is_ok();
+        if !self.evidence_valid {
+            self.me.focused = false;
+        }
     }
 
     /// Whether this terminal window currently has keyboard focus.
     pub fn is_focused(&self) -> bool {
-        self.me.focused
+        self.evidence_valid && self.me.focused
+    }
+
+    /// Automatic publication requires confirmed, uncontested focus evidence.
+    /// Unlike hotkey selection, registry errors must deny publication.
+    pub fn may_publish(&self) -> bool {
+        if !self.is_focused() {
+            return false;
+        }
+        let Ok(entries) = fs::read_dir(&self.dir) else { return false; };
+        let mut own_seen = false;
+        for item in entries {
+            let Ok(item) = item else { return false; };
+            let Some(pid) = item.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else { continue; };
+            let Some(start) = process_start_time(pid) else { continue; };
+            let Some((entry, recorded_start)) = fs::read_to_string(item.path()).ok().and_then(|text| parse_entry(&text)) else { return false; };
+            if entry.pid != pid { return false; }
+            if recorded_start != start { continue; }
+            if pid == self.me.pid {
+                own_seen = entry == self.me && recorded_start == self.start_time;
+            } else if entry.focused {
+                return false;
+            }
+        }
+        own_seen
     }
 
     /// Does this session answer the hotkey that was just pressed? Errors count
@@ -554,7 +580,9 @@ mod tests {
         let parent = std::os::unix::process::parent_id();
 
         let mut registry = FocusRegistry::with_dir(dir.clone(), me).unwrap();
-        assert!(registry.answers_hotkey(), "alone, and focused at start");
+        assert!(registry.answers_hotkey(), "alone");
+        assert!(!registry.is_focused());
+        assert!(!registry.may_publish());
 
         // The parent process stands in for a second live session.
         let parent_start = process_start_time(parent).unwrap();
@@ -582,7 +610,11 @@ mod tests {
 
         registry.handle(FocusEvent::In);
         assert!(registry.is_focused());
+        assert!(registry.may_publish());
+        publish_parent(1, monotonic_ns());
+        assert!(!registry.may_publish());
         publish_parent(0, 1);
+        assert!(registry.may_publish());
         assert!(registry.answers_hotkey());
 
         // A file of a finished process is deleted and ignored.
@@ -620,5 +652,6 @@ mod tests {
         let registry = FocusRegistry::with_dir(dir.clone(), std::process::id()).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         assert!(registry.answers_hotkey());
+        assert!(!registry.may_publish());
     }
 }
