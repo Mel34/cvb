@@ -480,6 +480,25 @@ struct CommandBlockSummary {
 }
 
 impl CommandBlockSummary {
+    fn colored(self) -> String {
+        fn count(n: usize, label: &str, color: u8) -> String {
+            if n == 0 {
+                format!("{n} {label}")
+            } else {
+                format!("\x1b[{color}m{n} {label}\x1b[0m")
+            }
+        }
+        let mut text = format!("{}, {}, {}",
+            count(self.passed, "passed", 32),
+            count(self.failed, "failed", 31),
+            count(self.incomplete, "incomplete", 33));
+        if self.not_started != 0 {
+            text.push_str(", ");
+            text.push_str(&count(self.not_started, "not started", 33));
+        }
+        text
+    }
+
     fn plain(self) -> String {
         let mut text = format!("{} passed, {} failed, {} incomplete", self.passed, self.failed, self.incomplete);
         if self.not_started != 0 {
@@ -2804,6 +2823,8 @@ fn proxy(
     let mut man_request_confirmed = false;
     let mut man_request_buffer: Option<crate::clipboard::ClipboardBuffer> = None;
     let mut command_block: Option<CommandBlockCapture> = None;
+    let mut execution_summary: Option<CommandBlockSummary> = None;
+    let mut summary_pending = false;
     // The shell is reading input: READY (prompt hooks done) or CONT
     // (continuation prompt) arrived since the last START, END or line CVB
     // wrote for a pasted command block.
@@ -2862,6 +2883,8 @@ fn proxy(
     let proxy_result = (|| -> Result<(), String> {
         loop {
             if let Some(block) = command_block.as_mut() {
+                execution_summary = None;
+                summary_pending = false;
                 if shell_reading && let Some(line) = block.next_line() {
                     write_to_master(master, &line)?;
                     shell_reading = false;
@@ -2887,6 +2910,8 @@ fn proxy(
                             block.lines.len()
                         ),
                     );
+                    execution_summary = Some(command_block_report_parts(block).0);
+                    summary_pending = true;
                     publish_command_block_report(
                         block,
                         focus.as_ref().is_none_or(|focus| focus.is_focused()),
@@ -2982,6 +3007,13 @@ fn proxy(
                     Ok(()) => restore_in_flight = true,
                     Err(error) => debug_log("clipboard_restore_enqueue_failed", &error),
                 }
+            }
+
+            if summary_pending && shell_reading && chunk_pager.is_none() {
+                if let Some(summary) = execution_summary {
+                    show_note(&summary.colored(), master, &stdout, &mut screen_terminal)?;
+                }
+                summary_pending = false;
             }
 
             let focused = focus.as_ref().is_none_or(|focus| focus.is_focused());
@@ -3686,6 +3718,8 @@ fn proxy(
                                 );
                                 if block.done() {
                                     // The paste ended inside a compound command.
+                                    execution_summary = Some(command_block_report_parts(block).0);
+                                    summary_pending = true;
                                     let rendered = render_command_block_report(block);
                                     let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
                                     retain_or_dispatch_capture(
@@ -3775,6 +3809,8 @@ fn proxy(
                                                     .is_some_and(|focus| !focus.is_focused()),
                                                 sound,
                                             );
+                                            execution_summary = Some(command_block_report_parts(block).0);
+                                            summary_pending = true;
                                             let rendered = render_command_block_report(block);
                                             let buffer =
                                                 crate::clipboard::ClipboardBuffer::new(rendered);
@@ -3824,6 +3860,8 @@ fn proxy(
                                             focus.as_ref().is_some_and(|focus| !focus.is_focused()),
                                             sound,
                                         );
+                                        execution_summary = Some(command_block_report_parts(block).0);
+                                        summary_pending = true;
                                         let rendered = render_command_block_report(block);
                                         let buffer =
                                             crate::clipboard::ClipboardBuffer::new(rendered);
@@ -3868,6 +3906,8 @@ fn proxy(
                                             focus.as_ref().is_some_and(|focus| !focus.is_focused()),
                                             sound,
                                         );
+                                        execution_summary = Some(command_block_report_parts(block).0);
+                                        summary_pending = true;
                                         let rendered = render_command_block_report(block);
                                         let buffer =
                                             crate::clipboard::ClipboardBuffer::new(rendered);
@@ -3917,6 +3957,8 @@ fn proxy(
                                         focus.as_ref().is_some_and(|focus| !focus.is_focused()),
                                         sound,
                                     );
+                                    execution_summary = Some(command_block_report_parts(block).0);
+                                    summary_pending = true;
                                     let rendered = render_command_block_report(block);
                                     let captured_bytes = rendered.len();
                                     let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
