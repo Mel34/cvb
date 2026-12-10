@@ -472,7 +472,7 @@ fn push_source(report: &mut String, index: usize, total: usize, source: &[String
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CommandBlockSummary {
+pub(crate) struct CommandBlockSummary {
     passed: usize,
     failed: usize,
     incomplete: usize,
@@ -2069,7 +2069,7 @@ fn publish_command_block_report(
     dispatch: &mut ClipboardDispatch,
 ) -> Result<(), String> {
     let rendered = render_command_block_report(block);
-    let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
+    let buffer = crate::clipboard::ClipboardBuffer::new(rendered).with_execution_summary(command_block_report_parts(block).0);
     retain_or_dispatch_capture(buffer, focused, dispatch)
 }
 
@@ -2605,7 +2605,27 @@ fn handle_chunk_pager_action(
     Ok(())
 }
 
-fn show_chunk_pager_status(status: &str) -> Result<(), String> {
+fn show_chunk_pager_status(pager: &crate::clipboard::ChunkPager, cols: u16) -> Result<(), String> {
+    let full = pager.status_line();
+    let width = usize::from(cols.saturating_sub(1));
+    let status = if let Some(summary) = pager.execution_summary() {
+        let plain = summary.plain();
+        if plain.len() + 3 + full.chars().count() <= width {
+            format!("{} | {full}", summary.colored())
+        } else {
+            let compact = pager.compact_status_line();
+            let counts = format!("{}P {}F {}I {}N", summary.passed, summary.failed, summary.incomplete, summary.not_started);
+            if plain.len() + 3 + compact.len() <= width {
+                format!("{} | {compact}", summary.colored())
+            } else {
+                format!("{counts} | {compact}").chars().take(width).collect()
+            }
+        }
+    } else if full.chars().count() <= width {
+        full
+    } else {
+        pager.compact_status_line().chars().take(width).collect()
+    };
     eprint!("\r\x1b[2K{status}");
     std::io::stderr()
         .flush()
@@ -3216,8 +3236,8 @@ fn proxy(
                                             )?;
                                         }
                                         if pager_write && let Some(pager) = chunk_pager.as_mut() {
-                                            let status = pager.mark_published();
-                                            show_chunk_pager_status(&status)?;
+                                            pager.mark_published();
+                                            show_chunk_pager_status(pager, cols)?;
                                             let action = pager.process_buffered(Instant::now());
                                             handle_chunk_pager_action(
                                                 master,
@@ -3376,6 +3396,9 @@ fn proxy(
                 screen_terminal
                     .screen_mut()
                     .set_size(winsize.ws_row, winsize.ws_col);
+                if let Some(pager) = chunk_pager.as_ref() {
+                    show_chunk_pager_status(pager, cols)?;
+                }
             }
             if signal_events
                 .intersects(nix::poll::PollFlags::POLLERR | nix::poll::PollFlags::POLLHUP)
@@ -3721,7 +3744,7 @@ fn proxy(
                                     execution_summary = Some(command_block_report_parts(block).0);
                                     summary_pending = true;
                                     let rendered = render_command_block_report(block);
-                                    let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
+                                    let buffer = crate::clipboard::ClipboardBuffer::new(rendered).with_execution_summary(command_block_report_parts(block).0);
                                     retain_or_dispatch_capture(
                                         buffer,
                                         focus.as_ref().is_none_or(|focus| focus.is_focused()),
@@ -3813,7 +3836,7 @@ fn proxy(
                                             summary_pending = true;
                                             let rendered = render_command_block_report(block);
                                             let buffer =
-                                                crate::clipboard::ClipboardBuffer::new(rendered);
+                                                crate::clipboard::ClipboardBuffer::new(rendered).with_execution_summary(command_block_report_parts(block).0);
                                             retain_or_dispatch_capture(
                                                 buffer,
                                                 focus
@@ -3864,7 +3887,7 @@ fn proxy(
                                         summary_pending = true;
                                         let rendered = render_command_block_report(block);
                                         let buffer =
-                                            crate::clipboard::ClipboardBuffer::new(rendered);
+                                            crate::clipboard::ClipboardBuffer::new(rendered).with_execution_summary(command_block_report_parts(block).0);
                                         retain_or_dispatch_capture(
                                             buffer,
                                             focus.as_ref().is_none_or(|focus| focus.is_focused()),
@@ -3910,7 +3933,7 @@ fn proxy(
                                         summary_pending = true;
                                         let rendered = render_command_block_report(block);
                                         let buffer =
-                                            crate::clipboard::ClipboardBuffer::new(rendered);
+                                            crate::clipboard::ClipboardBuffer::new(rendered).with_execution_summary(command_block_report_parts(block).0);
                                         retain_or_dispatch_capture(
                                             buffer,
                                             focus.as_ref().is_none_or(|focus| focus.is_focused()),
@@ -3961,7 +3984,7 @@ fn proxy(
                                     summary_pending = true;
                                     let rendered = render_command_block_report(block);
                                     let captured_bytes = rendered.len();
-                                    let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
+                                    let buffer = crate::clipboard::ClipboardBuffer::new(rendered).with_execution_summary(command_block_report_parts(block).0);
                                     debug_log(
                                         "command_block_dispatch",
                                         &format!(
@@ -4032,7 +4055,7 @@ fn proxy(
                 if let Some(pager) = chunk_pager.as_ref()
                     && !pager.is_publishing()
                 {
-                    show_chunk_pager_status(&pager.status_line())?;
+                    show_chunk_pager_status(pager, cols)?;
                 }
             }
         }
@@ -4062,7 +4085,7 @@ fn proxy(
 
     let finalization_result = if let Some(block) = command_block.as_ref() {
         let rendered = render_command_block_report(block);
-        let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
+        let buffer = crate::clipboard::ClipboardBuffer::new(rendered).with_execution_summary(command_block_report_parts(block).0);
         debug_log(
             "command_block_incomplete_dispatch",
             &format!(
