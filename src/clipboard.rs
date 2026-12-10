@@ -7,6 +7,7 @@ use crate::client::ipc::SessionClient;
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ClipboardBuffer {
     contents: Vec<u8>,
+    execution_summary: Option<crate::pty::CommandBlockSummary>,
 }
 
 const DEFAULT_COPY_LIMIT: usize = 9_750;
@@ -554,6 +555,14 @@ impl ChunkPager {
         self.publishing
     }
 
+    pub(crate) fn execution_summary(&self) -> Option<crate::pty::CommandBlockSummary> {
+        self.original.as_ref().and_then(|buffer| buffer.execution_summary)
+    }
+
+    pub(crate) fn compact_status_line(&self) -> String {
+        format!("{}/{} Space/q", self.index + 1, self.chunks.len())
+    }
+
     pub(crate) fn status_line(&self) -> String {
         chunk_status_line(self.index, self.chunks.len())
     }
@@ -775,7 +784,13 @@ impl ClipboardBuffer {
     pub(crate) fn new(contents: impl Into<Vec<u8>>) -> Self {
         Self {
             contents: contents.into(),
+            execution_summary: None,
         }
+    }
+
+    pub(crate) fn with_execution_summary(mut self, summary: crate::pty::CommandBlockSummary) -> Self {
+        self.execution_summary = Some(summary);
+        self
     }
 
     pub(crate) fn len(&self) -> usize {

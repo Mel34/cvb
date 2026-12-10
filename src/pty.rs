@@ -471,7 +471,44 @@ fn push_source(report: &mut String, index: usize, total: usize, source: &[String
     }
 }
 
-fn render_command_block_report(block: &CommandBlockCapture) -> Vec<u8> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CommandBlockSummary {
+    passed: usize,
+    failed: usize,
+    incomplete: usize,
+    not_started: usize,
+}
+
+impl CommandBlockSummary {
+    fn colored(self) -> String {
+        fn count(n: usize, label: &str, color: u8) -> String {
+            if n == 0 {
+                format!("{n} {label}")
+            } else {
+                format!("\x1b[{color}m{n} {label}\x1b[0m")
+            }
+        }
+        let mut text = format!("{}, {}, {}",
+            count(self.passed, "passed", 32),
+            count(self.failed, "failed", 31),
+            count(self.incomplete, "incomplete", 33));
+        if self.not_started != 0 {
+            text.push_str(", ");
+            text.push_str(&count(self.not_started, "not started", 33));
+        }
+        text
+    }
+
+    fn plain(self) -> String {
+        let mut text = format!("{} passed, {} failed, {} incomplete", self.passed, self.failed, self.incomplete);
+        if self.not_started != 0 {
+            text.push_str(&format!(", {} not started", self.not_started));
+        }
+        text
+    }
+}
+
+fn command_block_report_parts(block: &CommandBlockCapture) -> (CommandBlockSummary, Vec<String>, Vec<&String>) {
     // Whatever the shell had not finished when the report was made: the
     // command it was reading or running, then lines it never reached.
     let mut running = block.open.clone();
@@ -492,10 +529,20 @@ fn render_command_block_report(block: &CommandBlockCapture) -> Vec<u8> {
         .filter(|line| is_command_line(line))
         .collect();
 
+    let passed = block.results.iter().filter(|result| result.status == 0).count();
+    let summary = CommandBlockSummary {
+        passed,
+        failed: block.results.len() - passed,
+        incomplete: usize::from(!running.is_empty()),
+        not_started: not_started.len(),
+    };
+    (summary, running, not_started)
+}
+
+fn render_command_block_report(block: &CommandBlockCapture) -> Vec<u8> {
+    let (summary, running, not_started) = command_block_report_parts(block);
     let total = block.results.len() + usize::from(!running.is_empty());
     let mut report = String::from("Command block results:\n\n");
-    let mut passed = 0usize;
-    let mut failed = 0usize;
 
     for (index, result) in block.results.iter().enumerate() {
         push_source(&mut report, index + 1, total, &result.source);
@@ -505,16 +552,13 @@ fn render_command_block_report(block: &CommandBlockCapture) -> Vec<u8> {
         }
 
         if result.status == 0 {
-            passed += 1;
             report.push_str("Exit status: 0 (PASS)\n\n");
         } else {
-            failed += 1;
             report.push_str(&format!("Exit status: {} (FAIL)\n\n", result.status));
         }
     }
 
-    let incomplete = usize::from(!running.is_empty());
-    if incomplete == 1 {
+    if summary.incomplete == 1 {
         push_source(&mut report, total, total, &running);
         if block.cancelled {
             report.push_str("Exit status: INCOMPLETE (cancelled with Ctrl+C)\n\n");
@@ -538,12 +582,8 @@ fn render_command_block_report(block: &CommandBlockCapture) -> Vec<u8> {
         report.push('\n');
     }
 
-    report.push_str(&format!(
-        "Command block: {passed} passed, {failed} failed, {incomplete} incomplete"
-    ));
-    if !not_started.is_empty() {
-        report.push_str(&format!(", {} not started", not_started.len()));
-    }
+    report.push_str("Command block: ");
+    report.push_str(&summary.plain());
     report.push_str(".\n");
 
     report.into_bytes()
@@ -2029,7 +2069,7 @@ fn publish_command_block_report(
     dispatch: &mut ClipboardDispatch,
 ) -> Result<(), String> {
     let rendered = render_command_block_report(block);
-    let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
+    let buffer = crate::clipboard::ClipboardBuffer::new(rendered).with_execution_summary(command_block_report_parts(block).0);
     retain_or_dispatch_capture(buffer, focused, dispatch)
 }
 
@@ -2565,11 +2605,63 @@ fn handle_chunk_pager_action(
     Ok(())
 }
 
-fn show_chunk_pager_status(status: &str) -> Result<(), String> {
+fn format_pager_status(summary: Option<CommandBlockSummary>, full: String, compact: String, cols: u16) -> String {
+    let width = usize::from(cols.saturating_sub(1));
+    if let Some(summary) = summary {
+        let plain = summary.plain();
+        if plain.len() + 3 + full.chars().count() <= width {
+            format!("{} | {full}", summary.colored())
+        } else {
+            let counts = format!("{}P {}F {}I {}N", summary.passed, summary.failed, summary.incomplete, summary.not_started);
+            if plain.len() + 3 + compact.len() <= width {
+                format!("{} | {compact}", summary.colored())
+            } else {
+                format!("{counts} | {compact}").chars().take(width).collect()
+            }
+        }
+    } else if full.chars().count() <= width {
+        full
+    } else {
+        compact.chars().take(width).collect()
+    }
+}
+
+fn show_chunk_pager_status(pager: &crate::clipboard::ChunkPager, cols: u16) -> Result<(), String> {
+    let status = format_pager_status(pager.execution_summary(), pager.status_line(), pager.compact_status_line(), cols);
     eprint!("\r\x1b[2K{status}");
     std::io::stderr()
         .flush()
         .map_err(|error| format!("CVB: unable to update chunk status: {error}"))
+}
+
+#[cfg(test)]
+mod execution_summary_tests {
+    use super::*;
+
+    #[test]
+    fn summary_matches_report_and_keeps_report_plain() {
+        let mut block = CommandBlockCapture::new(b"fi\n");
+        assert!(block.next_line().is_some());
+        block.line_completes(None, 2);
+        let summary = command_block_report_parts(&block).0;
+        assert_eq!(summary.plain(), "0 passed, 1 failed, 0 incomplete");
+        let report = String::from_utf8(render_command_block_report(&block)).unwrap();
+        assert!(report.ends_with(&format!("Command block: {}.\n", summary.plain())));
+        assert!(!report.contains('\x1b'));
+        assert!(summary.colored().contains("\x1b[31m1 failed\x1b[0m"));
+    }
+
+    #[test]
+    fn pager_status_prioritizes_execution_and_fits_narrow_width() {
+        let summary = CommandBlockSummary { passed: 2, failed: 1, incomplete: 0, not_started: 0 };
+        let wide = format_pager_status(Some(summary), "2/4 navigate".into(), "2/4 Space/q".into(), 100);
+        assert!(wide.starts_with(&summary.colored()));
+        assert!(wide.ends_with("2/4 navigate"));
+        let narrow = format_pager_status(Some(summary), "2/4 navigate".into(), "2/4 Space/q".into(), 30);
+        assert!(narrow.starts_with("2P 1F 0I 0N"));
+        assert!(narrow.chars().count() < 30);
+        assert_eq!(format_pager_status(None, "2/4 navigate".into(), "2/4 Space/q".into(), 100), "2/4 navigate");
+    }
 }
 
 fn fail_chunk_pager(
@@ -2783,6 +2875,8 @@ fn proxy(
     let mut man_request_confirmed = false;
     let mut man_request_buffer: Option<crate::clipboard::ClipboardBuffer> = None;
     let mut command_block: Option<CommandBlockCapture> = None;
+    let mut execution_summary: Option<CommandBlockSummary> = None;
+    let mut summary_pending = false;
     // The shell is reading input: READY (prompt hooks done) or CONT
     // (continuation prompt) arrived since the last START, END or line CVB
     // wrote for a pasted command block.
@@ -2841,6 +2935,8 @@ fn proxy(
     let proxy_result = (|| -> Result<(), String> {
         loop {
             if let Some(block) = command_block.as_mut() {
+                execution_summary = None;
+                summary_pending = false;
                 if shell_reading && let Some(line) = block.next_line() {
                     write_to_master(master, &line)?;
                     shell_reading = false;
@@ -2866,6 +2962,8 @@ fn proxy(
                             block.lines.len()
                         ),
                     );
+                    execution_summary = Some(command_block_report_parts(block).0);
+                    summary_pending = true;
                     publish_command_block_report(
                         block,
                         focus.as_ref().is_none_or(|focus| focus.is_focused()),
@@ -2961,6 +3059,23 @@ fn proxy(
                     Ok(()) => restore_in_flight = true,
                     Err(error) => debug_log("clipboard_restore_enqueue_failed", &error),
                 }
+            }
+
+            if summary_pending && shell_reading && chunk_pager.is_none() {
+                if let Some(summary) = execution_summary {
+                    // Only locally generated counts and SGR codes enter this path.
+                    // show_note escapes control characters from untrusted text.
+                    let screen = format!("\r\n{}\r\n", summary.colored());
+                    screen_terminal.process(screen.as_bytes());
+                    {
+                        let mut out = stdout.lock();
+                        out.write_all(screen.as_bytes())
+                            .and_then(|()| out.flush())
+                            .map_err(|error| format!("CVB: stdout write failed: {error}"))?;
+                    }
+                    write_to_master(master, crate::patch::deliver::REDRAW_SEQUENCE)?;
+                }
+                summary_pending = false;
             }
 
             let focused = focus.as_ref().is_none_or(|focus| focus.is_focused());
@@ -3163,8 +3278,8 @@ fn proxy(
                                             )?;
                                         }
                                         if pager_write && let Some(pager) = chunk_pager.as_mut() {
-                                            let status = pager.mark_published();
-                                            show_chunk_pager_status(&status)?;
+                                            pager.mark_published();
+                                            show_chunk_pager_status(pager, cols)?;
                                             let action = pager.process_buffered(Instant::now());
                                             handle_chunk_pager_action(
                                                 master,
@@ -3323,6 +3438,9 @@ fn proxy(
                 screen_terminal
                     .screen_mut()
                     .set_size(winsize.ws_row, winsize.ws_col);
+                if let Some(pager) = chunk_pager.as_ref() {
+                    show_chunk_pager_status(pager, cols)?;
+                }
             }
             if signal_events
                 .intersects(nix::poll::PollFlags::POLLERR | nix::poll::PollFlags::POLLHUP)
@@ -3665,8 +3783,10 @@ fn proxy(
                                 );
                                 if block.done() {
                                     // The paste ended inside a compound command.
+                                    execution_summary = Some(command_block_report_parts(block).0);
+                                    summary_pending = true;
                                     let rendered = render_command_block_report(block);
-                                    let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
+                                    let buffer = crate::clipboard::ClipboardBuffer::new(rendered).with_execution_summary(command_block_report_parts(block).0);
                                     retain_or_dispatch_capture(
                                         buffer,
                                         focus.as_ref().is_none_or(|focus| focus.is_focused()),
@@ -3754,9 +3874,11 @@ fn proxy(
                                                     .is_some_and(|focus| !focus.is_focused()),
                                                 sound,
                                             );
+                                            execution_summary = Some(command_block_report_parts(block).0);
+                                            summary_pending = true;
                                             let rendered = render_command_block_report(block);
                                             let buffer =
-                                                crate::clipboard::ClipboardBuffer::new(rendered);
+                                                crate::clipboard::ClipboardBuffer::new(rendered).with_execution_summary(command_block_report_parts(block).0);
                                             retain_or_dispatch_capture(
                                                 buffer,
                                                 focus
@@ -3803,9 +3925,11 @@ fn proxy(
                                             focus.as_ref().is_some_and(|focus| !focus.is_focused()),
                                             sound,
                                         );
+                                        execution_summary = Some(command_block_report_parts(block).0);
+                                        summary_pending = true;
                                         let rendered = render_command_block_report(block);
                                         let buffer =
-                                            crate::clipboard::ClipboardBuffer::new(rendered);
+                                            crate::clipboard::ClipboardBuffer::new(rendered).with_execution_summary(command_block_report_parts(block).0);
                                         retain_or_dispatch_capture(
                                             buffer,
                                             focus.as_ref().is_none_or(|focus| focus.is_focused()),
@@ -3847,9 +3971,11 @@ fn proxy(
                                             focus.as_ref().is_some_and(|focus| !focus.is_focused()),
                                             sound,
                                         );
+                                        execution_summary = Some(command_block_report_parts(block).0);
+                                        summary_pending = true;
                                         let rendered = render_command_block_report(block);
                                         let buffer =
-                                            crate::clipboard::ClipboardBuffer::new(rendered);
+                                            crate::clipboard::ClipboardBuffer::new(rendered).with_execution_summary(command_block_report_parts(block).0);
                                         retain_or_dispatch_capture(
                                             buffer,
                                             focus.as_ref().is_none_or(|focus| focus.is_focused()),
@@ -3896,9 +4022,11 @@ fn proxy(
                                         focus.as_ref().is_some_and(|focus| !focus.is_focused()),
                                         sound,
                                     );
+                                    execution_summary = Some(command_block_report_parts(block).0);
+                                    summary_pending = true;
                                     let rendered = render_command_block_report(block);
                                     let captured_bytes = rendered.len();
-                                    let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
+                                    let buffer = crate::clipboard::ClipboardBuffer::new(rendered).with_execution_summary(command_block_report_parts(block).0);
                                     debug_log(
                                         "command_block_dispatch",
                                         &format!(
@@ -3969,7 +4097,7 @@ fn proxy(
                 if let Some(pager) = chunk_pager.as_ref()
                     && !pager.is_publishing()
                 {
-                    show_chunk_pager_status(&pager.status_line())?;
+                    show_chunk_pager_status(pager, cols)?;
                 }
             }
         }
@@ -3999,7 +4127,7 @@ fn proxy(
 
     let finalization_result = if let Some(block) = command_block.as_ref() {
         let rendered = render_command_block_report(block);
-        let buffer = crate::clipboard::ClipboardBuffer::new(rendered);
+        let buffer = crate::clipboard::ClipboardBuffer::new(rendered).with_execution_summary(command_block_report_parts(block).0);
         debug_log(
             "command_block_incomplete_dispatch",
             &format!(
