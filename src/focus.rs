@@ -214,7 +214,7 @@ fn process_start_time(pid: u32) -> Option<u64> {
 fn parse_entry(text: &str) -> Option<(Entry, u64)> {
     let mut fields = text.split_whitespace();
     let pid = fields.next()?.parse().ok()?;
-    let focused = fields.next()? == "1";
+    let focused = match fields.next()? { "1" => true, "0" => false, _ => return None };
     let last_in = fields.next()?.parse().ok()?;
     let start_time = fields.next()?.parse().ok()?;
     Some((
@@ -225,6 +225,49 @@ fn parse_entry(text: &str) -> Option<(Entry, u64)> {
         },
         start_time,
     ))
+}
+
+/// Snapshot of positive focus evidence for a registered process.
+/// A new focus-in changes the epoch even if the process remains the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicationEpoch {
+    pid: u32,
+    start_time: u64,
+    last_in: u64,
+}
+
+impl PublicationEpoch {
+    pub fn observe(dir: &Path, pid: u32) -> Option<Self> {
+        let start_time = process_start_time(pid)?;
+        let mut epoch = None;
+        for item in fs::read_dir(dir).ok()? {
+            let item = item.ok()?;
+            let Some(other) = item.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else { continue; };
+            let Some(start) = process_start_time(other) else {
+                if Path::new(&format!("/proc/{other}")).try_exists().ok()? {
+                    return None;
+                }
+                continue;
+            };
+            let (entry, recorded_start) = parse_entry(&fs::read_to_string(item.path()).ok()?)?;
+            if entry.pid != other { return None; }
+            if recorded_start != start { continue; }
+            if entry.focused {
+                if other != pid || epoch.is_some() { return None; }
+                epoch = Some(Self { pid, start_time, last_in: entry.last_in });
+            }
+        }
+        epoch
+    }
+
+    pub fn current(pid: u32) -> Option<Self> {
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty())?;
+        Self::observe(&Path::new(&runtime).join("cvb").join("focus"), pid)
+    }
+
+    pub fn remains_current(self) -> bool {
+        Self::current(self.pid) == Some(self)
+    }
 }
 
 /// This session's entry in the registry directory.
