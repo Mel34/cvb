@@ -61,7 +61,7 @@ The active CVB session is indicated by a red dot in the prompt.
 
 Commands entered inside the session are captured when they complete. Their visible terminal output is copied to the Wayland clipboard.
 
-A session copies to the clipboard only while its terminal window has confirmed keyboard focus, so a command finishing in a background terminal never replaces what you are working with. Output that completes while the window is unfocused is not copied: it is kept in the session and never published automatically on a later focus return. The prompt says so once (`CVB: this window did not have focus ...`); run `cvb repaste` to copy it. A newer capture replaces an older one that was still waiting.
+A session copies to the clipboard only while its terminal window has confirmed keyboard focus, so a command finishing in a background terminal never replaces what you are working with. Output that completes while the window is unfocused is kept and copied as soon as the window regains focus; a newer capture replaces an older one that was still waiting. Each publication attempt is authorized afresh by `cvb-service` when it is made.
 
 Deliberate actions are never blocked by missing focus evidence: `cvb repaste`, the screen-capture hotkey, `cvb man` and standalone copies (`cvb <PATH>...`) publish through the session's explicit-intent policy, which the authenticated cvb-service authorizes without a focus check.
 
@@ -103,7 +103,7 @@ Every resident session reads the keyboard itself, so one key press reaches all o
 
 CVB asks the terminal to report focus changes (DECSET 1004, supported by most modern terminals, foot among them) and handles those reports itself; they never reach the shell or a program. Each session records its focus state in `$XDG_RUNTIME_DIR/cvb/focus/`, and files of finished sessions are removed. A session that cannot read or write that directory answers anyway, so a capture is never lost.
 
-- A new session does not count as focused: it waits for its terminal's first focus-in report before any automatic copy. A terminal that sends no focus reports therefore never publishes output automatically (its captures are kept for `cvb repaste`, and deliberate actions such as the screen-capture hotkey still copy); with such a terminal set `CVB_FOCUS=off` to silence the focus machinery.
+- A new session does not count as focused: it waits for its terminal's first focus-in report before any automatic copy, and the session-start capture is published once that report arrives. A terminal that sends no focus reports therefore never publishes output automatically (captures stay available for `cvb repaste`, and deliberate actions such as the screen-capture hotkey still copy); with such a terminal set `CVB_FOCUS=off` to silence the focus machinery.
 - `CVB_FOCUS=off` turns focus tracking off: every session answers the hotkey, and deliberate actions copy through the explicit-intent policy. Without focus tracking there is no evidence a window is entitled to publish, so automatic output copies are denied and kept for `cvb repaste` instead.
 - Programs inside the session (an editor, for example) do not receive focus reports.
 
@@ -317,7 +317,7 @@ All clipboard access goes through `cvb-service`, one per-user process that owns 
 
 - **Compositor.** The service connects to the compositor named by its own `WAYLAND_DISPLAY`. A user service often starts at login before the compositor has exported that variable, so the service also takes the compositor socket from the environment of the first CVB session that registers, and connects then. Requests that arrive while that connection is being made wait for it.
 - **Ownership.** What CVB copies stays on the clipboard after the terminal that copied it closes, because the service, not the session, owns the selection.
-- **Outages.** If output cannot be copied, the session says so once, at the prompt: `CVB: cvb-service is not running ...` (output waiting is copied once the service is back, as long as the window keeps focus; sessions reconnect within two seconds), `CVB: this window did not have focus ...` (the output is kept for `cvb repaste` and is not copied when focus returns) or `CVB: output was not copied: ...` (use `cvb repaste` when the clipboard works again). A different cause is reported again; a successful copy ends the outage.
+- **Outages.** If output cannot be copied, the session says so once, at the prompt: `CVB: cvb-service is not running ...` (output waiting is copied once the service is back and the window has focus; sessions reconnect within two seconds) or `CVB: output was not copied: ...` (use `cvb repaste` when the clipboard works again). A different cause is reported again; a successful copy ends the outage.
 - **Pasting CVB's own output.** Pasting the report CVB just copied into a CVB terminal, by mistake, does nothing: the paste is dropped and the clipboard you had before CVB replaced it comes back, provided CVB's report is still the current clipboard. Anything you copied since is never overwritten. Terminals that rewrite pasted line endings (LF to CR) or drop control bytes are handled.
 
 When a captured command produces no visible terminal output, CVB copies a message naming the command and reporting success or failure, including the exit status. For example:

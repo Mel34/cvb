@@ -42,6 +42,11 @@ impl QueuedCapture {
 /// pending capture, but never mutates the bytes already owned by the IPC
 /// client. A failure before the transfer starts restores the pending capture;
 /// a server rejection or uncertain disconnect never replays a started write.
+///
+/// Automatic captures wait in the queue while the terminal is unfocused and
+/// are published when confirmed focus arrives; each publication attempt is
+/// admitted afresh by the service. Deliberate actions queue with explicit
+/// intent and publish without focus evidence.
 #[derive(Default)]
 pub(crate) struct ClipboardDispatch {
     pending: Option<QueuedCapture>,
@@ -224,34 +229,6 @@ impl ClipboardDispatch {
         Some((bytes, intent))
     }
 
-    /// The owner's deferred-output policy: when the focus generation ends,
-    /// waiting automatic publications are dropped from the queue — they were
-    /// remembered when queued and stay available for explicit repaste, but
-    /// are never published automatically on a later focus return. Deliberate
-    /// publications are not focus-bound and are retained.
-    ///
-    /// Returns whether any automatic publication was dropped.
-    pub(crate) fn automatic_focus_lost(&mut self) -> bool {
-        let mut dropped = false;
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|queued| !queued.explicit_intent())
-        {
-            self.pending = None;
-            dropped = true;
-        }
-        if self
-            .ordered
-            .iter()
-            .any(|queued| !queued.explicit_intent())
-        {
-            self.ordered.retain(|queued| queued.explicit_intent());
-            dropped = true;
-        }
-        dropped
-    }
-
     /// Complete the one active transfer. Only an acknowledged write is
     /// considered published. A response error is terminal for that attempt:
     /// do not replay a write after the service has rejected it.
@@ -388,31 +365,14 @@ mod tests {
     }
 
     #[test]
-    fn focus_loss_drops_waiting_automatic_publications_but_not_explicit_ones() {
+    fn automatic_captures_wait_for_focus_and_publish_when_it_arrives() {
         let mut dispatch = ClipboardDispatch::default();
-        dispatch.queue(buffer(b"automatic"));
-        dispatch.queue_ordered(buffer(b"ordered report"));
-        dispatch.queue_explicit(buffer(b"deliberate"));
+        dispatch.queue(buffer(b"capture"));
 
-        assert!(dispatch.automatic_focus_lost());
-        assert_eq!(dispatch.pending_bytes(), Some(b"deliberate".as_slice()));
-        assert!(!dispatch.has_ordered_pending());
-
-        // The retained deliberate action still publishes without focus.
-        assert_eq!(
-            dispatch.begin(false, true),
-            Some((b"deliberate".to_vec(), PublicationIntent::Explicit))
-        );
-    }
-
-    #[test]
-    fn focus_loss_without_waiting_publications_reports_nothing_dropped() {
-        let mut dispatch = ClipboardDispatch::default();
-        assert!(!dispatch.automatic_focus_lost());
-
-        dispatch.queue_explicit(buffer(b"deliberate"));
-        assert!(!dispatch.automatic_focus_lost());
-        assert_eq!(dispatch.pending_bytes(), Some(b"deliberate".as_slice()));
+        // Retained in the queue while unfocused, never dropped.
+        assert!(dispatch.begin(false, true).is_none());
+        assert_eq!(dispatch.pending_bytes(), Some(b"capture".as_slice()));
+        assert_eq!(dispatch.begin(true, true), automatic(b"capture"));
     }
 
     #[test]

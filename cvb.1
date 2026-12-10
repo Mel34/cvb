@@ -56,9 +56,9 @@ Start a resident CVB Bash session. The Bash wrapper must have been sourced (see 
 
 Commands entered in the session are captured when they complete. Their visible terminal output is copied to the Wayland clipboard.
 
-A session copies to the clipboard only while its terminal window has confirmed keyboard focus. Output that completes while the window is unfocused is not copied: it is kept in the session and never published automatically on a later focus return; run
-.B "cvb repaste"
-to copy it. A newer capture replaces an older one that was still waiting. Deliberate actions
+A session copies to the clipboard only while its terminal window has confirmed keyboard focus. Output that completes while the window is unfocused is kept and copied when the window regains focus; a newer capture replaces an older one that was still waiting. Each publication attempt is authorized afresh by
+.B cvb\-service
+when it is made. Deliberate actions
 .RB ( "cvb repaste" ", " "cvb man" ", the screen-capture hotkey, standalone copies)
 publish through the session's explicit-intent policy without a focus check.
 
@@ -218,7 +218,7 @@ CVB asks the terminal for focus reports (DECSET 1004) and handles them itself; t
 Each session records its focus state in
 .IR $XDG_RUNTIME_DIR/cvb/focus/ .
 A session that cannot read or write that directory answers anyway.
-A new session does not count as focused: it waits for its terminal's first focus-in report before any automatic copy, so a terminal that sends no focus reports never publishes output automatically (captures are kept for
+A new session does not count as focused: it waits for its terminal's first focus-in report before any automatic copy, and the session-start capture is published once that report arrives. A terminal that sends no focus reports never publishes output automatically (captures stay available for
 .BR "cvb repaste" "; "
 deliberate actions still copy).
 .TP

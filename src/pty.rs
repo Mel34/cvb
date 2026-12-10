@@ -1860,10 +1860,6 @@ struct ClipboardOutage {
 enum OutageCause {
     ServiceUnreachable,
     WriteRejected,
-    /// The terminal did not hold focus, so the output was never queued for
-    /// publication. It is retained locally for explicit repaste and is not
-    /// published automatically when focus returns.
-    NotFocused,
 }
 
 impl ClipboardOutage {
@@ -1889,18 +1885,6 @@ It is copied once the service starts (systemctl --user start cvb.service)."
         self.fail(OutageCause::WriteRejected, format!(
             "CVB: output was not copied: {reason}. Run `cvb repaste` once the clipboard works again."
         ));
-    }
-
-    /// The owner's deferred-output policy: without focus the output is not
-    /// published — not now, and not automatically when focus returns. It is
-    /// retained locally for an explicit repaste.
-    fn not_focused(&mut self) {
-        self.fail(
-            OutageCause::NotFocused,
-            "CVB: this window did not have focus, so the output was not copied. \
-Run `cvb repaste` to copy it."
-                .into(),
-        );
     }
 
     fn fail(&mut self, cause: OutageCause, note: String) {
@@ -1932,16 +1916,12 @@ mod screen_note_tests {
         outage.recovered();
         outage.write_rejected("CVB clipboard owner is unavailable");
         let rejected = outage.take_note().unwrap();
-        outage.recovered();
-        outage.not_focused();
-        let not_focused = outage.take_note().unwrap();
 
         for note in [
             super::CTRL_C_REPASTE_NOTE,
             super::BLOCK_BUSY_NOTE,
             unreachable.as_str(),
             rejected.as_str(),
-            not_focused.as_str(),
         ] {
             assert!(!note.chars().any(char::is_control), "{note:?}");
             let screen = String::from_utf8(crate::patch::deliver::screen_bytes(note)).unwrap();
@@ -2087,11 +2067,10 @@ fn publish_command_block_report(
     block: &CommandBlockCapture,
     focused: bool,
     dispatch: &mut ClipboardDispatch,
-    outage: &mut ClipboardOutage,
 ) -> Result<(), String> {
     let rendered = render_command_block_report(block);
     let buffer = crate::clipboard::ClipboardBuffer::new(rendered).with_execution_summary(command_block_report_parts(block).0);
-    retain_or_dispatch_capture(buffer, focused, dispatch, outage)
+    retain_or_dispatch_capture(buffer, focused, dispatch)
 }
 
 /// What the proxy holds about a pasted patch between keystrokes.
@@ -2504,28 +2483,25 @@ fn present_patch_report(
     write_to_master(master, crate::patch::deliver::REDRAW_SEQUENCE)
 }
 
-/// Route a completed automatic capture. With confirmed publication
-/// eligibility the capture is queued for service publication. Without it
-/// the output is retained locally for an explicit repaste and is never
-/// published automatically — not when the service returns, and not when
-/// focus returns.
+/// Route a completed automatic capture into the publication queue. The
+/// capture waits while the terminal is unfocused and is published when
+/// confirmed focus arrives; the service admits each publication attempt
+/// with fresh authorization.
 fn retain_or_dispatch_capture(
     buffer: crate::clipboard::ClipboardBuffer,
     focused: bool,
     dispatch: &mut ClipboardDispatch,
-    outage: &mut ClipboardOutage,
 ) -> Result<(), String> {
     let bytes = buffer.len();
+    dispatch.queue(buffer);
 
     if focused {
-        dispatch.queue(buffer);
         debug_log("clipboard_dispatch_queued", &format!("bytes={bytes}"));
     } else {
-        // The capture is retained for repaste without entering the
-        // publication queue, so a later focus return cannot publish it.
-        crate::clipboard::remember(&buffer);
-        debug_log("clipboard_capture_retained_locally", &format!("bytes={bytes}"));
-        outage.not_focused();
+        debug_log(
+            "clipboard_dispatch_deferred",
+            &format!("bytes={bytes} focused=false"),
+        );
     }
 
     Ok(())
@@ -3026,7 +3002,6 @@ fn proxy(
                         block,
                         focus.as_ref().is_some_and(|focus| focus.may_publish()),
                         &mut clipboard_dispatch,
-                        &mut clipboard_outage,
                     )?;
                     command_block = None;
                 }
@@ -3428,24 +3403,11 @@ fn proxy(
                         expired_focus_prefix = Some(expired);
                         for report in reports {
                             debug_log("focus_report", &format!("{report:?}"));
-                            let was_eligible = focus.is_focused();
                             focus.handle(report);
 
-                            if was_eligible && !focus.is_focused() {
-                                // The focus generation ended. Automatic
-                                // publications waiting in the queue are
-                                // retained locally for explicit repaste;
-                                // they must not publish when focus returns.
-                                if clipboard_dispatch.automatic_focus_lost() {
-                                    clipboard_outage.not_focused();
-                                    debug_log(
-                                        "clipboard_automatic_dropped",
-                                        "reason=focus_generation_ended",
-                                    );
-                                }
-                            }
-
                             if report == crate::focus::FocusEvent::In {
+                                // Confirmed focus: pending automatic output
+                                // and the interactive pager may resume.
                                 clipboard_dispatch.retry_chunked();
                             }
                         }
@@ -3790,18 +3752,7 @@ fn proxy(
                 if let Some(focus) = focus.as_mut()
                     && focus_mode.mentions_mode(output)
                 {
-                    let was_eligible = focus.is_focused();
                     focus.invalidate();
-                    // The focus generation ended: waiting automatic
-                    // publications are retained locally, never published on
-                    // a later focus return.
-                    if was_eligible && clipboard_dispatch.automatic_focus_lost() {
-                        clipboard_outage.not_focused();
-                        debug_log(
-                            "clipboard_automatic_dropped",
-                            "reason=focus_mode_interruption",
-                        );
-                    }
                     stdout
                         .write_all(crate::focus::ENABLE)
                         .map_err(|error| format!("CVB: stdout write failed: {error}"))?;
@@ -3885,7 +3836,6 @@ fn proxy(
                                         buffer,
                                         focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                         &mut clipboard_dispatch,
-                                        &mut clipboard_outage,
                                     )?;
                                     command_block = None;
                                 }
@@ -3980,7 +3930,6 @@ fn proxy(
                                                     .as_ref()
                                                     .is_some_and(|focus| focus.may_publish()),
                                                 &mut clipboard_dispatch,
-                                                &mut clipboard_outage,
                                             )?;
                                         }
                                         command_block = None;
@@ -4032,7 +3981,6 @@ fn proxy(
                                             buffer,
                                             focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                             &mut clipboard_dispatch,
-                                            &mut clipboard_outage,
                                         )?;
                                         command_block = None;
                                     }
@@ -4079,7 +4027,6 @@ fn proxy(
                                             buffer,
                                             focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                             &mut clipboard_dispatch,
-                                            &mut clipboard_outage,
                                         )?;
                                     }
                                     command_block = None;
@@ -4141,7 +4088,6 @@ fn proxy(
                                         buffer,
                                         focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                         &mut clipboard_dispatch,
-                                        &mut clipboard_outage,
                                     )?;
                                     command_block = None;
                                 }
@@ -4178,7 +4124,6 @@ fn proxy(
                                 buffer,
                                 focus.as_ref().is_some_and(|focus| focus.may_publish()),
                                 &mut clipboard_dispatch,
-                                &mut clipboard_outage,
                             )?;
                             debug_log(
                                 "clipboard_capture_retained",
@@ -4502,7 +4447,7 @@ fn terminate_and_reap_child(child: Pid) -> Result<(), String> {
 mod tests {
     use super::{
         screen_to_text, screen_viewport_to_text, publish_explicit_capture,
-        retain_or_dispatch_capture, take_repaste_request, ClipboardDispatch, ClipboardOutage,
+        retain_or_dispatch_capture, take_repaste_request, ClipboardDispatch,
     };
 
     #[test]
@@ -4629,7 +4574,7 @@ mod tests {
     }
 
     #[test]
-    fn unfocused_output_is_retained_locally_and_never_queued() {
+    fn unfocused_output_waits_in_the_queue_and_publishes_when_focus_arrives() {
         // Bytes no other test produces, so a parallel test cannot fake a
         // pass or a failure through the shared saved buffer.
         let output = format!(
@@ -4640,22 +4585,21 @@ mod tests {
         .into_bytes();
         let buffer = crate::clipboard::ClipboardBuffer::new(output.clone());
         let mut dispatch = ClipboardDispatch::default();
-        let mut outage = ClipboardOutage::default();
 
-        retain_or_dispatch_capture(buffer, false, &mut dispatch, &mut outage).unwrap();
+        retain_or_dispatch_capture(buffer, false, &mut dispatch).unwrap();
 
-        // Retained for explicit repaste, but never published: nothing is
-        // eligible, with or without focus.
+        // Retained in the publication queue, remembered for repaste, and
+        // published once confirmed focus arrives.
         assert_eq!(
             crate::clipboard::last_copy().map(|last| last.as_bytes().to_vec()),
-            Some(output)
+            Some(output.clone())
         );
-        assert!(!dispatch.has_pending());
-        assert!(dispatch.begin(true, true).is_none());
-        // The user is told the output was not copied.
-        assert!(outage.take_note().is_some_and(|note| {
-            note.contains("did not have focus") && note.contains("cvb repaste")
-        }));
+        assert!(dispatch.has_pending());
+        assert!(dispatch.begin(false, true).is_none());
+        assert_eq!(
+            dispatch.begin(true, true),
+            Some((output, crate::clipboard_ipc::PublicationIntent::Automatic))
+        );
     }
 
     #[test]
@@ -4668,15 +4612,13 @@ mod tests {
         .into_bytes();
         let buffer = crate::clipboard::ClipboardBuffer::new(output.clone());
         let mut dispatch = ClipboardDispatch::default();
-        let mut outage = ClipboardOutage::default();
 
-        retain_or_dispatch_capture(buffer, true, &mut dispatch, &mut outage).unwrap();
+        retain_or_dispatch_capture(buffer, true, &mut dispatch).unwrap();
 
         assert_eq!(
             dispatch.begin(true, true).map(|(bytes, _)| bytes),
             Some(output)
         );
-        assert!(outage.take_note().is_none());
     }
 
     #[test]

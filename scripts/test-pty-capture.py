@@ -353,56 +353,36 @@ def main():
                 (started, gained),
             )
 
-            # The owner's deferred-output policy: output completing while the
-            # terminal is unfocused is never published automatically — not even
-            # when focus returns. It is retained in the session for an
-            # explicit repaste, which publishes under the explicit-intent
-            # policy with fresh authorization.
+            # The semi-automatic policy: output completing while the terminal
+            # is unfocused stays pending and is published automatically when
+            # confirmed focus returns, with fresh authorization for the new
+            # attempt. The published report is then suppressed when pasted
+            # back, restoring the displaced command for a second explicit
+            # paste by the user.
             os.write(master, b"\x1b[O")
             if wait_for_focus(0) is None:
                 raise RuntimeError("deferred-output test focus-out failed")
-            deferred_before = len(clipboard_files(clipboard_dir))
             os.write(master, b"printf 'DEFERRED_REPORT_MARKER\\n'\n")
             read_until_end_marker()
+            displaced = b"printf 'RECOVERED_COMMAND_OK\\n'\n"
+            publish_clipboard(clipboard_dir, displaced)
+            report_before = len(clipboard_files(clipboard_dir))
             os.write(master, b"\x1b[I")
             if wait_for_focus(1) is None:
                 raise RuntimeError("deferred-output test focus-in failed")
-            time.sleep(0.5)
-            drain_terminal(0.2)
-            deferred_output = bytes(buffer)
+            report_payloads = wait_for_payload(clipboard_dir, report_before + 1)
+            report = report_payloads[report_before]
             check(
-                "unfocused output is not published when focus returns",
-                len(clipboard_files(clipboard_dir)) == deferred_before,
-                clipboard_files(clipboard_dir),
-            )
-            check(
-                "the prompt says unfocused output was not copied",
-                b"this window did not have focus" in deferred_output,
-                deferred_output[-300:],
-            )
-
-            # The retained output is available for an explicit repaste, which
-            # publishes without regard to the focus history above. The
-            # external clipboard takes the selection first, so the repaste
-            # displaces it and a later paste of the report restores it.
-            displaced = b"printf 'RECOVERED_COMMAND_OK\\n'\n"
-            publish_clipboard(clipboard_dir, displaced)
-            repaste_before = len(clipboard_files(clipboard_dir))
-            os.write(master, b"cvb repaste\n")
-            report_payloads = wait_for_payload(clipboard_dir, repaste_before + 1)
-            report = report_payloads[repaste_before]
-            check(
-                "explicit repaste publishes the retained output",
+                "deferred output is published when focus returns",
                 b"DEFERRED_REPORT_MARKER" in report,
                 report,
             )
-
             wrapped_report = b"\x1b[200~" + report + b"\x1b[201~"
             restore_before = len(clipboard_files(clipboard_dir))
             os.write(master, wrapped_report)
             restored_payloads = wait_for_payload(clipboard_dir, restore_before + 1)
             check(
-                "repasted report paste restores displaced command without executing report",
+                "deferred report paste restores displaced command without executing report",
                 restored_payloads[-1] == displaced
                 and b"DEFERRED_REPORT_MARKER" not in bytes(buffer),
                 restored_payloads[-1],
@@ -471,25 +451,18 @@ def main():
 
             # Focus reports typed inside a command line are stripped before
             # the shell sees them. The trailing focus-out leaves the session
-            # unfocused, so the capture is retained rather than published.
-            del buffer[:]
-            typed_before = len(clipboard_files(clipboard_dir))
-            os.write(
-                master,
-                "printf 'PTY_FOCUS_%s\\n' \x1b[Oab\x1b[Ic\x1b[O".encode("latin-1") + b"\n",
-            )
-            typed_output = read_until_end_marker()
-            time.sleep(0.4)
-            check(
+            # unfocused, so the capture publishes when focus returns.
+            run_command(
                 "focus reports typed into a command never reach the shell",
-                b"PTY_FOCUS_abc" in typed_output
-                and len(clipboard_files(clipboard_dir)) == typed_before,
-                (typed_output[-200:], clipboard_files(clipboard_dir)),
+                "printf 'PTY_FOCUS_%s\\n' \x1b[Oab\x1b[Ic\x1b[O",
+                clipboard_dir,
+                (b"PTY_FOCUS_abc",),
+                focus_after=True,
             )
 
             # A program that turns focus reports off does not silence the
             # session: the proxy switches them back on. The mode change
-            # invalidated the focus evidence, so this capture is retained
+            # invalidated the focus evidence, so the capture stays pending
             # until a fresh focus report arrives.
             del buffer[:]
             mode_before = len(clipboard_files(clipboard_dir))
@@ -503,14 +476,14 @@ def main():
                 bytes(buffer)[-200:],
             )
 
-            # Refocus with a fresh report; only then does publication
-            # resume automatically.
+            # A fresh focus report publishes the retained capture and
+            # resumes automatic publication.
             os.write(master, b"\x1b[I")
-            run_command(
-                "a fresh focus report re-enables publication after a mode change",
-                "printf 'PTY_MODE_RECOVERED\\n'",
-                clipboard_dir,
-                (b"PTY_MODE_RECOVERED",),
+            pending_payloads = wait_for_payload(clipboard_dir, mode_before + 1)
+            check(
+                "a fresh focus report publishes output retained across a mode change",
+                b"completed successfully" in pending_payloads[mode_before],
+                pending_payloads[mode_before],
             )
 
             run_command(
