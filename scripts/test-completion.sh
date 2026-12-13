@@ -71,7 +71,9 @@ cd "$repo" || exit 1
 COMP_WORDBREAKS=$' \t\n"\'><=;|&(:'
 
 check 'first word offers subcommands, options and files' 'cvb ' \
-    "$(lines --help --version -h -V context pull repaste README.md docs new.rs src target | sort)"
+    "$(lines --help --version -h -V context man pull repaste README.md docs new.rs src target | sort)"
+check 'man is completed' 'cvb ma' "$(lines man)"
+check 'man takes no arguments' 'cvb man ' ''
 check 'subcommand prefix' 'cvb pu' "$(lines pull)"
 check 'option prefix' 'cvb --v' "$(lines --version)"
 check 'path argument' 'cvb sr' "$(lines src)"

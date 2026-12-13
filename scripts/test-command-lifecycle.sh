@@ -208,14 +208,17 @@ done""",
     for item in (b"LOOP_A_2", b"LOOP_B_1", b"LOOP_B_2"):
         check(f"nested loop includes {item.decode()}", item in output, output)
 
-    # 4. Define the function as one complete multiline command.
-    run_command(
-        "multiline function definition",
-        """cvb_test_function() {
+    # 4. A function definition does not execute a simple command.
+    # Bash reaches the prompt without firing the top-level DEBUG trap.
+    definition = """cvb_test_function() {
     printf 'FUNCTION_BLOCK_OK\\n'
-}""",
-        expect_empty=True,
-    )
+}"""
+    os.write(master, definition.encode() + b"\n")
+    output = read_until(end_prefix)
+    status = read_until(b"\x07")
+    check("multiline function definition completes", status == b"000", status)
+    check("function definition emits no START", start_marker not in output, output)
+    check("function definition emits no command metadata", not command_names(output), output)
 
     # Invoke it separately: Bash treats this as a second command.
     run_command(
@@ -242,7 +245,8 @@ CVB_TEST_EOF""",
     os.write(master, b"false\n")
     read_until(start_marker)
     raw = read_until_end()
-    check("silent failing command", command_marker.sub(b"", raw) == b"", raw)
+    visible = command_marker.sub(b"", raw).replace(b"\x1b]133;C\x07", b"")
+    check("silent failing command", visible == b"", raw)
     check("silent failing command is reported by name", command_names(raw) == [b"false"], raw)
 
     # 7. The next command starts cleanly after the failure.
