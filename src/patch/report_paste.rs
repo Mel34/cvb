@@ -111,7 +111,10 @@ impl ReportPasteGuard {
             let body_start = PASTE_START.len().min(self.held.len());
             if find(&self.held[body_start..], PASTE_END).is_none() {
                 let body = &self.held[body_start..];
-                if looks_like_patch_prefix(body) && !crate::clipboard::report_prefix_matches(body) {
+                if looks_like_patch_prefix(body)
+                    && !crate::clipboard::report_prefix_matches(body)
+                    && !looks_like_command_block_report(body)
+                {
                     self.passthrough = true;
                     continue;
                 }
@@ -284,6 +287,18 @@ mod tests {
         assert_eq!(guard.feed(header, now), (Vec::new(), false));
         assert_eq!(guard.flush_if_due(now + STALL), (Vec::new(), true));
         assert_eq!(guard.feed(b"\x1b[201~", now + STALL), (Vec::new(), false));
+    }
+
+    #[test]
+    fn report_containing_patch_text_does_not_bypass_report_guard() {
+        let now = Instant::now();
+        let mut guard = ReportPasteGuard::new();
+        let start = b"\\x1b[200~Command block results:\\nCommand 1/1: cat example.patch\\n*** Begin Patch\\n";
+        assert_eq!(guard.feed(start, now), (Vec::new(), false));
+        assert_eq!(
+            guard.feed(b"*** End Patch\\nExit status: 0 (PASS)\\n\\x1b[201~", now),
+            (Vec::new(), true)
+        );
     }
 
     #[test]
