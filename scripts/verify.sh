@@ -19,6 +19,12 @@ run_step() {
     fi
 }
 
+run_step "release version consistency" "$tmpdir/version.log" python3 scripts/check-release-version.py
+cat "$tmpdir/version.log"
+
+run_step "release version tests" "$tmpdir/version-tests.log" python3 scripts/test-release-version.py
+printf 'Release version tests: OK\n'
+
 run_step "cargo test" "$tmpdir/test.log" cargo test
 
 summary=$(awk '
