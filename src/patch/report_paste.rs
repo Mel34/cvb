@@ -293,10 +293,10 @@ mod tests {
     fn report_containing_patch_text_does_not_bypass_report_guard() {
         let now = Instant::now();
         let mut guard = ReportPasteGuard::new();
-        let start = b"\\x1b[200~Command block results:\\nCommand 1/1: cat example.patch\\n*** Begin Patch\\n";
+        let start = b"\x1b[200~Command block results:\nCommand 1/1: cat example.patch\n*** Begin Patch\n";
         assert_eq!(guard.feed(start, now), (Vec::new(), false));
         assert_eq!(
-            guard.feed(b"*** End Patch\\nExit status: 0 (PASS)\\n\\x1b[201~", now),
+            guard.feed(b"*** End Patch\nExit status: 0 (PASS)\n\x1b[201~", now),
             (Vec::new(), true)
         );
     }
