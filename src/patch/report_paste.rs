@@ -41,11 +41,10 @@ impl ReportPasteGuard {
         }
         self.deadline = None;
         if self.in_paste
-            && crate::clipboard::report_prefix_matches(
+            && suppress_incomplete_report(
                 self.held.strip_prefix(PASTE_START).unwrap_or(&self.held),
             )
         {
-            crate::clipboard::restore_displaced_clipboard();
             let tail = partial_suffix(&self.held, PASTE_END);
             let suffix = self.held[self.held.len() - tail..].to_vec();
             self.held = suffix;
@@ -123,7 +122,12 @@ impl ReportPasteGuard {
             ) {
                 let end = PASTE_START.len() + at;
                 let body = self.held[PASTE_START.len()..end].to_vec();
-                let suppressed = crate::clipboard::intercept_report_paste(&body);
+                // A report may be pasted after a newer capture replaced the saved
+                // report, or its presentation may have changed in transit.
+                // Never execute a recognizable CVB report as shell input.
+                // Only an exact owned-report match requests restoration.
+                let suppressed = crate::clipboard::intercept_report_paste(&body)
+                    || looks_like_command_block_report(&body);
                 if !suppressed {
                     out.extend_from_slice(&self.held[..end + PASTE_END.len()]);
                 }
@@ -133,10 +137,9 @@ impl ReportPasteGuard {
                 continue;
             }
             if self.held.len() > MAX_HELD {
-                if crate::clipboard::report_prefix_matches(
+                if suppress_incomplete_report(
                     self.held.strip_prefix(PASTE_START).unwrap_or(&self.held),
                 ) {
-                    crate::clipboard::restore_displaced_clipboard();
                     let keep = partial_suffix(&self.held, PASTE_END);
                     let suffix = self.held[self.held.len() - keep..].to_vec();
                     self.held = suffix;
@@ -152,6 +155,37 @@ impl ReportPasteGuard {
         }
     }
 }
+/// Recognize the envelope, not its exact bytes. A terminal or chat client may
+/// add a prompt prefix, change line endings or escape Markdown. These changes
+/// must not turn CVB's own execution report into executable shell input.
+///
+/// Only the first nonblank line is considered, so a legitimate command that
+/// prints this heading later in its source is not mistaken for a report.
+fn looks_like_command_block_report(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body);
+    let Some(first) = text
+        .split(['\r', '\n'])
+        .find(|line| !line.trim().is_empty())
+    else {
+        return false;
+    };
+    let first = first.trim();
+    let first = first.rsplit_once('▶').map_or(first, |(_, line)| line.trim());
+    first.trim_end_matches('\\').trim() == "Command block results:"
+}
+
+/// An incomplete paste must not become shell input merely because its closing
+/// bracketed-paste marker was delayed or lost. Restore only a known owned
+/// report; other report-shaped text is discarded without clipboard mutation.
+fn suppress_incomplete_report(body: &[u8]) -> bool {
+    if crate::clipboard::report_prefix_matches(body) {
+        crate::clipboard::restore_displaced_clipboard();
+        true
+    } else {
+        looks_like_command_block_report(body)
+    }
+}
+
 fn looks_like_patch_prefix(body: &[u8]) -> bool {
     let body = body.trim_ascii_start();
     body.windows(b"*** Begin Patch".len())
@@ -218,6 +252,48 @@ mod tests {
         assert_eq!(guard.feed(head, now).0, head);
         assert_eq!(guard.feed(b"\x1b[201~", now).0, b"\x1b[201~");
     }
+    #[test]
+    fn stale_or_reformatted_command_report_never_reaches_shell() {
+        let now = Instant::now();
+        let mut guard = ReportPasteGuard::new();
+        let pasted = b"\x1b[200~Command block results:\r\rCommand 1/2: git push origin --delete old\rTerminal output:\r  - [deleted] old\rExit status: 0 (PASS)\r\x1b[201~";
+        assert_eq!(guard.feed(pasted, now), (Vec::new(), true));
+
+        // Terminal prompt copied along with the report, with a Markdown
+        // escape at the end of its heading.
+        let mut guard = ReportPasteGuard::new();
+        let pasted = "● ~/Projects/rediwm ▶ Command block results:\\\nCommand 1/2: git fetch origin\nExit status: 0 (PASS)\n";
+        let mut wrapped = b"\x1b[200~".to_vec();
+        wrapped.extend_from_slice(pasted.as_bytes());
+        wrapped.extend_from_slice(b"\x1b[201~");
+        assert_eq!(guard.feed(&wrapped, now), (Vec::new(), true));
+    }
+
+    #[test]
+    fn fragmented_report_is_suppressed_on_completion_or_timeout() {
+        let now = Instant::now();
+        let header = b"\x1b[200~Command block results:\rCommand 1/2: echo hello\r";
+        let mut guard = ReportPasteGuard::new();
+        assert_eq!(guard.feed(header, now), (Vec::new(), false));
+        assert_eq!(
+            guard.feed(b"Exit status: 0 (PASS)\r\x1b[201~", now),
+            (Vec::new(), true)
+        );
+
+        let mut guard = ReportPasteGuard::new();
+        assert_eq!(guard.feed(header, now), (Vec::new(), false));
+        assert_eq!(guard.flush_if_due(now + STALL), (Vec::new(), true));
+        assert_eq!(guard.feed(b"\x1b[201~", now + STALL), (Vec::new(), false));
+    }
+
+    #[test]
+    fn commands_that_only_mention_a_report_are_not_suppressed() {
+        let now = Instant::now();
+        let mut guard = ReportPasteGuard::new();
+        let pasted = b"\x1b[200~printf 'Command block results:\\n'\r\x1b[201~";
+        assert_eq!(guard.feed(pasted, now), (pasted.to_vec(), false));
+    }
+
     #[test]
     fn timeout_releases_unrelated_partial_paste() {
         let mut guard = ReportPasteGuard::new();
