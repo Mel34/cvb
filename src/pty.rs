@@ -2142,6 +2142,12 @@ fn dispatch_paste_events(
                 }
             }
             PasteEvent::CommandBlock { body } => {
+                // Defense in depth: no paste recognizer or input path may
+                // promote a CVB execution report into an executable block.
+                if crate::patch::report_paste::looks_like_command_block_report(&body) {
+                    debug_log("clipboard_report_suppressed", "command-block boundary");
+                    continue;
+                }
                 if command_block.is_some() {
                     // Never mix a second paste into the lines still waiting,
                     // and never let it reach the program that is running.
@@ -3462,7 +3468,7 @@ fn proxy(
                     if !incoming.is_empty() {
                         let (guarded, suppressed) = report_paste.feed(&incoming, Instant::now());
                         if suppressed {
-                            debug_log("clipboard_report_suppressed", "service recovery requested");
+                            debug_log("clipboard_report_suppressed", "owned or report-shaped paste");
                         }
                         if !guarded.is_empty() {
                             let events = patch_input.feed(&guarded, idle, Instant::now());
@@ -3503,17 +3509,27 @@ fn proxy(
                         !capture.capturing,
                     )?;
                 } else {
-                    let events = patch_input.feed(&focus_prefix, !capture.capturing, now);
-                    dispatch_paste_events(
-                        events,
-                        master,
-                        child,
-                        &stdout,
-                        &mut screen_terminal,
-                        &mut patch_state,
-                        &mut command_block,
-                        &mut clipboard_dispatch,
-                    )?;
+                    // A focus-report prefix may expire in the middle of a
+                    // bracketed paste. Keep all stdin paths behind the same
+                    // report guard; otherwise a deferred prefix can bypass
+                    // self-report suppression and reach Bash.
+                    let (guarded, suppressed) = report_paste.feed(&focus_prefix, now);
+                    if suppressed {
+                        debug_log("clipboard_report_suppressed", "focus-prefix path");
+                    }
+                    if !guarded.is_empty() {
+                        let events = patch_input.feed(&guarded, !capture.capturing, now);
+                        dispatch_paste_events(
+                            events,
+                            master,
+                            child,
+                            &stdout,
+                            &mut screen_terminal,
+                            &mut patch_state,
+                            &mut command_block,
+                            &mut clipboard_dispatch,
+                        )?;
+                    }
                 }
             }
 
