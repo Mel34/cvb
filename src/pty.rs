@@ -3503,17 +3503,27 @@ fn proxy(
                         !capture.capturing,
                     )?;
                 } else {
-                    let events = patch_input.feed(&focus_prefix, !capture.capturing, now);
-                    dispatch_paste_events(
-                        events,
-                        master,
-                        child,
-                        &stdout,
-                        &mut screen_terminal,
-                        &mut patch_state,
-                        &mut command_block,
-                        &mut clipboard_dispatch,
-                    )?;
+                    // A focus-report prefix may expire in the middle of a
+                    // bracketed paste. Keep all stdin paths behind the same
+                    // report guard; otherwise a deferred prefix can bypass
+                    // self-report suppression and reach Bash.
+                    let (guarded, suppressed) = report_paste.feed(&focus_prefix, now);
+                    if suppressed {
+                        debug_log("clipboard_report_suppressed", "focus-prefix path");
+                    }
+                    if !guarded.is_empty() {
+                        let events = patch_input.feed(&guarded, !capture.capturing, now);
+                        dispatch_paste_events(
+                            events,
+                            master,
+                            child,
+                            &stdout,
+                            &mut screen_terminal,
+                            &mut patch_state,
+                            &mut command_block,
+                            &mut clipboard_dispatch,
+                        )?;
+                    }
                 }
             }
 
