@@ -449,6 +449,36 @@ def main():
                 (restored, bytes(buffer)[-300:]),
             )
 
+            # A report may outlive CVB's two remembered clipboard snapshots,
+            # and chat/terminal copy may add prompt text or Markdown escapes.
+            # Neither form may reach Bash, even without an exact match.
+            altered_reports = [
+                b"Command block results:\r\r"
+                b"Command 1/2: git push origin --delete old\r"
+                b"Terminal output:\r  - [deleted] old\r"
+                b"Exit status: 0 (PASS)\r",
+                (
+                    "● ~/Projects/rediwm ▶ Command block results:\\\n"
+                    "Command 1/2: git fetch origin\n"
+                    "Exit status: 0 (PASS)\n"
+                ).encode(),
+            ]
+            for report_index, altered_report in enumerate(altered_reports, 1):
+                buffer.clear()
+                writes_before = len(clipboard_files(clipboard_dir))
+                os.write(
+                    master,
+                    b"\x1b[200~" + altered_report + b"\x1b[201~",
+                )
+                drain_terminal(0.5)
+                check(
+                    f"reformatted or stale report {report_index} never executes",
+                    len(clipboard_files(clipboard_dir)) == writes_before
+                    and b"command not found" not in bytes(buffer)
+                    and b"Command block results" not in bytes(buffer),
+                    bytes(buffer)[-300:],
+                )
+
             # Focus reports typed inside a command line are stripped before
             # the shell sees them. The trailing focus-out leaves the session
             # unfocused, so the capture publishes when focus returns.
