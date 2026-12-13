@@ -161,7 +161,7 @@ impl ReportPasteGuard {
 ///
 /// Only the first nonblank line is considered, so a legitimate command that
 /// prints this heading later in its source is not mistaken for a report.
-fn looks_like_command_block_report(body: &[u8]) -> bool {
+pub(crate) fn looks_like_command_block_report(body: &[u8]) -> bool {
     let text = String::from_utf8_lossy(body);
     let Some(first) = text
         .split(['\r', '\n'])
