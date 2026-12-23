@@ -23,7 +23,9 @@
 //! and brings back the old behaviour (every session answers).
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -402,6 +404,91 @@ impl PublicationGrant {
     }
 }
 
+/// Wake a waiting proxy when another session changes the shared focus
+/// registry. Notifications are only wakeups, never authorization: the
+/// proxy must re-read the registry and the service still mints its grant.
+#[allow(dead_code)]
+pub struct FocusChangeWatcher {
+    fd: OwnedFd,
+}
+
+#[allow(dead_code)]
+impl FocusChangeWatcher {
+    fn new(dir: &Path) -> io::Result<Self> {
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid focus directory"))?;
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: inotify_init1 returned a fresh, owned descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let watch = unsafe {
+            libc::inotify_add_watch(
+                fd.as_raw_fd(),
+                path.as_ptr(),
+                libc::IN_MOVED_TO
+                    | libc::IN_MOVED_FROM
+                    | libc::IN_CLOSE_WRITE
+                    | libc::IN_DELETE
+                    | libc::IN_DELETE_SELF
+                    | libc::IN_MOVE_SELF,
+            )
+        };
+        if watch < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { fd })
+    }
+
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+
+    /// Consume one bounded batch. Overflow also wakes the recheck. A removed
+    /// watch switches the caller to its pending-only fallback.
+    pub fn drain(&self) -> io::Result<()> {
+        let mut buffer = [0u8; 4096];
+        let size = loop {
+            // SAFETY: the buffer is writable and the descriptor is owned.
+            let size = unsafe {
+                libc::read(self.fd.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len())
+            };
+            if size >= 0 {
+                break size as usize;
+            }
+            let error = io::Error::last_os_error();
+            match error.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => return Ok(()),
+                _ => return Err(error),
+            }
+        };
+        if size == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "focus watch closed",
+            ));
+        }
+        let header = std::mem::size_of::<libc::inotify_event>();
+        let mut offset = 0;
+        while offset + header <= size {
+            // SAFETY: complete event header, not necessarily aligned.
+            let event = unsafe {
+                std::ptr::read_unaligned(buffer.as_ptr().add(offset).cast::<libc::inotify_event>())
+            };
+            if event.mask & (libc::IN_IGNORED | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "focus registry watch removed",
+                ));
+            }
+            offset = offset.saturating_add(header + event.len as usize);
+        }
+        Ok(())
+    }
+}
+
 /// This session's entry in the registry directory.
 pub struct FocusRegistry {
     dir: PathBuf,
@@ -443,6 +530,11 @@ impl FocusRegistry {
         registry.remove_stale();
         registry.publish().ok()?;
         Some(registry)
+    }
+
+    #[allow(dead_code)]
+    pub fn watch_changes(&self) -> io::Result<FocusChangeWatcher> {
+        FocusChangeWatcher::new(&self.dir)
     }
 
     pub fn handle(&mut self, event: FocusEvent) {
@@ -826,6 +918,61 @@ mod tests {
             !dir.join(me.to_string()).exists(),
             "own file removed on exit"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focus_registry_watch_wakes_for_peer_rename_without_authorizing_contested_focus() {
+        let dir = temp_dir("peer-wakeup");
+        let me = std::process::id();
+        let peer = std::os::unix::process::parent_id();
+        let mut registry = FocusRegistry::with_dir(dir.clone(), me).unwrap();
+        let watcher = registry.watch_changes().unwrap();
+        registry.handle(FocusEvent::In);
+        watcher.drain().unwrap();
+        let publish_peer = |focused: u8| {
+            let path = dir.join(format!("{peer}.tmp"));
+            fs::write(
+                &path,
+                format!(
+                    "{peer} {focused} {} {}\n",
+                    monotonic_ns(),
+                    process_start_time(peer).unwrap()
+                ),
+            )
+            .unwrap();
+            fs::rename(path, dir.join(peer.to_string())).unwrap();
+        };
+        let poll_ready = || {
+            let mut descriptor = libc::pollfd {
+                fd: watcher.as_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            assert_eq!(unsafe { libc::poll(&mut descriptor, 1, 1000) }, 1);
+            assert_ne!(descriptor.revents & libc::POLLIN, 0);
+            watcher.drain().unwrap();
+        };
+        publish_peer(1);
+        poll_ready();
+        assert!(!registry.may_publish(), "a wakeup is not authorization");
+        assert!(PublicationEpoch::observe(&dir, me).is_none());
+        publish_peer(0);
+        poll_ready();
+        assert!(registry.may_publish(), "the waiting session can now retry");
+        assert!(PublicationEpoch::observe(&dir, me).is_some());
+        let mut fd = libc::pollfd {
+            fd: watcher.as_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(
+            unsafe { libc::poll(&mut fd, 1, 0) },
+            0,
+            "watch is drained, not a busy loop"
+        );
+        drop(registry);
+        drop(watcher);
         let _ = fs::remove_dir_all(&dir);
     }
 

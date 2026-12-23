@@ -353,6 +353,45 @@ def main():
                 (started, gained),
             )
 
+            # Simulate a second live CVB proxy whose focus-out report arrives
+            # after this terminal's focus-in and completed command. In the
+            # contested interval, no automatic copy is allowed. Once the peer
+            # clears its focus record, the waiting proxy must publish without
+            # further keyboard input, PTY output or service traffic.
+            peer = os.getpid()
+            peer_path = focus_file.parent / str(peer)
+            peer_start = Path(f"/proc/{peer}/stat").read_text().rsplit(")", 1)[1].split()[19]
+
+            def publish_peer(focused):
+                path = peer_path.with_suffix(".tmp")
+                path.write_text(f"{peer} {focused} {time.monotonic_ns()} {peer_start}\n")
+                path.replace(peer_path)
+
+            os.write(master, b"\x1b[O")
+            if wait_for_focus(0) is None:
+                raise RuntimeError("peer-focus test focus-out failed")
+            publish_peer(1)
+            contested_before = len(clipboard_files(clipboard_dir))
+            os.write(master, b"printf 'PEER_FOCUS_RELEASE_MARKER\\n'\n")
+            read_until_end_marker()
+            drain_terminal(0.35)
+            os.write(master, b"\x1b[I")
+            if wait_for_focus(1) is None:
+                raise RuntimeError("peer-focus test focus-in failed")
+            drain_terminal(0.35)
+            check("contested focus does not publish", len(clipboard_files(clipboard_dir)) == contested_before)
+            publish_peer(0)
+            try:
+                payloads = wait_for_payload(clipboard_dir, contested_before + 1, timeout=4)
+                check("peer focus-out wakes deferred publication", b"PEER_FOCUS_RELEASE_MARKER" in payloads[contested_before])
+            except TimeoutError as error:
+                check("peer focus-out wakes deferred publication", False, str(error))
+                # Keep the remaining harness meaningful on the old revision.
+                os.write(master, b"\x1b[O\x1b[I")
+                wait_for_payload(clipboard_dir, contested_before + 1)
+            finally:
+                peer_path.unlink(missing_ok=True)
+
             # The semi-automatic policy: output completing while the terminal
             # is unfocused stays pending and is published automatically when
             # confirmed focus returns, with fresh authorization for the new
