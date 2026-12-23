@@ -2941,6 +2941,15 @@ fn proxy(
     let mut patch_state = PatchState::new();
     // Which session answers the screen-capture hotkey (see src/focus.rs).
     let mut focus = crate::focus::FocusRegistry::new();
+    let mut focus_watcher = focus.as_ref().and_then(|registry| {
+        match registry.watch_changes() {
+            Ok(watcher) => Some(watcher),
+            Err(error) => {
+                debug_log("focus_watch_unavailable", &error.to_string());
+                None
+            }
+        }
+    });
     let mut focus_reports = crate::focus::ReportParser::default();
     let mut focus_mode = crate::focus::ModeWatcher::default();
     let mut master_backoff = ReconnectBackoff::default();
@@ -3164,6 +3173,22 @@ fn proxy(
                 )
             });
             append_master_ipc_poll_fd(&mut poll_fds, ipc_fd);
+            let focus_watch_index = focus_watcher.as_ref().map(|watcher| {
+                let index = poll_fds.len();
+                poll_fds.push(nix::poll::PollFd::new(
+                    watcher.as_fd(),
+                    nix::poll::PollFlags::POLLIN,
+                ));
+                index
+            });
+            // Only a locally focused session with deferred work needs a
+            // fallback recheck if inotify is unavailable. Idle proxies and
+            // unfocused sessions otherwise remain entirely event-driven.
+            let focus_retry_timeout = (focus_watcher.is_none()
+                && !focused
+                && focus.as_ref().is_some_and(|focus| focus.is_focused())
+                && (clipboard_dispatch.has_pending() || clipboard_dispatch.has_pager_pending()))
+                .then_some(250u16);
 
             let ipc_timeout = master_ipc_poll_timeout(now, master_client.as_ref(), master_retry_at);
             let picker_timeout = patch_state
@@ -3188,6 +3213,7 @@ fn proxy(
                 report_paste.poll_timeout_ms(now),
                 picker_timeout,
                 focus_timeout,
+                focus_retry_timeout,
                 chunk_pager_timeout,
                 ipc_timeout,
             ]
@@ -3260,6 +3286,31 @@ fn proxy(
             } else {
                 nix::poll::PollFlags::empty()
             };
+
+            let focus_watch_events = focus_watch_index
+                .and_then(|index| poll_fds[index].revents())
+                .unwrap_or(nix::poll::PollFlags::empty());
+            drop(poll_fds);
+            if !focus_watch_events.is_empty() {
+                let failure = if focus_watch_events.intersects(
+                    nix::poll::PollFlags::POLLERR
+                        | nix::poll::PollFlags::POLLHUP
+                        | nix::poll::PollFlags::POLLNVAL,
+                ) {
+                    Some("focus watcher descriptor failed".to_string())
+                } else {
+                    focus_watcher
+                        .as_ref()
+                        .and_then(|watcher| watcher.drain().err())
+                        .map(|error| error.to_string())
+                };
+                if let Some(error) = failure {
+                    debug_log("focus_watch_unavailable", &error);
+                    focus_watcher = None;
+                }
+                // The next loop evaluates may_publish() again. No registry
+                // event by itself admits a clipboard write.
+            }
 
             for (name, events) in [
                 ("stdin", stdin_events),
